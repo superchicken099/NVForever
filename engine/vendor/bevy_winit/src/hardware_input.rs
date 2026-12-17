@@ -9,6 +9,36 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use winit::event::WindowEvent;
 
 static IGNORED: AtomicBool = AtomicBool::new(false);
+static VIRTUAL_CURSOR: AtomicBool = AtomicBool::new(false);
+
+/// NVForever change (VR, nvforever `vr/laser.rs`): while on, the app owns the windows' cursor
+/// position (a controller's laser on the interface panel). A position the app sets is not
+/// warped onto the OS cursor, and the OS cursor's moves and leaving do not change it; the
+/// app writes the `CursorMoved` messages itself. Off by default.
+pub fn set_virtual_cursor(on: bool) {
+    VIRTUAL_CURSOR.store(on, Ordering::Relaxed);
+}
+
+/// Whether the app owns the cursor position ([`set_virtual_cursor`]).
+pub fn virtual_cursor() -> bool {
+    VIRTUAL_CURSOR.load(Ordering::Relaxed)
+}
+static KEEP_SIZE: AtomicBool = AtomicBool::new(false);
+
+/// NVForever change (VR, nvforever `vr/stereo.rs`): while on, the windows keep the size and
+/// scale they have in Bevy whatever the OS does to them (made full screen, maximised,
+/// minimised, moved to another monitor), so an interface drawn elsewhere at that size (the
+/// headset's panel) that lays out and reads its pointer by the window's size stays matched
+/// to it. The window's surface is not drawn to meanwhile (no camera targets it). Off by
+/// default.
+pub fn set_keep_size(on: bool) {
+    KEEP_SIZE.store(on, Ordering::Relaxed);
+}
+
+/// Whether the windows keep their size ([`set_keep_size`]).
+pub fn keep_size() -> bool {
+    KEEP_SIZE.load(Ordering::Relaxed)
+}
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Turns ignoring this machine's keyboard and mouse on or off.

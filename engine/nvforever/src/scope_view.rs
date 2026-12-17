@@ -1058,7 +1058,7 @@ fn lens_camera(
     main: Query<(&GlobalTransform, &Projection, &DistanceFog), (With<PlayerCamera>, Without<LensCamera>)>,
     mut lens: Query<(&mut Projection, &mut DistanceFog, &mut Transform), With<LensCamera>>,
     mounts: Query<(&GlobalTransform, &LensMount)>,
-    mut told: Local<Option<i32>>,
+    (mut told, vr): (Local<Option<i32>>, Option<Res<crate::vr::VrState>>),
 ) {
     let Ok((mut proj, mut fog, mut turn)) = lens.single_mut() else {
         *told = None;
@@ -1081,6 +1081,21 @@ fn lens_camera(
     *fog = main_fog.clone();
     // The sway turns the lens's view with the gun, off the main view's (§5): the turn
     // from the view's direction to the swayed one, in the main camera's frame.
+    // VR (vr/mod.rs, as FNVVR Reborn's scopes): the weapon is in the hand, so the lens looks
+    // from its eyepiece down the barrel (the mount's -Z), not along the head's view [design].
+    if vr.is_some() {
+        let (_, mount_rot, _) = mount.to_scale_rotation_translation();
+        let (_, cam_rot, _) = cam.to_scale_rotation_translation();
+        let local = Transform::from_translation(cam.affine().inverse().transform_point3(centre)).with_rotation(cam_rot.inverse() * mount_rot);
+        if *turn != local {
+            *turn = local;
+        }
+        if told.is_none() {
+            *told = Some(0);
+            info!("scope lens camera: VR, looking down the barrel from the eyepiece, FOV {:.1}°", fov.to_degrees());
+        }
+        return;
+    }
     let local = match player.as_deref() {
         Some(p) if *sway != nvf_play::aim_zoom::LensSway::default() => {
             let dir = |d: [f32; 3]| nvf_play::space::to_bevy(d) - nvf_play::space::to_bevy([0.0; 3]);

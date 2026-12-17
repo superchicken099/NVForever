@@ -24,12 +24,17 @@ pub struct CoopHold {
     pub others_in_play: bool,
     /// This player is in a menu (the pause menu, a menu, a conversation).
     pub me_in_menu: bool,
+    /// This player's open menu keeps the world going by itself, players or not: in VR the
+    /// casino's tables, Caravan and the vigor tester (nvforever vr/mod.rs `live_minigames`,
+    /// FNVVR Reborn's real-time casino, Caravan and vigor tester) [design]. Kept by the
+    /// co-op writer, which sets the others.
+    pub menu_live: bool,
 }
 
 impl CoopHold {
     /// A menu of this player does not stop the world: another player is in play.
     pub fn world_runs(&self) -> bool {
-        self.active && self.others_in_play
+        (self.active && self.others_in_play) || self.menu_live
     }
 
     /// Every player is in a menu: the world is stopped for all and the symbol shows.
@@ -39,7 +44,7 @@ impl CoopHold {
 
     /// The state from what each player is doing: `others` is each other player's "in a menu".
     pub fn of(others: &[bool], me_in_menu: bool) -> CoopHold {
-        CoopHold { active: !others.is_empty(), others_in_play: others.iter().any(|&in_menu| !in_menu), me_in_menu }
+        CoopHold { active: !others.is_empty(), others_in_play: others.iter().any(|&in_menu| !in_menu), me_in_menu, menu_live: false }
     }
 }
 
@@ -101,6 +106,16 @@ impl Plugin for CoopHoldPlugin {
 mod tests {
     use super::*;
     use crate::PlayState;
+
+    #[test]
+    fn a_live_mini_game_keeps_the_world_going_alone_without_the_pause_symbol() {
+        let h = CoopHold { menu_live: true, ..CoopHold::of(&[], true) };
+        assert!(h.world_runs());
+        assert!(world_goes_on(PlayState::Menu, h));
+        assert!(!h.all_paused(), "single player draws no co-op pause symbol");
+        assert!(!world_goes_on(PlayState::Loading, h), "a loading screen still holds everything");
+        assert!(!world_goes_on(PlayState::Menu, CoopHold::of(&[], true)));
+    }
 
     #[test]
     fn single_player_never_holds_back_a_pause() {

@@ -50,8 +50,14 @@ pub struct Section {
     pub keys: &'static [&'static str],
 }
 
-/// The tabs, in the order the page lists them [design: #1953; the overhaul].
-pub const TAB_ORDER: [&str; 9] = ["Gameplay", "Display", "Audio", "Controls", "Graphics", NVF_FEATURES_TAB, TWEAKS_TAB, "Debug", "Code Mods"];
+/// The tabs, in the order the page lists them [design: #1953; the overhaul]. VR after
+/// Controls, where FNVVR Reborn adds its VR entry to the Settings list [design, owner
+/// 2026-12-15: "re-implement the VR settings section similar to how F:NV Reborn has it";
+/// observed: the user's FNVVR fork, vr_options_menu.cpp `appendControlsEntry`]; it lists rows
+/// only in a VR run, and the page leaves it off without them (nvf_play::settings_layout).
+pub const TAB_ORDER: [&str; 10] = ["Gameplay", "Display", "Audio", "Controls", VR_TAB, "Graphics", NVF_FEATURES_TAB, TWEAKS_TAB, "Debug", "Code Mods"];
+/// The VR tab: the headset's own rows (engine/nvforever/src/vr/comfort.rs), a VR run only.
+pub const VR_TAB: &str = "VR";
 /// The tab whose own rows (the game's `crate::bindings`) the table names by [`CONTROL_PREFIX`].
 pub const CONTROLS_TAB: &str = "Controls";
 /// The tab #1892's tweaks register under.
@@ -71,7 +77,7 @@ pub const fn group_section(subgroup: &'static str, heading: &'static str, keys: 
 }
 
 pub const MOBILE_TAB: &str = "Mobile";
-pub const MOBILE_TAB_ORDER: [&str; 10] = ["Gameplay", "Display", "Audio", "Controls", MOBILE_TAB, "Graphics", NVF_FEATURES_TAB, TWEAKS_TAB, "Debug", "Code Mods"];
+pub const MOBILE_TAB_ORDER: [&str; 11] = ["Gameplay", "Display", "Audio", "Controls", VR_TAB, MOBILE_TAB, "Graphics", NVF_FEATURES_TAB, TWEAKS_TAB, "Debug", "Code Mods"];
 
 /// Additional controller rows registered by the port.
 pub const ANDROID_CONTROLLER_KEYS: [&str; 4] = [
@@ -1135,6 +1141,12 @@ pub const SECTIONS: &[Section] = &[
         ],
     ),
     section("Debug", None, &["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "phys-step-off-chain"]),
+    // VR (a VR run only): Reborn's turning rows first, as its page lists them, then the
+    // interface panel's.
+    section(VR_TAB, Some("Turning"), &["vr-turning", "vr-smooth-turn-speed", "vr-snap-turn-angle"]),
+    section(VR_TAB, Some("Interface"), &["vr-interface-distance", "vr-interface-size"]),
+    section(VR_TAB, Some("Body"), &["vr-sneak", "vr-roomscale"]),
+    section(VR_TAB, Some("Hands"), &["vr-hand-hud", "vr-manual-reload", "vr-pipboy-size"]),
     section("Code Mods", Some("Asset budget"), &[
         "codemod-asset-budget",
         "codemod-gltf-max-texture-dim",
@@ -1399,6 +1411,10 @@ pub const SIMPLE: &[&str] = &[
     "advanced-movement", "movement-inertia", "weapon-handling", "advanced-recoil", "sprint", "PipBoyGlance",
     "weapon-inertia", "camera-motion", "third-person-motion", "grass-fire", "light-campfires", "seamless-doors",
     "quick-loot",
+    // VR: all of its rows.
+    "vr-turning", "vr-smooth-turn-speed", "vr-snap-turn-angle", "vr-interface-distance", "vr-interface-size",
+    "vr-sneak", "vr-roomscale",
+    "vr-hand-hud", "vr-manual-reload", "vr-pipboy-size",
 ];
 
 /// Whether row `key` (a registered row's key, or a Controls row's table name with its

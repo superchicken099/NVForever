@@ -207,7 +207,7 @@ saved in the settings wins in normal play.
 To see what draws, turn on the Frame rate counter and its **Counter: upscaling** row
 (**Settings > Display > Performance**): it names the upscaler that actually draws, its mode,
 the size the world is drawn at and the screen's size, and the DLSS model chosen, for example
-`DLSS Quality  853x480 -> 1280x720  model Default`; a DLSS choice that cannot run reads `Off`
+`DLSS Quality  853x480 -> 1280x720  model E`; a DLSS choice that cannot run reads `Off`
 and the window's size. When DLSS stops working during play, the game draws on without it for
 about 60 frames before giving DLSS up for the session; the row reads `Off` from then on.
 
@@ -219,17 +219,17 @@ DLSS draws (it is dimmed with "DLSS only" otherwise) and takes effect at once.
 
 | Choice | What it is |
 |---|---|
-| Default (recommended) | NVIDIA picks for each mode. With NVIDIA's DLSS 310.9.16 that was K for Native AA, Quality and Balanced, M for Performance and L for Ultra Performance; a newer DLSS may pick others. |
-| K | NVIDIA's transformer model with the most detail, at a higher cost in frame rate. |
-| L | Sharper and steadier than J and K, with less ghosting; the dearest of the four. |
-| M | Close to L in looks, closer to J and K in speed. |
-| J | Like K, with a little less ghosting and a little more flicker. |
+| E (recommended) | NVIDIA's CNN model, the default. |
+| F | NVIDIA's other CNN model. |
 
-The letters are the ones NVIDIA gives these presets. NVIDIA's other presets are left out: some
-are withdrawn and the rest fall back to the default. On the command line: `--dlss-model default`
-(or `k`, `l`, `m`, `j`). It is saved as `dlss-model=` in `NVForever.ini` (`dlss-model=K`; the
-earlier spelling `dlss-model=Preset K` still loads); a value that is not one of the five loads
-as Default.
+Only NVIDIA's CNN models are offered. Its transformer models (J, K, L and M, and Default, which
+picks one of them for each mode) cost about twice the GPU time: 6.5 to 7.1 ms a frame against
+3.6 ms for E or F with both eyes at 3024x3024 in Ultra Performance on an RTX 4070 SUPER, too
+much for VR at 120 Hz. The letters are the ones NVIDIA gives these presets; NVIDIA marks E and
+F deprecated, and its other presets are withdrawn or fall back to the default. On the command
+line: `--dlss-model e` (or `f`). It is saved as `dlss-model=` in `NVForever.ini`
+(`dlss-model=E`; the spelling `dlss-model=Preset E` also loads); a value that is not one of the
+two, including a transformer model saved before, loads as E.
 
 While DLSS is on:
 

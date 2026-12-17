@@ -37,19 +37,22 @@ pub(crate) fn mode(quality: UpscaleQuality) -> u32 {
     }
 }
 
-/// The `sl::DLSSPreset` value (a `uint32_t` enum) a model sends: eDefault 0, ePresetJ 10,
-/// ePresetK 11, ePresetL 12, ePresetM 13 [documented: `sl_dlss.h:46-65`]. It goes into all six
-/// per-mode preset fields of `DLSSOptions` (`evaluate.rs` `options`), so it applies whatever the
-/// mode; Default leaves each mode to NVIDIA's own pick.
+/// The `sl::DLSSPreset` value (a `uint32_t` enum) a model sends: ePresetE 5, ePresetF 6, the
+/// CNN models [documented: `sl_dlss.h:46-65`]. It goes into all six per-mode preset fields of
+/// `DLSSOptions` (`evaluate.rs` `options`), so it applies whatever the mode: never eDefault 0,
+/// which would let NVIDIA pick a transformer model (`DlssModel`).
 // Read by the Windows-only options (`evaluate.rs`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn preset(model: DlssModel) -> u32 {
+    // Test aid NVF_DLSS_TEST_PRESET=<n>: send Streamline's preset number n instead (for
+    // measuring presets the row does not offer, e.g. the transformer preset K = 11).
+    static TEST: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    if let Some(n) = *TEST.get_or_init(|| std::env::var("NVF_DLSS_TEST_PRESET").ok().and_then(|v| v.parse().ok())) {
+        return n;
+    }
     match model {
-        DlssModel::Default => 0,
-        DlssModel::J => 10,
-        DlssModel::K => 11,
-        DlssModel::L => 12,
-        DlssModel::M => 13,
+        DlssModel::E => 5,
+        DlssModel::F => 6,
     }
 }
 
@@ -223,11 +226,12 @@ mod tests {
     #[test]
     fn each_model_is_its_streamline_preset() {
         let presets: Vec<u32> = DlssModel::ALL.iter().map(|&m| preset(m)).collect();
-        // sl_dlss.h:46-65: eDefault 0, ePresetJ 10, ePresetK 11, ePresetL 12, ePresetM 13; in
-        // the row's order Default, K, L, M, J.
-        assert_eq!(presets, [0, 11, 12, 13, 10]);
-        for removed_or_reverting in [1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 15] {
-            assert!(!presets.contains(&removed_or_reverting), "preset {removed_or_reverting} is not offered");
+        // sl_dlss.h:46-65: ePresetE 5, ePresetF 6; in the row's order E, F.
+        assert_eq!(presets, [5, 6]);
+        // Not eDefault (NVIDIA's pick is a transformer model), nor J, K, L, M (transformer), nor
+        // the removed or reverting ones.
+        for not_offered in [0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+            assert!(!presets.contains(&not_offered), "preset {not_offered} is not offered");
         }
     }
 

@@ -2129,7 +2129,8 @@ fn select_wall_normal(
 /// characters unless it passes through them; never actor hit volumes (shots only,
 /// combat.md §5.2).
 fn solid_for(ignore: crate::layers::LayerSet, passes: bool) -> impl Fn(ColliderHandle, &Collider) -> bool {
-    move |_: ColliderHandle, co: &Collider| solid_owner(Owner::decode(co.user_data), ignore, passes)
+    // The VR hands' pushers are not in the player's way (`crate::hands`).
+    move |_: ColliderHandle, co: &Collider| !crate::hands::is_hand(co) && solid_owner(Owner::decode(co.user_data), ignore, passes)
 }
 
 fn solid_owner(owner: Option<Owner>, ignore: crate::layers::LayerSet, passes: bool) -> bool {

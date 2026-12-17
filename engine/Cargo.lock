@@ -6015,6 +6015,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-metal 0.3.2",
  "objc2-metal-fx",
+ "openxr",
  "png",
  "rapier3d",
  "rayon",
@@ -6503,6 +6504,25 @@ dependencies = [
  "libc",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "openxr"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d347129f9c426eeb745e54f508bc8095fcc5592e2740485cae883f94129e247"
+dependencies = [
+ "libc",
+ "openxr-sys",
+]
+
+[[package]]
+name = "openxr-sys"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a14ca57ec44ce3b701d9a02f64ab0179ba53dfb30365df236a03377366037fb"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

@@ -210,3 +210,10 @@ fn compute_average(@builtin(local_invocation_index) local_index: u32) {
     // grading pass.
     view.color_grading.exposure += exposure;
 }
+
+// NVForever (VR, vr/stereo.rs): a view sharing another's exposure (`AutoExposureSharing::Receiver`)
+// applies the state the donor view computed this frame, bound in place of its own.
+@compute @workgroup_size(1, 1, 1)
+fn apply_exposure() {
+    view.color_grading.exposure += exposure;
+}

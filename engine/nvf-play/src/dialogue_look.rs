@@ -364,6 +364,7 @@ fn face_speaker(
     player: Option<ResMut<Player>>,
     zoom: Res<DialogueZoom>,
     staged: Option<Res<crate::seamless::Staged>>,
+    headset: Option<Res<crate::player::HeadsetView>>,
 ) {
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     let Some((game, conv)) = game.and_then(|g| g.dialogue.as_ref().map(|c| (g, c))) else {
@@ -462,9 +463,16 @@ fn face_speaker(
     let instant = *mode == MenuPause::Original;
     if let Some(ease) = talk.ease.as_mut() {
         match ease.follow(now, target, time.delta_secs(), instant, locked) {
-            Step::Turn(v) => (player.heading, player.pitch) = v,
+            // A headset's wearer turns to the speaker themself (`crate::player::HeadsetView`).
+            Step::Turn(v) => {
+                if headset.is_none() {
+                    (player.heading, player.pitch) = v;
+                }
+            }
             Step::Done(v) => {
-                (player.heading, player.pitch) = v;
+                if headset.is_none() {
+                    (player.heading, player.pitch) = v;
+                }
                 debug!("dialogue look: the view is on {}: heading {:.1}°, pitch {:.1}°", talk.name, deg(v.0), deg(v.1));
                 talk.ease = None;
             }

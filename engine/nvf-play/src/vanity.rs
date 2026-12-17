@@ -7,7 +7,7 @@
 //!   seconds without input before the vanity camera starts, from its name]: after the
 //!   setting's seconds with no key, mouse button, mouse motion or controller input, while
 //!   the game is played (no menu), the HUD is up and the free camera is off. 0 or less
-//!   turns it off [design].
+//!   turns it off [design]. Never in VR ([`IdleVanityOff`]).
 //! - **What** [hypothesis: the original's circling camera is not captured; observer check
 //!   109]: the same circling camera as Toggle POV held (`crate::control::Orbit`), turning
 //!   [`TURN_RATE`] radians a second around the player, from first person the view going to
@@ -81,6 +81,12 @@ pub const DISTANCE: f32 = 300.0;
 const DISTANCE_LEAST: f32 = 100.0;
 const DISTANCE_STEP: f32 = 25.0;
 const DISTANCE_CHOICES: usize = 15;
+
+/// While present, the idle vanity camera never starts: the VR mode's, whose view is the
+/// headset's and whose head and hands move without a key or button [design: a camera
+/// circling the player would take the view from the head; FNVVR Reborn has none].
+#[derive(Resource, Debug, Default, Clone, Copy)]
+pub struct IdleVanityOff;
 
 /// The vanity cameras' state: the idle one's and the one on a key.
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq)]
@@ -252,6 +258,7 @@ fn idle(
     free: Option<Res<crate::free_cam::FreeCam>>,
     sim: Option<Res<SimState>>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    off: Option<Res<IdleVanityOff>>,
     mut control: ResMut<PlayerControl>,
     mut vanity: ResMut<Vanity>,
 ) {
@@ -259,6 +266,7 @@ fn idle(
     let input = keys.get_pressed().next().is_some() || mouse.get_pressed().next().is_some() || motion.delta != Vec2::ZERO || pad;
     let c = &*control;
     let allowed = *state.get() == PlayState::Playing
+        && off.is_none()
         && view.is_some_and(|v| v.shown)
         && !free.is_some_and(|f| f.on)
         && c.portrait.is_none()

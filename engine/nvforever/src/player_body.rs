@@ -2062,6 +2062,21 @@ impl Default for Motion {
     }
 }
 
+/// The first-person rig as [`PlayerBody::first_person_held`] gives it.
+pub struct HeldRig {
+    pub root: Entity,
+    pub lens: Option<[Entity; 2]>,
+    pub posed_root: Transform,
+    pub weapon: Affine3A,
+    /// The muzzle there (game space), when the weapon model has one.
+    pub muzzle: Option<Vec3>,
+    /// Where the game animates the left hand there (game space): on the weapon when it holds
+    /// it with both hands (vr/input.rs `hold_weapon`, the two-handed grip).
+    pub support: Option<Vec3>,
+    /// The weapon's animation prefix (`AnimType::prefix`: "2hr", "1hp", …; "h2h" unarmed).
+    pub prefix: &'static str,
+}
+
 #[derive(Resource, Default)]
 pub struct PlayerBody {
     /// Draw the body in first person too (`--first-person-body`, the settings page).
@@ -2173,6 +2188,22 @@ impl PlayerBody {
     }
 
     /// Whether the first-person rig is drawn (`pipboy_arm.rs`).
+    /// VR (vr/input.rs `hold_weapon`): the first-person rig as posed this frame, while it has
+    /// a weapon node: its root, the lens nodes above it, where [`pose_rig`] placed the root and
+    /// the weapon node there (both game space).
+    pub fn first_person_held(&self) -> Option<HeldRig> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        let posed_root = rig.posed_root?;
+        let support = rig.animator.skel.by_name.get("Bip01 L Hand").map(|&b| (affine(posed_root) * rig.animator.model_space(b)).translation.into());
+        Some(HeldRig { root: rig.root, lens: rig.lens, posed_root, weapon: rig.weapon_node_at(posed_root, &[])?, muzzle: rig.muzzle_at(posed_root), support, prefix: self.motion.prefix })
+    }
+
+    /// The equipped weapon's animation prefix, drawn or not ("h2h" with none; VR's holsters,
+    /// vr/hands.rs).
+    pub fn weapon_prefix(&self) -> &'static str {
+        self.motion.prefix
+    }
+
     pub fn first_person_drawn(&self) -> bool {
         self.body.as_ref().and_then(|b| b.first.as_ref()).is_some_and(|f| f.shown == Some(true))
     }
@@ -2187,6 +2218,20 @@ impl PlayerBody {
         let b = self.body.as_ref()?;
         let rig = if first_person { b.first.as_ref().unwrap_or(&b.third) } else { &b.third };
         rig.active_clip.as_ref().map(|(p, c)| (p.as_str(), c))
+    }
+
+    /// The first-person arms' bones `names`, in the arms' root's frame (the root entity's
+    /// space), as posed now: VR's Pip-Boy angle turns about the forearm (vr/pipboy.rs).
+    pub fn first_person_bones(&self, names: [&str; 2]) -> Option<[Vec3; 2]> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        let at = |n: &str| rig.animator.skel.by_name.get(n).map(|&b| Vec3::from(rig.animator.model_space(b).translation));
+        Some([at(names[0])?, at(names[1])?])
+    }
+
+    /// The first-person arms' bone `name`'s entity (VR's finger curls, vr/fingers.rs).
+    pub fn first_person_node(&self, name: &str) -> Option<Entity> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        rig.animator.skel.by_name.get(name).and_then(|&b| rig.animator.nodes.get(b).copied())
     }
 
     /// The real arms rig available for hidden draws [design: pipboy_arm.rs].
@@ -5704,7 +5749,7 @@ fn drive_body(
         (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, Option<Res<crate::scope_view::ScopeCompositeTargets>>, Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
         (Res<crate::weapon_lower::Ahead>, ResMut<nvf_play::player::Lunge>, Option<Res<nvf_play::console::ShowFirstPerson>>, Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::inertia::MovementInertia>>, Option<ResMut<PlayerBlows>>, Option<Res<nvf_play::photo_mode::PhotoMode>>),
     ),
-    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_play::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_play::codemod_p4a::RootMotionOverride>>)),
+    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod, headset)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_play::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_play::codemod_p4a::RootMotionOverride>>, Option<Res<nvf_play::player::HeadsetView>>)),
 ) {
     let state = &mut *state;
     // Third-person body motion's main switch, said at the start and when it changes.
@@ -6417,12 +6462,15 @@ fn drive_body(
             sprint: sprint_share,
             winded: if advanced && state.head_bob { winded } else { 0.0 },
         });
+        // A headset's view is the wearer's head: no bob, breath, landing dip or shot's nudge
+        // moves it (`nvf_play::player::HeadsetView`).
+        let o = if headset.is_some() { Vec3::ZERO } else { o };
         at = [at[0] + o.x, at[1] + o.y, at[2] + o.z];
         moved[1] = o != Vec3::ZERO;
     }
     // A code mod's dip of the first-person view (a slide's, `motion-out.view`): the whole
     // arms rig lower, as the head bob moves it, and rolled below with the sprint's roll.
-    let mod_view = root_by_mod.as_deref().and_then(|r| r.player_view).filter(|_| !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none());
+    let mod_view = root_by_mod.as_deref().and_then(|r| r.player_view).filter(|_| !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none() && headset.is_none());
     if let Some([drop, _]) = mod_view {
         at[2] -= drop;
     }

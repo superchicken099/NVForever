@@ -539,7 +539,7 @@ impl Sprint {
 }
 
 /// The player's AP, through the script runtime (`None` without one).
-fn player_ap(script: Option<&mut crate::script::ScriptState>, sim: Option<&mut crate::sim::SimState>) -> Option<Ap> {
+pub(crate) fn player_ap(script: Option<&mut crate::script::ScriptState>, sim: Option<&mut crate::sim::SimState>) -> Option<Ap> {
     use fnv_game::actor_values::ACTION_POINTS;
     let (rt, sim) = (script?.rt.as_mut()?, sim?);
     crate::script::with_world(rt, sim, |rt| {
@@ -551,7 +551,7 @@ fn player_ap(script: Option<&mut crate::script::ScriptState>, sim: Option<&mut c
 }
 
 /// Spend `amount` of the player's AP, as the game's AP costs are spent.
-fn spend_ap(script: Option<&mut crate::script::ScriptState>, sim: Option<&mut crate::sim::SimState>, amount: f32) {
+pub(crate) fn spend_ap(script: Option<&mut crate::script::ScriptState>, sim: Option<&mut crate::sim::SimState>, amount: f32) {
     use fnv_game::actor_values::ACTION_POINTS;
     let (Some(rt), Some(sim)) = (script.and_then(|s| s.rt.as_mut()), sim) else { return };
     crate::script::with_world(rt, sim, |rt| {

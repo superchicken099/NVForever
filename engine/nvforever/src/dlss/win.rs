@@ -82,6 +82,8 @@ struct Spike {
     phase: Phase,
     /// The evaluate's state while the spike is active (DLSS supported, its functions fetched).
     eval: Option<Evaluator>,
+    /// Evaluators of further viewports (VR's right eye is viewport 1), made on first use.
+    extra: Vec<Evaluator>,
     /// The checked files, held open until Streamline is shut down; `None` once it is.
     pins: Option<Pins>,
     /// DLSS Frame Generation (#2317): DLSS-G and Reflex were requested in `slInit` and the merged
@@ -338,7 +340,7 @@ pub(super) fn start(app: &mut App) {
         FG_KEPT_LOADED.store(true, std::sync::atomic::Ordering::Relaxed);
         FG_ON.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    *state() = Some(Spike { api, phase: Phase::Initialised, eval: None, pins: Some(Pins { _interposer: accepted, _folder: second_pass }), fg });
+    *state() = Some(Spike { api, phase: Phase::Initialised, eval: None, extra: Vec::new(), pins: Some(Pins { _interposer: accepted, _folder: second_pass }), fg });
     let mut settings = app.world_mut().get_resource_or_init::<RawVulkanInitSettings>();
     // SAFETY: the interposer exports `vkGetInstanceProcAddr` and forwards what it does not
     // intercept to the system's loader [documented: `src/wrapper.cpp:2365-2403`]; `load` keeps it
@@ -1156,8 +1158,25 @@ fn dlss_functions(api: &Api) -> Option<(SlDlssGetOptimalSettings, SlDlssSetOptio
 /// One frame's evaluate (`evaluate.rs`), with the spike's state locked for it.
 pub(super) fn evaluate(ctx: &mut RenderContext, frame: &Frame) -> Outcome {
     let mut guard = state();
-    let Some(Spike { api, phase: Phase::Holding(held), eval: Some(eval), .. }) = guard.as_mut() else { return Outcome::Fallback };
+    let Some(Spike { api, phase: Phase::Holding(held), eval: Some(eval), extra, .. }) = guard.as_mut() else { return Outcome::Fallback };
+    let Some(eval) = evaluator_for(eval, extra, frame.viewport) else { return Outcome::Fallback };
     eval.frame(api, held, ctx, frame)
+}
+
+/// The evaluator of `viewport`: the first one for viewport 0, else one of `extra`, made the
+/// first time it is asked for (at most 3 more).
+fn evaluator_for<'a>(first: &'a mut Evaluator, extra: &'a mut Vec<Evaluator>, viewport: u32) -> Option<&'a mut Evaluator> {
+    if viewport == first.viewport {
+        return Some(first);
+    }
+    if !extra.iter().any(|e| e.viewport == viewport) {
+        if extra.len() >= 3 {
+            return None;
+        }
+        note(Level::INFO, format!("viewport {viewport}: a second DLSS view (VR's right eye) gets its own options and history"));
+        extra.push(first.for_viewport(viewport));
+    }
+    extra.iter_mut().find(|e| e.viewport == viewport)
 }
 
 /// `slDLSSGetOptimalSettings` for a key (`evaluate.rs`), with the spike's state locked for it.
@@ -1197,9 +1216,10 @@ pub(super) fn dlss_history_stale() -> bool {
 
 /// DLSS's options for a key and a model before the frame is recorded (`evaluate.rs` "Before the
 /// frame").
-pub(super) fn configure(key: Key, model: DlssModel, range: Optimal) {
+pub(super) fn configure(viewport: u32, key: Key, model: DlssModel, range: Optimal) {
     let mut guard = state();
-    let Some(Spike { api, phase: Phase::Holding(held), eval: Some(eval), .. }) = guard.as_mut() else { return };
+    let Some(Spike { api, phase: Phase::Holding(held), eval: Some(eval), extra, .. }) = guard.as_mut() else { return };
+    let Some(eval) = evaluator_for(eval, extra, viewport) else { return };
     eval.configure(api, held, OptionsKey { key, model }, range);
 }
 
@@ -1207,8 +1227,11 @@ pub(super) fn configure(key: Key, model: DlssModel, range: Optimal) {
 /// options are set (`evaluate.rs` `Evaluator::release`); nothing otherwise.
 pub(super) fn release() {
     let mut guard = state();
-    let Some(Spike { api, phase: Phase::Holding(held), eval: Some(eval), .. }) = guard.as_mut() else { return };
+    let Some(Spike { api, phase: Phase::Holding(held), eval: Some(eval), extra, .. }) = guard.as_mut() else { return };
     eval.release(api, held);
+    for e in extra.iter_mut() {
+        e.release(api, held);
+    }
 }
 
 /// The adapter's `VkPhysicalDevice` and its LUID when the driver says the LUID is valid
@@ -1254,6 +1277,15 @@ pub(super) fn shutdown() {
                 }
                 eval.report();
             }
+            for e in &spike.extra {
+                if e.options_set {
+                    let viewport = ViewportHandle::new(e.viewport);
+                    // SAFETY: after the GPU drain; a viewport handle from its constructor.
+                    let freed = unsafe { (spike.api.free_resources)(FEATURE_DLSS, &viewport) };
+                    note(if freed.is_ok() { Level::INFO } else { Level::WARN }, format!("shutdown: slFreeResources(DLSS, viewport {}) {}", e.viewport, freed.name()));
+                }
+                e.report();
+            }
             // DLSS-G's resources for the viewport freed after the drain, before slShutdown; then
             // the frame calls go.
             if dlssg == Some(true) {
@@ -1289,6 +1321,7 @@ pub(super) fn shutdown() {
             // last ones (the evaluates' textures and views went with their completion callbacks
             // during the poll in 1).
             drop(spike.eval);
+            drop(spike.extra);
             let Held { queue, device, adapter, instance } = held;
             drop(queue);
             drop(device);

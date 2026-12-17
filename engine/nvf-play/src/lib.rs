@@ -64,6 +64,8 @@ pub mod controller_aim;
 pub mod coop_companions;
 pub mod coop_downed;
 pub mod coop_hold;
+pub mod hand_melee;
+pub mod headset_texts;
 pub mod coop_skip;
 pub mod coop_mates;
 pub mod coop_subtitles;
@@ -133,6 +135,7 @@ pub mod interface;
 pub mod intro;
 pub mod levelup;
 pub mod hotkeys;
+pub mod head_follow;
 pub mod hud;
 pub mod hud_readability;
 pub mod hud_breath;
@@ -343,6 +346,66 @@ pub enum PlaySet {
 /// Marks the `Camera3d` that is the player's eyes.
 #[derive(Component)]
 pub struct PlayerCamera;
+
+/// VR (nvforever's `vr` module): the line the player's weapon points along, from the tracked
+/// hand (origin and unit direction, game space). While set, the player's shots leave from it
+/// instead of the eye's view; `None` keeps the view's aim.
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct HandAim {
+    pub line: Option<([f32; 3], [f32; 3])>,
+    /// The weapon's muzzle where the hand holds it (game space), once the drawn weapon is
+    /// placed in the hand; the shots' effects leave from it.
+    pub muzzle: Option<[f32; 3]>,
+    /// The right hand's ray (game space: origin, unit direction) while it is tracked and the
+    /// player plays, weapon out or not: what the grab picks and holds along (`grab`), as
+    /// FNVVR Reborn holds objects in the hand.
+    pub reach: Option<([f32; 3], [f32; 3])>,
+    /// The left hand's ray, as `reach`: with it, what the player would activate is picked
+    /// along the hands (`activate::find_target`, `activate::choose_hand`).
+    pub reach_left: Option<([f32; 3], [f32; 3])>,
+    /// The hands' blades this frame, left and right (nvforever vr/hands.rs): what they touch
+    /// takes the melee weapon's or the fist's hit (`hand_melee`, `combat::melee`).
+    pub blades: [Option<hand_melee::BladeSweep>; 2],
+    /// The hand's swing pressing Use now is a charged one (the trigger held first, nvforever
+    /// vr/hands.rs): a power attack, at its action points' cost (`combat::melee`, FNVVR
+    /// Reborn's power attacks); the blade's touches during it are power blows.
+    pub power_swing: bool,
+    /// The melee weapon in the hand is automatic (`combat::melee` says): the trigger stays the
+    /// game's attack, its blows land on what the blade touches.
+    pub melee_auto: bool,
+    /// The hands free to push loose objects (game space, left and right; nvforever
+    /// vr/input.rs): the physics' hand pushers go there (`grab::hand_pushers`,
+    /// `fnv_phys::hands`).
+    pub pushers: [Option<[f32; 3]>; 2],
+    /// The right hand is at the chest: an item let go of there goes into the inventory
+    /// (`grab`, FNVVR Reborn's `vrGrabAtChest`).
+    pub at_chest: bool,
+    /// The hand throws now (nvforever vr/hands.rs: the trigger let go while the hand moved
+    /// fast, FNVVR Reborn's throw): the thrown weapon leaves this frame along `line`, at
+    /// this share of the game's throw speed (`combat`). One frame.
+    pub throw: Option<f32>,
+    /// The headset's eyes (game space) while it is tracked: whom the actors look at
+    /// (nvforever `head_look`), FNVVR Reborn's NPC gaze.
+    pub head: Option<[f32; 3]>,
+}
+
+/// VR (nvforever's `vr/laser.rs`): the ray of the controller that points at the interface
+/// (Bevy space: origin and unit direction). While set, the Pip-Boy's screen on the arm
+/// follows it instead of the window's pointer (nvforever `pipboy_arm`); the laser presses
+/// the mouse's left button for the trigger.
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct HandPointer {
+    pub ray: Option<(Vec3, Vec3)>,
+    /// How far along `ray` (world units) it met the Pip-Boy last frame (nvforever
+    /// `pipboy_arm`): from it the VR finger's distance to the glass, which touches the
+    /// screen (vr/laser.rs).
+    pub hit: Option<f32>,
+    /// The Pip-Boy's canvas point (pixels) under `ray` last frame, on its screen: the VR
+    /// finger's slides along the glass scroll by it (vr/laser.rs).
+    pub at: Option<Vec2>,
+    /// The screen shows a map (DATA's world or local map): a finger's slide drags it.
+    pub map: bool,
+}
 
 /// Marks a render entity spawned for a reference (its FormID): by nvforever for placed
 /// references, by [`dropped`] for references the simulation created (dropped items), so

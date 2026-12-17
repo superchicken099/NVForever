@@ -848,9 +848,11 @@ fn update(
     mut models: ModelCtx,
     setting: Option<Res<KillCamSetting>>,
     mouse: Option<Res<ButtonInput<MouseButton>>>,
-    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (tweaks, headset): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::player::HeadsetView>>),
 ) {
-    let setting = setting.map_or_else(KillCamSetting::default, |s| *s);
+    // A headset's view is the wearer's head: no camera flies it round the kill
+    // (`crate::player::HeadsetView`; the setting itself is left as it is).
+    let setting = if headset.is_some() { KillCamSetting::Off } else { setting.map_or_else(KillCamSetting::default, |s| *s) };
     // The player's tweak: a right click ends the camera [design: docs/design/tweaks.md;
     // the plugin also uses Tab, which opens the Pip-Boy here].
     let skip_key = tweaks.as_ref().is_some_and(|t| t.kill_cam_exit_key) && mouse.is_some_and(|m| m.just_pressed(MouseButton::Right));

@@ -23,6 +23,8 @@ pub struct AutoExposurePipeline {
 pub struct ViewAutoExposurePipeline {
     pub histogram_pipeline: CachedComputePipelineId,
     pub mean_luminance_pipeline: CachedComputePipelineId,
+    /// NVForever (VR): applies a donor view's exposure (`AutoExposureSharing::Receiver`).
+    pub apply_pipeline: CachedComputePipelineId,
     pub compensation_curve: Handle<AutoExposureCompensationCurve>,
     pub metering_mask: Handle<Image>,
 }
@@ -43,6 +45,7 @@ pub struct AutoExposureUniform {
 pub enum AutoExposurePass {
     Histogram,
     Average,
+    Apply,
 }
 
 pub const HISTOGRAM_BIN_COUNT: u64 = 64;
@@ -82,6 +85,7 @@ impl SpecializedComputePipeline for AutoExposurePipeline {
             entry_point: Some(match pass {
                 AutoExposurePass::Histogram => "compute_histogram".into(),
                 AutoExposurePass::Average => "compute_average".into(),
+                AutoExposurePass::Apply => "apply_exposure".into(),
             }),
             ..default()
         }

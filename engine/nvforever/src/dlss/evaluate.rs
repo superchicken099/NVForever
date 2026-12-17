@@ -115,6 +115,10 @@ use super::{note, Frame, Outcome};
 /// The one viewport id (any value the host picks [documented: `ProgrammingGuide.md:646-656`]).
 pub(super) const VIEWPORT: u32 = 0;
 
+/// The frame token of the render frame being drawn, shared by its viewports: (render frame,
+/// token pointer).
+static SHARED_TOKEN: std::sync::Mutex<(Option<u32>, usize)> = std::sync::Mutex::new((None, 0));
+
 /// The output's alpha set to 1: a full-screen triangle writing only alpha.
 const ALPHA_ONE_WGSL: &str = "
 @vertex
@@ -355,7 +359,7 @@ pub(super) struct OptionsKey {
 }
 
 impl OptionsKey {
-    /// For the log: the key's text, then `model <name>` (`model Default` when NVIDIA picks).
+    /// For the log: the key's text, then `model <name>` (`model E`, `model F`).
     pub(super) fn describe(&self) -> String {
         format!("{}, model {}", self.key.describe(), self.model.name())
     }
@@ -405,6 +409,8 @@ struct Options {
 
 /// The evaluate's state, in the spike's state while it is active.
 pub(super) struct Evaluator {
+    /// The Streamline viewport this evaluator draws (0: the world camera; VR's right eye 1).
+    pub(super) viewport: u32,
     get_optimal_settings: SlDlssGetOptimalSettings,
     set_options: SlDlssSetOptions,
     options: Option<Options>,
@@ -441,6 +447,7 @@ pub(super) struct Evaluator {
 impl Evaluator {
     pub(super) fn new(get_optimal_settings: SlDlssGetOptimalSettings, set_options: SlDlssSetOptions) -> Self {
         Self {
+            viewport: VIEWPORT,
             get_optimal_settings,
             set_options,
             options: None,
@@ -462,10 +469,18 @@ impl Evaluator {
         }
     }
 
+    /// A fresh evaluator for another viewport (VR's second eye), with the same functions: each
+    /// viewport has its own options, history and resources in Streamline.
+    pub(super) fn for_viewport(&self, viewport: u32) -> Self {
+        let mut e = Self::new(self.get_optimal_settings, self.set_options);
+        e.viewport = viewport;
+        e
+    }
+
     /// `slDLSSGetOptimalSettings` for a key (the view preparation asks, `sizing::OptimalSizes`).
     pub(super) fn optimal_settings(&self, key: Key) -> Result<Optimal, String> {
         // The model does not enter the optimal settings (`sizing::Key`).
-        let options = options(OptionsKey { key, model: DlssModel::Default });
+        let options = options(OptionsKey { key, model: DlssModel::E });
         let mut settings = DlssOptimalSettings::new();
         // SAFETY: both structures from their constructors, alive for the call.
         let r = unsafe { (self.get_optimal_settings)(&options, &mut settings) };
@@ -508,12 +523,13 @@ impl Evaluator {
                 self.failed += 1;
                 return;
             }
-            let freed = free(api);
+            let freed = free(api, self.viewport);
+            let vp = self.viewport;
             self.recreated += 1;
             note(
                 if freed.is_ok() { Level::INFO } else { Level::WARN },
                 format!(
-                    "recreate: {} -> {}: GPU drained, slFreeResources(DLSS, viewport {VIEWPORT}) {} (model {} -> {})",
+                    "recreate: {} -> {}: GPU drained, slFreeResources(DLSS, viewport {vp}) {} (model {} -> {})",
                     previous.map_or_else(|| "none".to_string(), |k| k.key.describe()),
                     wanted.key.describe(),
                     freed.name(),
@@ -522,7 +538,7 @@ impl Evaluator {
                 ),
             );
         }
-        let viewport = ViewportHandle::new(VIEWPORT);
+        let viewport = ViewportHandle::new(self.viewport);
         let options = options(wanted);
         // SAFETY: from its constructor; Streamline copies the options [documented: src/dlssEntry.cpp:1058-1063].
         let r = unsafe { (self.set_options)(&viewport, &options) };
@@ -563,10 +579,11 @@ impl Evaluator {
             self.forget_options(false);
             return;
         }
-        let freed = free(api);
+        let freed = free(api, self.viewport);
+        let vp = self.viewport;
         note(
             if freed.is_ok() { Level::INFO } else { Level::WARN },
-            format!("free: DLSS stopped drawing: GPU drained, slFreeResources(DLSS, viewport {VIEWPORT}) {}", freed.name()),
+            format!("free: DLSS stopped drawing: GPU drained, slFreeResources(DLSS, viewport {vp}) {}", freed.name()),
         );
         self.forget_options(freed.is_ok());
     }
@@ -630,8 +647,10 @@ impl Evaluator {
         let depth_view = frame.depth.create_view(&wgpu::TextureViewDescriptor { label: Some("dlss_depth"), aspect: wgpu::TextureAspect::DepthOnly, ..default() });
         let color_in: &wgpu::Texture = frame.target.main_texture().deref();
         let color_in_view: &wgpu::TextureView = frame.target.main_texture_view().deref();
-        let output: &wgpu::Texture = frame.target.main_texture_other().deref();
-        let output_view: &wgpu::TextureView = frame.target.main_texture_other_view().deref();
+        let (output, output_view): (&wgpu::Texture, &wgpu::TextureView) = match frame.late {
+            Some(late) => (&late.texture, &late.view),
+            None => (frame.target.main_texture_other().deref(), frame.target.main_texture_other_view().deref()),
+        };
         let described = {
             // SAFETY: only read.
             let Some(adapter) = (unsafe { held.adapter.as_hal::<wgpu::hal::api::Vulkan>() }) else {
@@ -664,13 +683,22 @@ impl Evaluator {
         // 2. Frame token and constants, unless the frame numbers are ours (the module comment).
         let ours = frame.frame_index.filter(|_| super::frame_token::active());
         let mut token: *mut FrameToken = std::ptr::null_mut();
-        let viewport = ViewportHandle::new(VIEWPORT);
+        let viewport = ViewportHandle::new(self.viewport);
         if ours.is_none() {
-            // SAFETY: an out pointer; a null frame index lets Streamline count frames.
-            let r = unsafe { (api.get_new_frame_token)(&mut token, std::ptr::null()) };
-            if !r.is_ok() || token.is_null() {
-                return self.failed_call("slGetNewFrameToken", r);
+            // One token a frame for all its viewports (VR's two eyes): a second
+            // slGetNewFrameToken in the frame would count another frame.
+            let mut shared = SHARED_TOKEN.lock().unwrap_or_else(|p| p.into_inner());
+            if shared.0 == Some(frame.render_frame) && shared.1 != 0 {
+                token = shared.1 as *mut FrameToken;
+            } else {
+                // SAFETY: an out pointer; a null frame index lets Streamline count frames.
+                let r = unsafe { (api.get_new_frame_token)(&mut token, std::ptr::null()) };
+                if !r.is_ok() || token.is_null() {
+                    return self.failed_call("slGetNewFrameToken", r);
+                }
+                *shared = (Some(frame.render_frame), token as usize);
             }
+            drop(shared);
             let reset = frame.reset || !self.previous_was_dlss;
             let constants = constants(frame, previous, reset);
             // SAFETY: constants from their constructor; the token is Streamline's own, valid for
@@ -999,8 +1027,8 @@ fn drain(held: &Held) -> Result<(), String> {
 
 /// `slFreeResources(DLSS, viewport 0)`: it releases the NGX feature at once [documented:
 /// `src/dlssEntry.cpp:884-902`], so only after [`drain`].
-fn free(api: &Api) -> SlResult {
-    let viewport = ViewportHandle::new(VIEWPORT);
+fn free(api: &Api, viewport: u32) -> SlResult {
+    let viewport = ViewportHandle::new(viewport);
     // SAFETY: called after the GPU drain; a viewport handle from its constructor.
     unsafe { (api.free_resources)(FEATURE_DLSS, &viewport) }
 }
@@ -1236,7 +1264,7 @@ mod tests {
     }
 
     fn key(width: u32) -> OptionsKey {
-        OptionsKey { key: Key { quality: crate::upscaler::UpscaleQuality::Quality, output: UVec2::new(width, 720), hdr: true }, model: DlssModel::Default }
+        OptionsKey { key: Key { quality: crate::upscaler::UpscaleQuality::Quality, output: UVec2::new(width, 720), hdr: true }, model: DlssModel::E }
     }
 
     fn range() -> Optimal {
@@ -1254,16 +1282,16 @@ mod tests {
         assert_eq!(eval.plan(first), Plan::Keep, "set for this key and model");
         assert_eq!(eval.proof.started, 1);
         // Each model: options set again, the viewport freed first.
-        for model in [DlssModel::J, DlssModel::K, DlssModel::L, DlssModel::M, DlssModel::Default] {
+        for model in [DlssModel::F, DlssModel::E] {
             let wanted = OptionsKey { model, ..first };
-            if model != DlssModel::Default {
+            if model != DlssModel::E {
                 assert_eq!(eval.plan(wanted), Plan::Set { free_first: true }, "{model:?}");
             }
             eval.set_for(wanted, range());
             assert_eq!(eval.plan(wanted), Plan::Keep);
         }
-        assert_eq!(eval.proof.started, 6, "a generation per model");
-        assert!(eval.proof.current.is_some_and(|g| g.key.model == DlssModel::Default));
+        assert_eq!(eval.proof.started, 3, "a generation per model");
+        assert!(eval.proof.current.is_some_and(|g| g.key.model == DlssModel::E));
         // A mode change at the same model is one too, as before.
         let balanced = OptionsKey { key: Key { quality: crate::upscaler::UpscaleQuality::Balanced, ..first.key }, ..first };
         assert_eq!(eval.plan(balanced), Plan::Set { free_first: true });
@@ -1301,9 +1329,9 @@ mod tests {
 
     #[test]
     fn the_options_line_and_the_key_name_the_model() {
-        assert_eq!(key(1280).describe(), "Quality (MaxQuality), 1280x720 output, HDR on, model Default");
-        assert_eq!(OptionsKey { model: DlssModel::L, ..key(1280) }.describe(), "Quality (MaxQuality), 1280x720 output, HDR on, model L");
-        assert_ne!(OptionsKey { model: DlssModel::J, ..key(1280) }, key(1280), "the model is part of the options key");
+        assert_eq!(key(1280).describe(), "Quality (MaxQuality), 1280x720 output, HDR on, model E");
+        assert_eq!(OptionsKey { model: DlssModel::F, ..key(1280) }.describe(), "Quality (MaxQuality), 1280x720 output, HDR on, model F");
+        assert_ne!(OptionsKey { model: DlssModel::F, ..key(1280) }, key(1280), "the model is part of the options key");
     }
 
     #[test]
@@ -1359,7 +1387,7 @@ mod tests {
         let (level, text) = proof.sampled(1, Some(Sample::Observed { mean: [0.5, 0.25, 0.125], texels: 256 })).unwrap();
         assert_eq!(level, Level::INFO);
         assert!(text.starts_with("output observed: "), "{text}");
-        assert!(text.ends_with(", generation 1, mean RGB 0.5000 0.2500 0.1250 over 256 texels, model Default"), "{text}");
+        assert!(text.ends_with(", generation 1, mean RGB 0.5000 0.2500 0.1250 over 256 texels, model E"), "{text}");
         assert!(text.starts_with(&format!("output observed: {}, generation 1,", key(1280).key.describe())), "the key's text as before: {text}");
         for _ in 0..100 {
             assert_eq!(proof.due(false), None, "once per generation");
@@ -1437,14 +1465,14 @@ mod tests {
     #[test]
     fn options_carry_the_mode_size_and_hdr() {
         use crate::upscaler::UpscaleQuality;
-        let o = options(OptionsKey { key: Key { quality: UpscaleQuality::UltraPerformance, output: UVec2::new(2560, 1440), hdr: true }, model: DlssModel::Default });
+        let o = options(OptionsKey { key: Key { quality: UpscaleQuality::UltraPerformance, output: UVec2::new(2560, 1440), hdr: true }, model: DlssModel::E });
         assert_eq!((o.mode, o.output_width, o.output_height), (sizing::MODE_ULTRA_PERFORMANCE, 2560, 1440));
         assert_eq!((o.color_buffers_hdr, o.use_auto_exposure, o.alpha_upscaling_enabled), (BOOL_TRUE, BOOL_TRUE, BOOL_FALSE));
-        let o = options(OptionsKey { key: Key { quality: UpscaleQuality::NativeAa, output: UVec2::new(1280, 720), hdr: false }, model: DlssModel::Default });
+        let o = options(OptionsKey { key: Key { quality: UpscaleQuality::NativeAa, output: UVec2::new(1280, 720), hdr: false }, model: DlssModel::E });
         assert_eq!((o.mode, o.color_buffers_hdr), (sizing::MODE_DLAA, BOOL_FALSE));
     }
 
-    /// The model's preset reaches all six per-mode fields (whatever the mode), Default 0 in each.
+    /// The model's preset reaches all six per-mode fields (whatever the mode), E 5 in each.
     #[test]
     fn the_model_reaches_every_modes_preset() {
         use crate::upscaler::UpscaleQuality;
@@ -1456,10 +1484,10 @@ mod tests {
                 assert_eq!(o.mode, sizing::mode(quality), "the mode untouched");
             }
         }
-        let o = options(OptionsKey { model: DlssModel::Default, ..key(1280) });
-        assert_eq!(presets(&o), [0; 6], "Default: eDefault in every field, as before");
-        let o = options(OptionsKey { model: DlssModel::M, ..key(1280) });
-        assert_eq!(presets(&o), [13; 6], "ePresetM");
+        let o = options(OptionsKey { model: DlssModel::E, ..key(1280) });
+        assert_eq!(presets(&o), [5; 6], "E: ePresetE in every field, never eDefault");
+        let o = options(OptionsKey { model: DlssModel::F, ..key(1280) });
+        assert_eq!(presets(&o), [6; 6], "ePresetF");
     }
 
     #[test]

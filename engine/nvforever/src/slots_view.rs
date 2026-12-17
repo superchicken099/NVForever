@@ -107,9 +107,21 @@ pub struct SlotsViewPlugin;
 
 impl Plugin for SlotsViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (drums, camera).chain().after(crate::advance_animations).after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync))
+        app.init_resource::<SlotLever>().add_systems(Update, (drums, camera).chain().after(crate::advance_animations).after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync))
             .add_systems(Last, report);
     }
+}
+
+/// The lever (the arm) of the player's machine, for VR's hand on it (vr/slot_lever.rs, as
+/// FNVVR Reborn's `VrSlotLever`): its node and its place at rest; while `vr_angle` is set the
+/// hand's angle turns it (about its X, towards the machine's front) instead of the pull's
+/// animation.
+#[derive(Resource, Default)]
+pub struct SlotLever {
+    pub arm: Option<(Entity, Transform)>,
+    pub vr_angle: Option<f32>,
+    /// The game's own pull is playing on it.
+    pub pulling: bool,
 }
 
 /// A machine's drums as drawn.
@@ -513,6 +525,7 @@ fn drums(
     sim: Option<Res<nvf_play::sim::SimState>>,
     play: Option<Res<nvf_play::PlayWorld>>,
     mut reels3d: ResMut<SlotsReels3d>,
+    mut lever: ResMut<SlotLever>,
 ) {
     let now = time.elapsed_secs();
     // Take away the drums of machines no longer in use.
@@ -603,6 +616,15 @@ fn drums(
     }
     let mine = screen.0.as_ref().and_then(|s| s.machine).is_some_and(|m| views.drawn.contains_key(&m));
     reels3d.set_if_neq(SlotsReels3d(mine));
+    // VR's hand on the lever of the player's machine, when the game's pull is not playing.
+    let drawn = screen.0.as_ref().and_then(|s| s.machine).and_then(|m| views.drawn.get(&m));
+    lever.arm = drawn.and_then(|d| d.arm);
+    lever.pulling = drawn.is_some_and(|d| d.pulled_at.is_some());
+    if let (Some((e, stored)), Some(a), false) = (lever.arm, lever.vr_angle, lever.pulling) {
+        if let Ok(mut tr) = transforms.get_mut(e) {
+            *tr = Transform { rotation: stored.rotation * Quat::from_rotation_x(a), ..stored };
+        }
+    }
 }
 
 /// The camera's shots.

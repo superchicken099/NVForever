@@ -837,6 +837,12 @@ pub(crate) struct Frame<'a> {
     /// The frame's Streamline number (`Presenting::frame` plus one), for the Frame Generation
     /// frame tokens of DLSS Frame Generation (`frame_token.rs`); `None` without latency's frame counter.
     pub frame_index: Option<u32>,
+    /// The Streamline viewport (0: the world camera; VR's right eye 1).
+    pub viewport: u32,
+    /// The render world's frame number, for one frame token a frame over the viewports.
+    pub render_frame: u32,
+    /// A late view's own output (prep.rs `LateUpscale`) in place of the other main texture.
+    pub late: Option<&'a crate::upscaler::prep::LateTarget>,
 }
 
 /// What [`dlss_pass`] does after [`evaluate`].
@@ -910,7 +916,9 @@ impl Plugin for DlssPassPlugin {
                     .before(crate::fsr::fsr_pass)
                     .before(bevy::post_process::bloom::bloom)
                     .before(crate::post::bright_pass_hdr),
-            );
+            )
+            // A late view's (prep.rs `LateUpscale`): after every post pass.
+            .add_systems(bevy::core_pipeline::Core3d, dlss_pass_late.after(bevy::core_pipeline::Core3dSystems::PostProcess).before(bevy::core_pipeline::upscaling::upscaling));
         // DLSS Frame Generation's render systems (#2317, `frame_gen.rs`); each does nothing
         // unless DLSS-G was kept loaded.
         #[cfg(windows)]
@@ -947,23 +955,28 @@ fn release_now(main: DlssMainState, dlss_view: bool) -> bool {
 /// DLSS stops drawing ([`release_now`]), its resources are freed the same way (`win::release`),
 /// also when DLSS was given up on.
 pub(crate) fn configure(views: Query<(&ExtractedView, &PreparedUpscale)>, sizes: Res<OptimalSizes>, main: Res<DlssMainState>) {
-    let dlss_view = views.iter().find_map(|(view, prepared)| match prepared.camera.settings {
-        UpscaleSettings::Dlss(quality) => Some((view, quality)),
-        UpscaleSettings::Fsr(_) | UpscaleSettings::Sgsr2(_) | UpscaleSettings::Bilinear(_) | UpscaleSettings::Scale(_) => None,
-    });
-    if release_now(*main, dlss_view.is_some()) {
+    // Each DLSS camera's viewport (VR draws two): its own options.
+    let dlss_views: Vec<_> = views
+        .iter()
+        .filter_map(|(view, prepared)| match prepared.camera.settings {
+            UpscaleSettings::Dlss(quality) => Some((view, quality, prepared.camera.dlss_viewport, prepared.output_size)),
+            UpscaleSettings::Fsr(_) | UpscaleSettings::Sgsr2(_) | UpscaleSettings::Bilinear(_) | UpscaleSettings::Scale(_) => None,
+        })
+        .collect();
+    if release_now(*main, !dlss_views.is_empty()) {
         release();
     }
-    let Some((view, quality)) = dlss_view else { return };
-    if !ready() {
+    if dlss_views.is_empty() || !ready() {
         return;
     }
-    let key = sizing::Key { quality, output: view.viewport.zw(), hdr: sizing::hdr_format(view.target_format) };
-    let Some(optimal) = sizes.cached(key) else { return };
-    #[cfg(windows)]
-    win::configure(key, main.model, optimal);
-    #[cfg(not(windows))]
-    let _ = (optimal, main.model);
+    for (view, quality, viewport, output) in dlss_views {
+        let key = sizing::Key { quality, output, hdr: sizing::hdr_format(view.target_format) };
+        let Some(optimal) = sizes.cached(key) else { continue };
+        #[cfg(windows)]
+        win::configure(viewport, key, main.model, optimal);
+        #[cfg(not(windows))]
+        let _ = (optimal, main.model, viewport);
+    }
 }
 
 /// The Streamline frame number of the frame the render world draws (`frame_token::index_of`);
@@ -999,9 +1012,40 @@ pub(crate) fn dlss_pass(
     upscale: Res<UpscaleRenderer>,
     device: Res<RenderDevice>,
     presenting: Option<Res<crate::anti_lag::Presenting>>,
+    frame_count: Option<Res<bevy::diagnostic::FrameCount>>,
+    ctx: RenderContext,
+) {
+    dlss_body(false, view, upscale, device, presenting, frame_count, ctx);
+}
+
+/// [`dlss_pass`] for a late view (prep.rs `LateUpscale`), after the post passes: the finished
+/// render-size picture into the view's own output.
+#[allow(clippy::type_complexity)]
+pub(crate) fn dlss_pass_late(
+    view: ViewQuery<(&ViewTarget, &PreparedUpscale, Option<&ViewPrepassTextures>, &TemporalJitter, &ExtractedView, Option<&PreviousViewData>)>,
+    upscale: Res<UpscaleRenderer>,
+    device: Res<RenderDevice>,
+    presenting: Option<Res<crate::anti_lag::Presenting>>,
+    frame_count: Option<Res<bevy::diagnostic::FrameCount>>,
+    ctx: RenderContext,
+) {
+    dlss_body(true, view, upscale, device, presenting, frame_count, ctx);
+}
+
+#[allow(clippy::type_complexity)]
+fn dlss_body(
+    late: bool,
+    view: ViewQuery<(&ViewTarget, &PreparedUpscale, Option<&ViewPrepassTextures>, &TemporalJitter, &ExtractedView, Option<&PreviousViewData>)>,
+    upscale: Res<UpscaleRenderer>,
+    device: Res<RenderDevice>,
+    presenting: Option<Res<crate::anti_lag::Presenting>>,
+    frame_count: Option<Res<bevy::diagnostic::FrameCount>>,
     mut ctx: RenderContext,
 ) {
     let (target, prepared, prepass, jitter, extracted, previous) = view.into_inner();
+    if prepared.late.is_some() != late {
+        return;
+    }
     let UpscaleSettings::Dlss(quality) = prepared.camera.settings else { return };
     let Some(common) = &upscale.0 else { return };
     debug_assert!(!prep::allocates_fsr_state(Upscaler::Dlss));
@@ -1038,6 +1082,9 @@ pub(crate) fn dlss_pass(
             fov: prepared.camera.fov,
             reset,
             frame_index: frame_index(presenting.as_deref()),
+            viewport: prepared.camera.dlss_viewport,
+            render_frame: frame_count.as_ref().map_or(0, |f| f.0),
+            late: prepared.late.as_ref(),
         },
     );
     let encoder = ctx.command_encoder();
@@ -1048,7 +1095,9 @@ pub(crate) fn dlss_pass(
             if prepared.camera.screen_mark {
                 common.restore_alpha(device, encoder, prepared, target);
             }
-            target.post_process_write();
+            if !late {
+                target.post_process_write();
+            }
             prepared.history_valid.store(true, Ordering::Relaxed);
         }
         Outcome::Fallback => {
@@ -1212,13 +1261,13 @@ mod tests {
     /// them.
     #[test]
     fn resources_are_freed_only_when_dlss_stopped_drawing() {
-        let state = |drawing| DlssMainState { model: DlssModel::L, drawing };
+        let state = |drawing| DlssMainState { model: DlssModel::F, drawing };
         assert!(release_now(state(Some(false)), false), "FSR or off is the effective choice");
         assert!(!release_now(state(Some(false)), true), "a DLSS view this frame: not yet");
         assert!(!release_now(state(Some(true)), false), "DLSS still the choice (a loading screen, a camera made again)");
         assert!(!release_now(state(Some(true)), true));
         assert!(!release_now(state(None), false), "no status yet");
-        assert_eq!(DlssMainState::default(), DlssMainState { model: DlssModel::Default, drawing: None });
+        assert_eq!(DlssMainState::default(), DlssMainState { model: DlssModel::E, drawing: None });
     }
 
     #[test]

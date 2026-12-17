@@ -146,7 +146,7 @@ pub fn named_choices(key: &str) -> Option<Vec<Choice>> {
         "button-style" => &["Auto", "Xbox", "PlayStation"],
         "upscaler" => &["Off", "FSR 3.1", "DLSS", "SGSR 2", "Bilinear", "MetalFX"],
         "upscaler-quality" => &["Native AA", "Quality", "Balanced", "Performance", "Ultra Performance"],
-        "dlss-model" => &["Default", "K", "L", "M", "J"],
+        "dlss-model" => &["E", "F"],
         "fsr-library" => &["Built-in", "Game folder"],
         "frame-generation-frames" => &["2x", "3x", "4x"],
         "decal-limit" => &["100", "200", "300", "500"],

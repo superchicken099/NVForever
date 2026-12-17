@@ -742,7 +742,8 @@ impl Plugin for HudPlugin {
             // compass's, the experience and radiation meters'.
             .add_systems(PostUpdate, (crate::vector_hud::follow_decor, crate::vector_hud::follow_sharp_fills).before(bevy::ui::UiSystems::Layout))
             .add_systems(PostUpdate, crate::vector_hud::follow_sharp_parts.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate))
-            .add_systems(PostUpdate, hide_parts.before(crate::tiles::vanilla::hide_hand_built).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
+            .add_systems(PostUpdate, hide_parts.before(crate::tiles::vanilla::hide_hand_built).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate))
+            .add_systems(PostUpdate, measure_places.after(bevy::ui::UiSystems::Layout).after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
     }
 }
 
@@ -907,6 +908,60 @@ fn place_name(
 /// The action points, condition and ammo piece, bottom right.
 #[derive(Component)]
 struct ApPiece;
+
+/// VR (nvforever `vr/hand_hud.rs`, as FNVVR Reborn splits its HUD): where the HUD's groups
+/// were drawn last frame, in the interface image's pixels (top left origin), for the hand to
+/// show them. Measured only while the resource exists.
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq)]
+pub struct HudPlaces {
+    /// The health bar and compass, bottom left.
+    pub health: Option<Rect>,
+    /// The action points, weapon condition and ammunition, bottom right.
+    pub action: Option<Rect>,
+    /// The prompt under the crosshair: what its texts cover.
+    pub prompt: Option<Rect>,
+}
+
+fn node_rect(node: &bevy::ui::ComputedNode, at: &bevy::ui::UiGlobalTransform) -> Option<Rect> {
+    let size = node.size();
+    (size.x > 0.0 && size.y > 0.0).then(|| Rect::from_center_size(at.translation, size))
+}
+
+fn unite(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Fills [`HudPlaces`] (after the layout).
+#[allow(clippy::type_complexity)]
+fn measure_places(
+    places: Option<ResMut<HudPlaces>>,
+    hp: Query<(&bevy::ui::ComputedNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility), With<HpPiece>>,
+    ap: Query<(&bevy::ui::ComputedNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility), With<ApPiece>>,
+    prompt: Query<Entity, With<crate::tiles::vanilla::PromptTexts>>,
+    children: Query<&Children>,
+    nodes: Query<(&bevy::ui::ComputedNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>,
+) {
+    let Some(mut places) = places else { return };
+    let health = hp.iter().filter(|(_, _, v)| v.get()).fold(None, |r, (n, t, _)| unite(r, node_rect(n, t)));
+    let action = ap.iter().filter(|(_, _, v)| v.get()).fold(None, |r, (n, t, _)| unite(r, node_rect(n, t)));
+    let mut text = None;
+    for root in &prompt {
+        for e in children.iter_descendants(root) {
+            if let Ok((n, t, v)) = nodes.get(e) {
+                if v.get() {
+                    text = unite(text, node_rect(n, t));
+                }
+            }
+        }
+    }
+    let next = HudPlaces { health, action, prompt: text };
+    if *places != next {
+        *places = next;
+    }
+}
 
 /// The parts of the HUD the player's Hide HUD key has hidden: `on` while hidden, and which
 /// parts it hides (the tweak's switches, set by `crate::tweaks`) [design:

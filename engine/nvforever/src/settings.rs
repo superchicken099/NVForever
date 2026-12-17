@@ -70,6 +70,11 @@ pub(crate) fn given_switches(args: &Args, line: &[String]) -> nvf_play::settings
 pub fn register(app: &mut App) {
     let given = given_switches(app.world().resource::<Args>(), &crate::command_line());
     app.insert_resource(given);
+    // The VR tab, in a VR run (vr/comfort.rs).
+    #[cfg(windows)]
+    if app.world().contains_resource::<crate::vr::XrBoot>() {
+        crate::vr::comfort::register(app);
+    }
     let has_lips = app.world().contains_resource::<LipState>();
     let has_heads = app.world().contains_resource::<HeadLookSettings>();
     let has_feet = app.world().contains_resource::<FootIkSettings>();
@@ -1488,7 +1493,7 @@ pub(crate) const MODEL_KEY: &str = "dlss-model";
 /// defaults NGX reported in the runs at 1280x720 [observed, 2026-11-12:
 /// docs/spec-notes/streamline.md, "DLSS presets"]. The settings page has no note per choice,
 /// so the row's note holds them all; it says the letters are what NVIDIA calls presets.
-pub(crate) const MODEL_NOTE: &str = "Which DLSS model rebuilds the picture (NVIDIA calls them presets). Default, recommended: NVIDIA picks per mode. Only while DLSS draws.";
+pub(crate) const MODEL_NOTE: &str = "NVIDIA's CNN model that rebuilds the picture, far cheaper than its transformer ones. E, recommended, or F. Only while DLSS draws.";
 
 /// The DLSS model row's command-line switch.
 pub(crate) const MODEL_SWITCHES: &str = "--dlss-model";
@@ -2552,7 +2557,7 @@ fn model_chosen(world: &World) -> String {
     world.resource::<Graphics>().dlss_model.name().to_string()
 }
 
-/// The page's and the test aids' pick: one of the five names (any case); false otherwise.
+/// The page's and the test aids' pick: one of the two names (any case); false otherwise.
 fn pick_model(world: &mut World, name: &str) -> bool {
     let Some(model) = DlssModel::named(name) else { return false };
     world.resource_mut::<Graphics>().dlss_model = model;
@@ -2593,13 +2598,14 @@ fn fsr_library_dimmed(world: &World) -> Option<&'static str> {
     crate::upscaler::effective(world).fsr().is_none().then_some("FSR only")
 }
 
-/// The INI's text: one of the five names, else Default (said once in the log), so a stored
-/// value from elsewhere never leaves an unknown model.
+/// The INI's text: one of the two names, else the default model E (said once in the log), so a
+/// stored value from elsewhere never leaves an unknown model. A transformer model saved before
+/// only the CNN models were offered (Default, J, K, L, M, `Preset K` …) loads as E too.
 fn load_model(world: &mut World, value: &str) -> bool {
     let model = DlssModel::named(value).unwrap_or_else(|| {
         let names: Vec<&str> = DlssModel::ALL.iter().map(|m| m.name()).collect();
-        warn!("settings: {MODEL_KEY}={} is not one of {}: DLSS model {}", value.trim(), names.join(", "), DlssModel::Default.name());
-        DlssModel::Default
+        warn!("settings: {MODEL_KEY}={} is not one of {}: DLSS model {}", value.trim(), names.join(", "), DlssModel::default().name());
+        DlssModel::default()
     });
     world.resource_mut::<Graphics>().dlss_model = model;
     true
@@ -4001,37 +4007,36 @@ mod fsr_settings_tests {
         assert_eq!(m, q + 1, "right under Upscaling mode");
         assert_eq!(settings.list()[m].label, "DLSS model");
         let models = settings.choices(m).expect("a dropdown");
-        assert_eq!((models.names)(app.world()), ["Default", "K", "L", "M", "J"]);
-        assert_eq!(model_chosen(app.world()), "Default", "Default by default");
+        assert_eq!((models.names)(app.world()), ["E", "F"]);
+        assert_eq!(model_chosen(app.world()), "E", "E by default");
         for model in DlssModel::ALL {
             nvf_play::settings::pick(app.world_mut(), m, model.name());
             assert_eq!(app.world().resource::<Graphics>().dlss_model, model);
             let saved = (models.save)(app.world());
             assert_eq!(saved, model.name());
-            app.world_mut().resource_mut::<Graphics>().dlss_model = DlssModel::Default;
+            app.world_mut().resource_mut::<Graphics>().dlss_model = DlssModel::default();
             assert!((models.load)(app.world_mut(), &saved));
             assert_eq!(app.world().resource::<Graphics>().dlss_model, model, "{saved}");
         }
-        assert!(pick_model(app.world_mut(), "k"), "any case");
-        assert_eq!(app.world().resource::<Graphics>().dlss_model, DlssModel::K);
-        assert!(!pick_model(app.world_mut(), "A"), "not one of the five: not taken");
-        assert_eq!(app.world().resource::<Graphics>().dlss_model, DlssModel::K);
-        // The INI's earlier spellings (`Preset K` …) load into the same models.
-        for (older, model) in [("Preset J", DlssModel::J), ("preset k", DlssModel::K), ("Preset L", DlssModel::L), ("PRESET M", DlssModel::M)] {
-            app.world_mut().resource_mut::<Graphics>().dlss_model = DlssModel::Default;
-            assert!(load_model(app.world_mut(), older), "{older:?}");
-            assert_eq!(app.world().resource::<Graphics>().dlss_model, model, "{older:?}");
-            assert_eq!(model_chosen(app.world()), model.name(), "saved by its letter from then on");
+        assert!(pick_model(app.world_mut(), "f"), "any case");
+        assert_eq!(app.world().resource::<Graphics>().dlss_model, DlssModel::F);
+        for not_offered in ["A", "K", "Default"] {
+            assert!(!pick_model(app.world_mut(), not_offered), "{not_offered}: not one of the two, not taken");
+            assert_eq!(app.world().resource::<Graphics>().dlss_model, DlssModel::F);
         }
-        for unknown in ["A", "Preset A", "N", "Preset N", "Preset Default", "", "13", "transformer"] {
-            app.world_mut().resource_mut::<Graphics>().dlss_model = DlssModel::L;
+        // `Preset F` loads as F.
+        app.world_mut().resource_mut::<Graphics>().dlss_model = DlssModel::E;
+        assert!(load_model(app.world_mut(), "PRESET F"));
+        assert_eq!(model_chosen(app.world()), "F", "saved by its letter from then on");
+        // The transformer models saved before (any spelling) and anything unknown load as E.
+        for unknown in ["Default", "J", "Preset K", "preset l", "M", "A", "Preset A", "N", "Preset N", "Preset Default", "", "13", "transformer"] {
+            app.world_mut().resource_mut::<Graphics>().dlss_model = DlssModel::F;
             assert!(load_model(app.world_mut(), unknown), "{unknown:?}");
-            assert_eq!(app.world().resource::<Graphics>().dlss_model, DlssModel::Default, "{unknown:?} loads as Default");
+            assert_eq!(app.world().resource::<Graphics>().dlss_model, DlssModel::E, "{unknown:?} loads as E");
         }
         assert_eq!(nvf_play::settings::note_switches(app.world().resource::<Settings>().list()[m].switches), ["--dlss-model"], "a test run's --dlss-model keeps the row at the command line's model");
         let label = |name: &str| app.world().resource::<Settings>().choice_label(app.world(), m, name);
-        assert_eq!(label("L"), "L", "NVIDIA's letters");
-        assert_eq!(label("Default"), "Default", "in English here (the page translates it)");
+        assert_eq!(label("F"), "F", "NVIDIA's letters");
     }
 
     /// The DLSS model row stands dimmed with a reason while DLSS is not the effective upscaler
@@ -4050,17 +4055,17 @@ mod fsr_settings_tests {
         app.insert_resource(UpscalerStatus::new(READY));
         ask(&mut app, UpscalerChoice::Off);
         assert_eq!(dimmed(&app), Some("DLSS only"));
-        assert!(!nvf_play::settings::pick(app.world_mut(), m, "L"), "dimmed: not taken from the page or a test aid");
+        assert!(!nvf_play::settings::pick(app.world_mut(), m, "F"), "dimmed: not taken from the page or a test aid");
         ask(&mut app, UpscalerChoice::Fsr(Quality));
         assert_eq!(dimmed(&app), Some("DLSS only"), "FSR draws");
         ask(&mut app, UpscalerChoice::Dlss(Balanced));
         assert_eq!(dimmed(&app), None, "DLSS draws");
-        assert!(nvf_play::settings::pick(app.world_mut(), m, "L"));
+        assert!(nvf_play::settings::pick(app.world_mut(), m, "F"));
         ask(&mut app, UpscalerChoice::Fsr(Balanced));
         assert_eq!(dimmed(&app), Some("DLSS only"));
-        assert_eq!(model_chosen(app.world()), "L", "kept while FSR draws");
-        assert!(load_model(app.world_mut(), "M"), "the INI loads into it all the same");
-        assert_eq!(app.world().resource::<Graphics>().dlss_model, DlssModel::M);
+        assert_eq!(model_chosen(app.world()), "F", "kept while FSR draws");
+        assert!(load_model(app.world_mut(), "E"), "the INI loads into it all the same");
+        assert_eq!(app.world().resource::<Graphics>().dlss_model, DlssModel::E);
         // DLSS asked for but waiting for a restart (FSR drawing until then), or given up on.
         let mut waiting = UpscalerStatus::new(STOCK);
         waiting.update(UpscalerChoice::Fsr(Quality));
@@ -4085,29 +4090,33 @@ mod fsr_settings_tests {
         let model = |app: &App| app.world().resource::<Graphics>().dlss_model;
         let given = |switches: &[&str], win: bool| GivenSwitches { given: switches.iter().map(|s| s.to_string()).collect(), win };
         let app = ini_app(&path, "[Settings]
-dlss-model=J
+dlss-model=F
 ", UpscalerChoice::Off, GivenSwitches::default());
-        assert_eq!(model(&app), DlssModel::J, "the INI's model");
+        assert_eq!(model(&app), DlssModel::F, "the INI's model");
         let app = ini_app(&path, "[Settings]
-dlss-model=J
+dlss-model=F
 ", UpscalerChoice::Off, given(&["--dlss-model"], false));
-        assert_eq!(model(&app), DlssModel::J, "normal play: the INI wins over --dlss-model");
+        assert_eq!(model(&app), DlssModel::F, "normal play: the INI wins over --dlss-model");
         let app = ini_app(&path, "[Settings]
-dlss-model=J
+dlss-model=F
 ", UpscalerChoice::Off, given(&["--dlss-model"], true));
-        assert_eq!(model(&app), DlssModel::Default, "a test run: --dlss-model (the command line's Default here) is kept");
+        assert_eq!(model(&app), DlssModel::E, "a test run: --dlss-model (the command line's E here) is kept");
         let app = ini_app(&path, "[Settings]
-dlss-model=J
+dlss-model=F
 ", UpscalerChoice::Off, given(&["--upscaler"], true));
-        assert_eq!(model(&app), DlssModel::J, "another switch given keeps nothing of this row");
+        assert_eq!(model(&app), DlssModel::F, "another switch given keeps nothing of this row");
         let app = ini_app(&path, "[Settings]
 dlss-model=Preset Z
 ", UpscalerChoice::Off, GivenSwitches::default());
-        assert_eq!(model(&app), DlssModel::Default, "an unknown stored value loads as Default");
+        assert_eq!(model(&app), DlssModel::E, "an unknown stored value loads as E");
         let app = ini_app(&path, "[Settings]
 dlss-model=Preset K
 ", UpscalerChoice::Off, GivenSwitches::default());
-        assert_eq!(model(&app), DlssModel::K, "the earlier spelling loads");
+        assert_eq!(model(&app), DlssModel::E, "a transformer model saved before loads as E");
+        let app = ini_app(&path, "[Settings]
+dlss-model=Preset F
+", UpscalerChoice::Off, GivenSwitches::default());
+        assert_eq!(model(&app), DlssModel::F, "the earlier spelling loads");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

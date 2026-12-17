@@ -26,7 +26,7 @@ order = [[
   { text = "upscaler: FSR 3.1 Quality asked for, FSR 3.1 Quality draws", label = "FSR again at once" },
   { text = "DLSS: free: DLSS stopped drawing: GPU drained, slFreeResources(DLSS, viewport 0) eOk", label = "DLSS's resources freed once DLSS stopped drawing" },
   { text = "upscaler: DLSS Quality asked for, DLSS Quality draws", label = "DLSS again at once after the release" },
-  { re = 'DLSS: options: Quality \(MaxQuality\), 1280x720 output, HDR on, model Default \(auto exposure on, alpha upscaling off\)', label = "the options set again after the release" },
+  { re = 'DLSS: options: Quality \(MaxQuality\), 1280x720 output, HDR on, model E \(auto exposure on, alpha upscaling off\)', label = "the options set again after the release" },
   { re = 'DLSS: evaluate active: Quality \(MaxQuality\), 1280x720 output, HDR on, 853x480 -> 1280x720', label = "DLSS draws again in its own pass" },
   { re = 'DLSS: output observed: Quality \(MaxQuality\), 1280x720 output, HDR on, generation 2, mean RGB', label = "its output seen again (generation 2)" },
 ]]

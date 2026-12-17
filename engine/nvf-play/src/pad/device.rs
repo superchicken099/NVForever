@@ -429,7 +429,9 @@ pub(crate) fn read_keyboard(
 
 /// Runs once after hardware/aids and before action readers. Only this frame's fresh
 /// incoming edges enter the filter; releases never do [design, #2200].
-pub(crate) fn automatic(world: &mut World) {
+/// Chooses the input device from this frame's input (public for systems that must run after
+/// the choice, as a VR laser's own mouse presses: nvforever `vr/laser.rs`).
+pub fn automatic(world: &mut World) {
     let Some(b) = world.get_resource::<Bindings>() else { return };
     let (current, enabled) = (b.device, b.automatic_input_switching);
     let listening = world.get_resource::<crate::pause::Listening>().is_some_and(|l| l.0.is_some());

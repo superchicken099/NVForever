@@ -428,7 +428,7 @@ impl Graphics {
             // §3.6). The shadow filter stays Bevy's default too (§3.9).
             screen_aa: ScreenAa::Off,
             upscaler: UpscalerChoice::Off,
-            dlss_model: DlssModel::Default,
+            dlss_model: DlssModel::E,
             light_shafts: on,
             water_reflections: on,
             water_effects: on,

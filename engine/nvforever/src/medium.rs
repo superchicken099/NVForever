@@ -2048,6 +2048,7 @@ fn extract_medium(
             swap_generation: swaps.as_ref().map_or(0, |s| s.0),
             play_state: play_state.as_ref().map(|s| view_state(*s.get())),
             screen_mark: false,
+            dlss_viewport: 0,
         })
     });
     frame.0 = request.trace.as_ref().map(|t| TraceFrame {
@@ -2947,6 +2948,7 @@ mod tests {
             swap_generation: 0,
             play_state: Some(view_state(state)),
             screen_mark: false,
+            dlss_viewport: 0,
         };
         let cut = |before: UpscaleCamera, now: UpscaleCamera| history_cut(Some(before.frame), now.frame, Some(&before), Some(&now), (0, 0));
         assert!(!cut(at(7, Loading, 3), at(8, Playing, 3)), "down: kept");
@@ -4296,6 +4298,7 @@ mod tests {
             swap_generation: 0,
             play_state: None,
             screen_mark: false,
+            dlss_viewport: 0,
         }
     }
 

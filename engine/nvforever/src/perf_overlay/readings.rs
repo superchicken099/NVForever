@@ -426,7 +426,7 @@ fn choice_text(choice: UpscalerChoice) -> String {
 
 /// The upscaling row (#2242), two spaces between its parts [design: the issue's examples]:
 /// - drawn by the effective upscaler: the choice, render and output size, and for DLSS the
-///   model asked for: `DLSS Quality  853x480 -> 1280x720  model Default`,
+///   model asked for: `DLSS Quality  853x480 -> 1280x720  model E`,
 ///   `FSR 3.1 Balanced  1129x635 -> 1920x1080`;
 /// - the effective upscaler's camera drawn natively (an unusable view, no render size from
 ///   the backend): `Off  1280x720`, since native is what draws [design:
@@ -895,7 +895,7 @@ mod tests {
             ram_warn: false,
             split: Some(Split { main_ms: 9.8, extract_ms: 0.0, render_ms: Some(4.1), wait_ms: Some(1.5), gpu_ms: None }),
             loaded: Some(Loaded { cells: 9, refs: 2410, actors: 12, entities: 18_240, ring_refs: 0 }),
-            upscale: Some(Upscale { effective: UpscalerChoice::Off, model: DlssModel::Default, drawn: None, window: Some(UVec2::new(1280, 720)) }),
+            upscale: Some(Upscale { effective: UpscalerChoice::Off, model: DlssModel::E, drawn: None, window: Some(UVec2::new(1280, 720)) }),
         };
         let defaults = rows(&r, &on);
         assert_eq!(defaults.iter().map(|r| r.label).collect::<Vec<_>>(), ["FPS", "CPU", "GPU", "VRAM", "RAM", "NVF"]);
@@ -956,22 +956,22 @@ mod tests {
         use crate::upscaler::UpscaleQuality::*;
         let (render, output) = (UVec2::new(853, 480), UVec2::new(1280, 720));
         let window = Some(output);
-        let reading = |effective, drawn| Upscale { effective, model: DlssModel::Default, drawn, window };
+        let reading = |effective, drawn| Upscale { effective, model: DlssModel::E, drawn, window };
         let upscaled = |choice, render| Some(DrawnUpscale::Upscaled { choice, render, output });
         // Drawn by the effective upscaler: the sizes, and for DLSS the model.
         let dlss = UpscalerChoice::Dlss(Quality);
-        assert_eq!(upscale_text(&reading(dlss, upscaled(dlss, render))), "DLSS Quality  853x480 -> 1280x720  model Default");
+        assert_eq!(upscale_text(&reading(dlss, upscaled(dlss, render))), "DLSS Quality  853x480 -> 1280x720  model E");
         for model in DlssModel::ALL {
             let text = upscale_text(&Upscale { model, ..reading(dlss, upscaled(dlss, render)) });
             assert_eq!(text, format!("DLSS Quality  853x480 -> 1280x720  model {}", model.name()), "{model:?}");
         }
         let fsr = UpscalerChoice::Fsr(Balanced);
-        let fhd = Upscale { effective: fsr, model: DlssModel::K, drawn: Some(DrawnUpscale::Upscaled { choice: fsr, render: UVec2::new(1129, 635), output: UVec2::new(1920, 1080) }), window: Some(UVec2::new(1920, 1080)) };
+        let fhd = Upscale { effective: fsr, model: DlssModel::F, drawn: Some(DrawnUpscale::Upscaled { choice: fsr, render: UVec2::new(1129, 635), output: UVec2::new(1920, 1080) }), window: Some(UVec2::new(1920, 1080)) };
         assert_eq!(upscale_text(&fhd), "FSR 3.1 Balanced  1129x635 -> 1920x1080", "no model for FSR");
         let native_aa = UpscalerChoice::Fsr(NativeAa);
         assert_eq!(upscale_text(&reading(native_aa, upscaled(native_aa, output))), "FSR 3.1 Native AA  1280x720 -> 1280x720");
         let dlaa = UpscalerChoice::Dlss(NativeAa);
-        assert_eq!(upscale_text(&reading(dlaa, upscaled(dlaa, output))), "DLSS Native AA  1280x720 -> 1280x720  model Default");
+        assert_eq!(upscale_text(&reading(dlaa, upscaled(dlaa, output))), "DLSS Native AA  1280x720 -> 1280x720  model E");
         // The effective upscaler's camera drawn natively: native is what draws.
         assert_eq!(upscale_text(&reading(dlss, Some(DrawnUpscale::Native { choice: dlss, output }))), "Off  1280x720");
         // Nothing effective: Off and the window, whatever the render world drew last.

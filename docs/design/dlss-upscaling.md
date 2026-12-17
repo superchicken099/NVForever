@@ -220,25 +220,31 @@ detail in the module notes of the file named.
   fails forgets the options but counts the resources as held, freed before the next options or
   at the shutdown, which frees only what is still held.
 - **The DLSS model** (`settings.rs`, `upscaler::DlssModel`, `dlss/sizing.rs` `preset`)
-  [design: the user's request, 2026-11-12]. A row **DLSS model** (key `dlss-model`) right under
-  Upscaling mode: `Default`, `K`, `L`, `M`, `J`, in that order (the user's, 2026-11-12; K, L
-  and M are the modes' defaults, `sl_dlss.h:60-63`), the presets by the letters Streamline's
-  header names them with (`ePresetJ` …); NVIDIA calls them presets, the row's label calls them models, so the
-  word "Preset" is not repeated before each letter. The INI's earlier spellings `Preset J` …
-  `Preset M` (any case) still load. Only these four presets are offered:
-  the header marks A to D removed, E and F deprecated, and G, H, I, N and O as reverting to the
-  default (spec notes, "DLSS presets"). Default sends `eDefault`, NVIDIA's pick per mode, and is
-  the default and the recommendation. The row's note gives each choice in NVForever's words
+  [design: the user's request, 2026-11-12; CNN only since the owner's request, 2026-12-15]. A
+  row **DLSS model** (key `dlss-model`) right under Upscaling mode: `E`, `F`, in that order, the
+  presets by the letters Streamline's header names them with (`ePresetE`, `ePresetF`); NVIDIA
+  calls them presets, the row's label calls them models, so the word "Preset" is not repeated
+  before each letter (`Preset E` and `Preset F`, any case, load too). Only the two CNN models
+  are offered [design: owner 2026-12-15]: the transformer models J, K, L and M, and `eDefault`,
+  which picks one of them per mode (`sl_dlss.h:60-63`), cost 6.45-7.09 ms of GPU a frame for
+  both eyes at 3024x3024 Ultra Performance on an RTX 4070 SUPER against 3.63 ms for E and 3.64
+  ms for F [observed 2026-12-15, docs/design/vr.md], too much for 120 Hz. The header marks E and
+  F deprecated, A to D removed, and G, H, I, N and O as reverting to the default (spec notes,
+  "DLSS presets"); E and F still run with the DLSS 310 files NVForever pins (every evaluate ok
+  in those runs) [observed 2026-12-15]. E is the default and the recommendation. Transformer
+  models stay reachable for measurement through the test aid `NVF_DLSS_TEST_PRESET=<n>`
+  (`sizing::preset`), never from the row. The row's note gives each choice in NVForever's words
   (the settings page has no note per choice). It is dimmed with "DLSS only" while DLSS is not
   the effective upscaler and keeps its model meanwhile; the INI's `dlss-model=` loads into it
-  all the same, and a stored value that is not one of the five loads as Default (with a
-  warning). The model goes into all six per-mode preset fields of `DLSSOptions`, so it holds
+  all the same, and a stored value that is not one of the two loads as E (with a warning),
+  among them the transformer models saved before (`Default`, `K`, `Preset K` …). The model
+  goes into all six per-mode preset fields of `DLSSOptions`, so it holds
   whatever the quality; it is part of the options key (`evaluate.rs` `OptionsKey`, beside the
   sizing key, since the optimal sizes do not depend on it), so a change sets the options again
   by the drained recreation above and starts a new output-proof generation: it switches live.
   The `options:`, `recreate:`, `evaluate active:` and `output observed:` lines name it
-  (`model Default`, `model L`), after the key's text, so the earlier scenarios' patterns
-  still match. `--dlss-model default|k|l|m|j`, with the settings' precedence (the INI wins in
+  (`model E`, `model F`), after the key's text. `--dlss-model e|f`, with the settings'
+  precedence (the INI wins in
   normal play, the command line in test runs). Which model NGX then runs is NGX's to report in
   Streamline's log; NVForever does not check it.
 - **Proof that DLSS drew.** `eOk` from the evaluate is not proof that NGX wrote anything (spec

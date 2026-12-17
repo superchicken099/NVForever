@@ -34,7 +34,7 @@ use bevy::prelude::*;
 
 pub mod binding;
 pub mod capture;
-pub(crate) mod device;
+pub mod device;
 pub mod resolver;
 pub mod pointer;
 pub use device::{ActionButtons, LiveKeys, PageKeys, ActionPads, InputSwitchPlugin, InputSwitchSystems, SwitchingInput, TouchDeviceSwitch, PlatformInputGate, PlatformInputSystems};
@@ -210,6 +210,11 @@ pub const PLAYSTATION_NAMES: &[(GamepadButton, &str)] = {
 /// The input's name on screen with the labels `l`: the PlayStation name of a button that
 /// has one, else [`pad_name`] (the Xbox names, the D-pad's and the stick's).
 pub fn pad_label(p: PadInput, l: Labels) -> &'static str {
+    if let (PadInput::Button(b), Some(menus)) = (p, headset_names()) {
+        if let Some(n) = headset_name(b, menus) {
+            return n;
+        }
+    }
     match (p, l) {
         (PadInput::Button(b), Labels::PlayStation) => PLAYSTATION_NAMES.iter().find(|(x, _)| *x == b).map_or_else(|| pad_name(p), |(_, n)| n),
         _ => pad_name(p),
@@ -228,6 +233,78 @@ pub fn pad_labels() -> Labels {
 /// [`pad_label`] with [`pad_labels`].
 pub fn pad_shown(p: PadInput) -> &'static str {
     pad_label(p, pad_labels())
+}
+
+/// [`pad_shown`] for a text that teaches the controls of play (a tutorial, the help): in VR
+/// the control that does it while playing, even while the text shows in a menu.
+pub fn pad_shown_in_play(p: PadInput) -> &'static str {
+    match (p, headset_names()) {
+        (PadInput::Button(b), Some(_)) => headset_name(b, false).unwrap_or_else(|| pad_label(p, Labels::Xbox)),
+        _ => pad_shown(p),
+    }
+}
+
+/// The VR control that presses the pad's button `b` (nvforever vr/input.rs `pad_buttons`,
+/// the controllers' layout as FNVVR Reborn's): while playing (`menus` false) B is the
+/// pad's Y (Jump), the right stick's click its RB (V.A.T.S.), the right grip its right
+/// stick's click (Grab), the menu button its B (the Pip-Boy), Y its Back (Wait) and Y held
+/// its Start; in menus the grips are the bumpers and the menu button Start. `None`: the
+/// button goes by the pad's own name (A, X, the D-pad) or nothing presses it.
+pub fn headset_name(b: GamepadButton, menus: bool) -> Option<&'static str> {
+    use GamepadButton::*;
+    match (b, menus) {
+        (RightTrigger2, _) => Some("Right Trigger"),
+        (LeftTrigger2, _) => Some("Left Trigger"),
+        (RightTrigger, false) => Some("Right Stick Click"),
+        (RightTrigger, true) => Some("Right Grip"),
+        (LeftTrigger, true) => Some("Left Grip"),
+        (East, false) => Some("Menu Button"),
+        (North, false) => Some("B"),
+        (RightThumb, false) => Some("Right Grip"),
+        (RightThumb, true) => Some("Right Stick Click"),
+        (LeftThumb, _) => Some("Left Stick Click"),
+        (Start, false) => Some("Hold Y"),
+        (Start, true) => Some("Menu Button"),
+        (Select, false) => Some("Y"),
+        _ => None,
+    }
+}
+
+/// 0: no headset; 1: a headset, playing; 2: a headset, in a menu ([`set_headset_names`]).
+#[cfg(not(test))]
+static HEADSET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static HEADSET: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// The VR controllers are the pad (nvforever vr/input.rs, each frame): the buttons go by
+/// the controls that press them ([`headset_name`]); `Some(menus)`, or `None` without a
+/// headset.
+pub fn set_headset_names(at: Option<bool>) {
+    let code = match at {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    #[cfg(not(test))]
+    HEADSET.store(code, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    HEADSET.with(|c| c.set(code));
+}
+
+/// `Some(menus)` while the headset's names are on ([`set_headset_names`]).
+pub fn headset_names() -> Option<bool> {
+    #[cfg(not(test))]
+    let code = HEADSET.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    let code = HEADSET.with(|c| c.get());
+    match code {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
 }
 
 /// Which names a controller's buttons go by: the settings page's Button style (Controller
@@ -2071,6 +2148,27 @@ mod tests {
         assert_eq!(pad_shown(PadInput::Button(South)), "Cross");
         set_labels(Labels::Keys);
         assert_eq!(pad_shown(PadInput::Button(South)), "A");
+    }
+
+    #[test]
+    fn a_headset_names_the_controls_that_press_the_pads_buttons() {
+        use GamepadButton::*;
+        assert_eq!(pad_shown(PadInput::Button(North)), "Y");
+        set_headset_names(Some(false));
+        // Playing: B jumps (the pad's Y), the right grip grabs (RS), A is A.
+        assert_eq!(pad_shown(PadInput::Button(North)), "B");
+        assert_eq!(pad_shown(PadInput::Button(RightThumb)), "Right Grip");
+        assert_eq!(pad_shown(PadInput::Button(South)), "A");
+        set_headset_names(Some(true));
+        // In a menu the pad's Y is the controllers' Y and the bumpers are the grips…
+        assert_eq!(pad_shown(PadInput::Button(North)), "Y");
+        assert_eq!(pad_shown(PadInput::Button(RightTrigger)), "Right Grip");
+        // …but a text teaching play names what plays.
+        assert_eq!(pad_shown_in_play(PadInput::Button(North)), "B");
+        assert_eq!(pad_shown_in_play(PadInput::Button(RightTrigger)), "Right Stick Click");
+        set_headset_names(None);
+        assert_eq!(pad_shown(PadInput::Button(North)), "Y");
+        assert_eq!(pad_shown_in_play(PadInput::Button(North)), "Y");
     }
 
     #[test]

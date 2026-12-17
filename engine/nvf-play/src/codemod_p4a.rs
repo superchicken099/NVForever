@@ -80,6 +80,9 @@ struct Inner {
     cache_most: Option<u64>,
     /// Committed physical rigs: actor by (owner, token).
     rigs: BTreeMap<(OwnerScope, HandleToken), u32>,
+    /// Rigs the engine itself holds (VR's hands holding a living actor's limb, nvforever
+    /// vr/limb_hold.rs), with no mod's handle.
+    engine_rigs: std::collections::BTreeSet<u32>,
     /// Published by the engine's rig system for `physical-rig` reads.
     layouts: HashMap<u32, RigInfo>,
     body_states: HashMap<u32, Vec<RigBodyState>>,
@@ -188,10 +191,27 @@ impl Phase4aBridge {
 
     /// Actors with a physical rig, each once, ascending.
     pub fn rig_actors(&self) -> Vec<u32> {
-        let mut actors: Vec<u32> = self.lock().rigs.values().copied().collect();
+        let inner = self.lock();
+        let mut actors: Vec<u32> = inner.rigs.values().chain(inner.engine_rigs.iter()).copied().collect();
+        drop(inner);
         actors.sort_unstable();
         actors.dedup();
         actors
+    }
+
+    /// The engine holds a rig on `actor` (or lets it go), as a mod's `create-rig` would.
+    pub fn hold_engine_rig(&self, actor: u32, on: bool) {
+        let mut inner = self.lock();
+        if on {
+            inner.engine_rigs.insert(actor);
+        } else {
+            inner.engine_rigs.remove(&actor);
+        }
+    }
+
+    /// An actor's rig layout as the rig system published it.
+    pub fn rig_layout(&self, actor: u32) -> Option<RigInfo> {
+        self.lock().layouts.get(&actor).cloned()
     }
 
     /// Publish an actor's rig layout (`None`: the rig is gone).

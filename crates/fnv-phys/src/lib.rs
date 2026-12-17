@@ -42,6 +42,7 @@ pub mod debug_lines;
 pub mod drawn;
 pub mod gore;
 pub mod grab;
+pub mod hands;
 pub mod hull;
 mod islands;
 pub mod layers;

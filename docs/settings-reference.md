@@ -965,14 +965,13 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `dlss-model`: DLSS model
 
-- On the page: Which DLSS model rebuilds the picture (NVIDIA calls them presets). Default,
-  recommended: NVIDIA picks per mode. Only while DLSS draws.
+- On the page: NVIDIA's CNN model that rebuilds the picture, far cheaper than its transformer
+  ones. E, recommended, or F. Only while DLSS draws.
 - In full: Which of NVIDIA's DLSS models rebuilds the picture (NVIDIA calls them presets).
-  Default (recommended): NVIDIA picks per mode: K for Native AA, Quality and Balanced, M for
-  Performance, L for Ultra Performance. K: transformer model, best detail, costs more. L:
-  sharper and steadier, less ghosting, costs the most. M: close to L in looks, closer to K
-  in speed. J: like K with a little less ghosting and more flicker. Takes effect at once.
-  Only while DLSS draws.
+  Only NVIDIA's two CNN models are offered: its transformer models (J, K, L, M, and Default,
+  which picks one of them) cost about twice the GPU time, too much for VR at 120 Hz on an
+  RTX 4070 SUPER. E (recommended, the default) or F. A transformer model saved before loads
+  as E. Takes effect at once. Only while DLSS draws.
 - Command-line switches: `--dlss-model`
 - More: docs/dlss.md, docs/design/dlss-upscaling.md
 - Registered in `engine/nvforever/src/settings.rs`
@@ -1835,6 +1834,111 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
   back by itself. A press while one of those holds does nothing. Greyed while Sprint
   (`sprint`, NVF Features › Gameplay) or its Global Toggle is off (#6634).
 - Registered in `engine/nvf-play/src/sprint.rs`
+
+## VR › Turning
+
+The VR tab is on the page only in a VR run (`--vr`): its rows register only then. Its rows
+follow FNVVR Reborn's VR options page, where its VR entry stands after Controls [design:
+owner 2026-12-15]. Reborn's other VR options (the Pip-Boy's size and angle, manual reload,
+real-crouch sneaking, the scope lens, room-scale walking, foveated rendering and its
+performance mode) are not here: those features are not in this port yet. Its DLSS choice is
+the Graphics tab's upscaler rows.
+
+### `vr-turning`: Turning
+
+- On the page: How the right stick turns you: Snap, in steps, or Smooth, continuously.
+- In full: Snap (the default, as Reborn's) turns by Snap turn angle once a push, past
+  70% of the stick's travel; the stick has to come back under 35% before the next turn.
+  Smooth turns while the stick is held, past a 20% dead zone, faster the further it is
+  pushed. Menus get the stick as usual.
+- Registered in `engine/nvforever/src/vr/comfort.rs`
+
+### `vr-smooth-turn-speed`: Smooth turn speed
+
+- On the page: How fast Smooth turning turns with the stick pushed all the way, in degrees
+  a second.
+- In full: 30 to 360 in steps of 30, 120 by default (Reborn's range and default). Shown
+  in both modes; used while Turning is Smooth.
+- Registered in `engine/nvforever/src/vr/comfort.rs`
+
+### `vr-snap-turn-angle`: Snap turn angle
+
+- On the page: How far one push of the stick turns you while Turning is Snap.
+- In full: 15°, 22.5°, 30° (the default), 45°, 60° or 90°.
+- Registered in `engine/nvforever/src/vr/comfort.rs`
+
+## VR › Interface
+
+### `vr-interface-distance`: Interface distance
+
+- On the page: How far ahead of you the HUD and the menus float.
+- In full: 1 m to 3 m, 1.6 m by default. The interface is a flat panel the headset's
+  runtime draws in front of the head, level with its gaze (without its roll).
+- Registered in `engine/nvforever/src/vr/comfort.rs`
+
+### `vr-interface-size`: Interface size
+
+- On the page: How wide the HUD and the menus are. Wider at the same distance reads more
+  easily.
+- In full: 0.8 m to 2 m wide, 1.3 m by default; the height follows the window's shape.
+- Registered in `engine/nvforever/src/vr/comfort.rs`
+
+## VR › Body
+
+### `vr-sneak`: Sneak
+
+- On the page: Stick click: the left stick's click sneaks. Real crouch: crouch down to
+  sneak, stand up to stop.
+- In full: Stick click (the default, as Reborn's) toggles sneaking with the left stick's
+  click. Real crouch sneaks once your head is 35 cm below the height you last stood at,
+  and stands once it is back within 25 cm; the stick's click then does nothing. The
+  standing height follows your head up slowly, so a jump barely moves it and standing up
+  from a seat is learned within a few seconds. While the game sneaks its view drops; under
+  a real crouch your head is already down, so the view stays at your head. As FNVVR
+  Reborn's Sneak option.
+- Registered in `engine/nvforever/src/vr/comfort.rs`
+
+### `vr-roomscale`: Room-scale walking
+
+- On the page: Your character follows you when you walk in your room. Walls stop the view
+  as they stop you.
+- In full: Off by default, as Reborn's. On, your character's body follows your head once
+  it is 12 cm away, at up to 5 m a second, through the same collision as walking with the
+  stick; once a wall or an actor has stopped it for a tenth of a second, the view stops 25
+  cm from it. Off, your head moves the view alone, through walls as well.
+- Registered in `engine/nvforever/src/vr/comfort.rs`
+
+## VR › Hands
+
+### `vr-hand-hud`: HUD on the hand
+
+- On the page: Health and compass on the back of your right hand, action points and
+  ammunition under them, the prompt above your finger.
+- In full: On by default, as FNVVR Reborn always splits its HUD. While you play, the
+  health bar and compass show on the back of your right hand and the action points, weapon
+  condition and ammunition under them, while you look at them (within 30° of the middle of
+  your view and 80 cm of your head, turned towards you); the prompt floats 7 cm above your
+  right index finger; the rest of the HUD stays on the panel in front of you. In menus the
+  panel shows everything. Off, the whole HUD stays on the panel.
+- Registered in `engine/nvforever/src/vr/comfort.rs`
+
+### `vr-manual-reload`: Manual reload
+
+- On the page: Take the magazine out with the left trigger, reach behind your left
+  shoulder for a new one and bring it to the weapon. X still reloads.
+- In full: On by default, as Reborn's. With a gun in your right hand, the left trigger at
+  its magazine well takes the magazine out, the left trigger behind your left shoulder
+  takes a new one, and bringing it to the well reloads with the game's own reload. X
+  reloads at once either way.
+- Registered in `engine/nvforever/src/vr/comfort.rs`
+
+### `vr-pipboy-size`: Pip-Boy size
+
+- On the page: How large the Pip-Boy is when it floats open in front of you.
+- In full: Normal, 125%, 150%, 175% or 200%, as Reborn's Pip-Boy size. The open Pip-Boy
+  floats 45 cm ahead of your eyes and 10 cm below them; the size grows it about that
+  point.
+- Registered in `engine/nvforever/src/vr/comfort.rs`
 
 ## Graphics › Quality
 

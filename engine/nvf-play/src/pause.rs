@@ -7889,7 +7889,7 @@ mod tests {
         let rail: Vec<RailItem> = buttons.iter().filter_map(|b| if let PauseButton::Rail(r) = b { Some(*r) } else { None }).collect();
         let standard_tabs = crate::settings_layout::TAB_ORDER
             .into_iter()
-            .filter(|tab| *tab != codemod_settings::TAB)
+            .filter(|tab| *tab != codemod_settings::TAB && *tab != crate::settings_layout::VR_TAB)
             .map(RailItem::Tab);
         assert_eq!(rail, [RailItem::Search, RailItem::Changed].into_iter().chain(standard_tabs).collect::<Vec<_>>());
         assert!(buttons.contains(&PauseButton::HeadingStep(-1)) && buttons.contains(&PauseButton::HeadingStep(1)));

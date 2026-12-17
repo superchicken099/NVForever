@@ -1,0 +1,1130 @@
+//! The controllers (vr/mod.rs): OpenXR actions read each frame and handed to the game as a
+//! gamepad of their own, so the game's controller support (nvf_play `pad`, its bindings and
+//! menus) works unchanged. The right stick turns the player while playing, in steps or
+//! smoothly (vr/comfort.rs, the settings' VR tab).
+//!
+//! Gamepad layout: FNVVR Reborn's controls where the game has the action [observed: Reborn's
+//! bindings_oculus_touch.json, bindings_frame_controller.json, docs/FRAME_CONTROLS.md], sent
+//! as the game's own controller buttons for it (its default pad layout, `nvf_play::bindings`).
+//! While playing: left stick moves, its click sneaks; right stick turns (vr/comfort.rs), its
+//! click is V.A.T.S. (RB); right trigger attacks (RT), left trigger aims or blocks (LT); A
+//! activates; B jumps (Y); X readies and reloads (X; held, holsters); Y tapped waits (Back),
+//! held opens the pause menu (Start); right grip grabs (RS); left grip is Reborn's two-handed
+//! hold ([`TwoHands`]) and presses no pad button (the pad's LB is Toggle POV, which turned the
+//! view into third person [observed: rig 2026-12-16]); the menu (Touch) or View (Steam Frame)
+//! button opens the Pip-Boy (B), as does a look at the left forearm (vr/pipboy.rs); the Steam
+//! Frame's D-pad is the hotkeys' (held, the weapon wheel). The hands' gestures (vr/hands.rs,
+//! vr/pipboy.rs, vr/laser.rs) press or hold back some of these buttons ([`feed_gamepad`]).
+//! In menus: the pad's own buttons (A select, B back, X, Y, grips the tabs, sticks, the D-pad
+//! and the left stick as the D-pad), the menu or View button is Start.
+
+use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton, GamepadConnection, GamepadConnectionEvent, RawGamepadAxisChangedEvent, RawGamepadButtonChangedEvent, RawGamepadEvent};
+use bevy::input::InputSystems;
+use bevy::prelude::*;
+use openxr as xr;
+
+use super::VrState;
+
+pub struct VrInputPlugin;
+
+impl Plugin for VrInputPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<nvf_play::HandAim>()
+            .init_resource::<RightHandHolds>()
+            .add_systems(PreUpdate, (super::body::crouch, super::pipboy::wrist, super::hands::hands, feed_gamepad, hide_real_pads).chain().before(InputSystems))
+            .add_systems(
+                PreUpdate,
+                super::laser::point
+                    .after(InputSystems)
+                    .after(nvf_play::pad::device::automatic)
+                    .before(nvf_play::pad::pointer::follow)
+                    .before(bevy::ui::UiSystems::Focus)
+                    .before(bevy::picking::PickingSystems::ProcessInput),
+            )
+            .add_systems(Update, follow_head.after(nvf_play::PlaySet::Input).before(nvf_play::PlaySet::Physics))
+            .add_systems(
+                PostUpdate,
+                (place_hands, hold_weapon, super::magazine::weapon_magazine, super::pipboy::hold_floating)
+                    .chain()
+                    .after(super::stereo::HeadPlaced)
+                    .after(crate::nif_mirror::MirrorSystems)
+                    .before(bevy::transform::TransformSystems::Propagate),
+            );
+    }
+}
+
+/// The actions and their spaces.
+#[derive(Resource)]
+pub struct VrActions {
+    set: xr::ActionSet,
+    move_stick: xr::Action<xr::Vector2f>,
+    turn_stick: xr::Action<xr::Vector2f>,
+    trigger_r: xr::Action<f32>,
+    trigger_l: xr::Action<f32>,
+    grip_r: xr::Action<f32>,
+    grip_l: xr::Action<f32>,
+    a: xr::Action<bool>,
+    b: xr::Action<bool>,
+    x: xr::Action<bool>,
+    y: xr::Action<bool>,
+    click_l: xr::Action<bool>,
+    click_r: xr::Action<bool>,
+    menu: xr::Action<bool>,
+    /// The Steam Frame's left D-pad: up, down, left, right.
+    dpad: [xr::Action<bool>; 4],
+    aim_r: xr::Action<xr::Posef>,
+    aim_l: xr::Action<xr::Posef>,
+    space_r: xr::Space,
+    space_l: xr::Space,
+    /// The grips' poses (where the hand holds the controller), for the hands' bodies.
+    palm_r: xr::Action<xr::Posef>,
+    palm_l: xr::Action<xr::Posef>,
+    palm_space_r: xr::Space,
+    palm_space_l: xr::Space,
+}
+
+// SAFETY: OpenXR handles, used from the main world's systems one at a time.
+unsafe impl Send for VrActions {}
+unsafe impl Sync for VrActions {}
+
+impl VrActions {
+    pub fn create(instance: &xr::Instance, session: &xr::Session<xr::Vulkan>) -> Result<Self, String> {
+        let e = |e: xr::sys::Result| format!("{e}");
+        let set = instance.create_action_set("gameplay", "Gameplay", 0).map_err(e)?;
+        let move_stick = set.create_action::<xr::Vector2f>("move", "Move", &[]).map_err(e)?;
+        let turn_stick = set.create_action::<xr::Vector2f>("turn", "Turn", &[]).map_err(e)?;
+        let trigger_r = set.create_action::<f32>("attack", "Attack", &[]).map_err(e)?;
+        let trigger_l = set.create_action::<f32>("aim", "Aim or block", &[]).map_err(e)?;
+        let grip_r = set.create_action::<f32>("grip_right", "Right grip", &[]).map_err(e)?;
+        let grip_l = set.create_action::<f32>("grip_left", "Left grip", &[]).map_err(e)?;
+        let a = set.create_action::<bool>("button_a", "A", &[]).map_err(e)?;
+        let b = set.create_action::<bool>("button_b", "B", &[]).map_err(e)?;
+        let x = set.create_action::<bool>("button_x", "X", &[]).map_err(e)?;
+        let y = set.create_action::<bool>("button_y", "Y", &[]).map_err(e)?;
+        let click_l = set.create_action::<bool>("click_left", "Left stick click", &[]).map_err(e)?;
+        let click_r = set.create_action::<bool>("click_right", "Right stick click", &[]).map_err(e)?;
+        let menu = set.create_action::<bool>("menu", "Menu", &[]).map_err(e)?;
+        let dpad = [
+            set.create_action::<bool>("dpad_up", "D-pad up", &[]).map_err(e)?,
+            set.create_action::<bool>("dpad_down", "D-pad down", &[]).map_err(e)?,
+            set.create_action::<bool>("dpad_left", "D-pad left", &[]).map_err(e)?,
+            set.create_action::<bool>("dpad_right", "D-pad right", &[]).map_err(e)?,
+        ];
+        let aim_r = set.create_action::<xr::Posef>("hand_right", "Right hand", &[]).map_err(e)?;
+        let aim_l = set.create_action::<xr::Posef>("hand_left", "Left hand", &[]).map_err(e)?;
+        let palm_r = set.create_action::<xr::Posef>("grip_pose_right", "Right hand grip", &[]).map_err(e)?;
+        let palm_l = set.create_action::<xr::Posef>("grip_pose_left", "Left hand grip", &[]).map_err(e)?;
+        let p = |s: &str| instance.string_to_path(s).map_err(|e| format!("{s}: {e}"));
+        // Touch-style controllers (Quest, Steam Frame through SteamVR's remapping).
+        let touch = vec![
+            xr::Binding::new(&move_stick, p("/user/hand/left/input/thumbstick")?),
+            xr::Binding::new(&turn_stick, p("/user/hand/right/input/thumbstick")?),
+            xr::Binding::new(&trigger_r, p("/user/hand/right/input/trigger/value")?),
+            xr::Binding::new(&trigger_l, p("/user/hand/left/input/trigger/value")?),
+            xr::Binding::new(&grip_r, p("/user/hand/right/input/squeeze/value")?),
+            xr::Binding::new(&grip_l, p("/user/hand/left/input/squeeze/value")?),
+            xr::Binding::new(&a, p("/user/hand/right/input/a/click")?),
+            xr::Binding::new(&b, p("/user/hand/right/input/b/click")?),
+            xr::Binding::new(&x, p("/user/hand/left/input/x/click")?),
+            xr::Binding::new(&y, p("/user/hand/left/input/y/click")?),
+            xr::Binding::new(&click_l, p("/user/hand/left/input/thumbstick/click")?),
+            xr::Binding::new(&click_r, p("/user/hand/right/input/thumbstick/click")?),
+            xr::Binding::new(&menu, p("/user/hand/left/input/menu/click")?),
+            xr::Binding::new(&aim_r, p("/user/hand/right/input/aim/pose")?),
+            xr::Binding::new(&aim_l, p("/user/hand/left/input/aim/pose")?),
+            xr::Binding::new(&palm_r, p("/user/hand/right/input/grip/pose")?),
+            xr::Binding::new(&palm_l, p("/user/hand/left/input/grip/pose")?),
+        ];
+        if let Err(err) = instance.suggest_interaction_profile_bindings(p("/interaction_profiles/oculus/touch_controller")?, &touch) {
+            warn!("VR: Touch bindings: {err}");
+        }
+        let index = vec![
+            xr::Binding::new(&move_stick, p("/user/hand/left/input/thumbstick")?),
+            xr::Binding::new(&turn_stick, p("/user/hand/right/input/thumbstick")?),
+            xr::Binding::new(&trigger_r, p("/user/hand/right/input/trigger/value")?),
+            xr::Binding::new(&trigger_l, p("/user/hand/left/input/trigger/value")?),
+            xr::Binding::new(&grip_r, p("/user/hand/right/input/squeeze/value")?),
+            xr::Binding::new(&grip_l, p("/user/hand/left/input/squeeze/value")?),
+            xr::Binding::new(&a, p("/user/hand/right/input/a/click")?),
+            xr::Binding::new(&b, p("/user/hand/right/input/b/click")?),
+            xr::Binding::new(&x, p("/user/hand/left/input/a/click")?),
+            xr::Binding::new(&y, p("/user/hand/left/input/b/click")?),
+            xr::Binding::new(&click_l, p("/user/hand/left/input/thumbstick/click")?),
+            xr::Binding::new(&click_r, p("/user/hand/right/input/thumbstick/click")?),
+            xr::Binding::new(&menu, p("/user/hand/left/input/system/click")?),
+            xr::Binding::new(&aim_r, p("/user/hand/right/input/aim/pose")?),
+            xr::Binding::new(&aim_l, p("/user/hand/left/input/aim/pose")?),
+            xr::Binding::new(&palm_r, p("/user/hand/right/input/grip/pose")?),
+            xr::Binding::new(&palm_l, p("/user/hand/left/input/grip/pose")?),
+        ];
+        if let Err(err) = instance.suggest_interaction_profile_bindings(p("/interaction_profiles/valve/index_controller")?, &index) {
+            warn!("VR: Index bindings: {err}");
+        }
+        // Steam Frame controllers by SteamVR's own profile for them: A, B, X and Y on the right
+        // controller, View and a D-pad on the left, as Reborn binds them. Without these SteamVR
+        // remaps the Touch bindings, which look for X and Y on the left controller: the
+        // Frame's X and Y pressed nothing [observed: rig 2026-12-16; SteamVR's
+        // frame_controller_profile.json and frame_controller_remapping.json]. Each binding is
+        // offered alone first, so a path the runtime refuses leaves the others.
+        // One row a binding: the paths to try, in order (the Frame's grips are named either way).
+        macro_rules! row {
+            ($act:expr, $($path:literal),+) => {
+                ([$($path),+][0], vec![$(xr::Binding::new(&$act, p($path)?)),+])
+            };
+        }
+        let frame_rows: Vec<(&str, Vec<xr::Binding>)> = vec![
+            row!(move_stick, "/user/hand/left/input/thumbstick"),
+            row!(turn_stick, "/user/hand/right/input/thumbstick"),
+            row!(trigger_r, "/user/hand/right/input/trigger/value"),
+            row!(trigger_l, "/user/hand/left/input/trigger/value"),
+            row!(grip_r, "/user/hand/right/input/squeeze/value", "/user/hand/right/input/grip/value"),
+            row!(grip_l, "/user/hand/left/input/squeeze/value", "/user/hand/left/input/grip/value"),
+            row!(a, "/user/hand/right/input/a/click"),
+            row!(b, "/user/hand/right/input/b/click"),
+            row!(x, "/user/hand/right/input/x/click"),
+            row!(y, "/user/hand/right/input/y/click"),
+            row!(click_l, "/user/hand/left/input/thumbstick/click"),
+            row!(click_r, "/user/hand/right/input/thumbstick/click"),
+            row!(menu, "/user/hand/left/input/view/click"),
+            row!(dpad[0], "/user/hand/left/input/dpad_up/click"),
+            row!(dpad[1], "/user/hand/left/input/dpad_down/click"),
+            row!(dpad[2], "/user/hand/left/input/dpad_left/click"),
+            row!(dpad[3], "/user/hand/left/input/dpad_right/click"),
+            row!(aim_r, "/user/hand/right/input/aim/pose"),
+            row!(aim_l, "/user/hand/left/input/aim/pose"),
+            row!(palm_r, "/user/hand/right/input/grip/pose"),
+            row!(palm_l, "/user/hand/left/input/grip/pose"),
+        ];
+        // The extension's profile (`XR_VALVE_frame_controller_interaction`, xr.rs), then the
+        // name SteamVR also lists.
+        let mut frame_done = false;
+        for profile in ["/interaction_profiles/valve/frame_controller", "/interaction_profiles/valve/frame_controller_valve"] {
+            let frame = p(profile)?;
+            let mut kept = Vec::new();
+            let mut refused = Vec::new();
+            for (name, tries) in &frame_rows {
+                match tries.iter().copied().find(|b| instance.suggest_interaction_profile_bindings(frame, &[*b]).is_ok()) {
+                    Some(b) => kept.push(b),
+                    None => refused.push(*name),
+                }
+            }
+            if kept.is_empty() {
+                continue;
+            }
+            frame_done = true;
+            match instance.suggest_interaction_profile_bindings(frame, &kept) {
+                Err(err) => warn!("VR: Steam Frame bindings ({profile}): {err}"),
+                Ok(()) => info!("VR: Steam Frame bindings suggested ({profile}): {} of {}{}", kept.len(), frame_rows.len(), if refused.is_empty() { String::new() } else { format!("; refused {}", refused.join(", ")) }),
+            }
+            break;
+        }
+        if !frame_done {
+            info!("VR: Steam Frame bindings: the runtime took no Steam Frame profile (Touch bindings serve it)");
+        }
+        let simple = vec![
+            xr::Binding::new(&trigger_r, p("/user/hand/right/input/select/click")?),
+            xr::Binding::new(&menu, p("/user/hand/left/input/menu/click")?),
+            xr::Binding::new(&aim_r, p("/user/hand/right/input/aim/pose")?),
+            xr::Binding::new(&aim_l, p("/user/hand/left/input/aim/pose")?),
+            xr::Binding::new(&palm_r, p("/user/hand/right/input/grip/pose")?),
+            xr::Binding::new(&palm_l, p("/user/hand/left/input/grip/pose")?),
+        ];
+        if let Err(err) = instance.suggest_interaction_profile_bindings(p("/interaction_profiles/khr/simple_controller")?, &simple) {
+            warn!("VR: simple controller bindings: {err}");
+        }
+        session.attach_action_sets(&[&set]).map_err(e)?;
+        let space_r = aim_r.create_space(session, xr::Path::NULL, xr::Posef::IDENTITY).map_err(e)?;
+        let space_l = aim_l.create_space(session, xr::Path::NULL, xr::Posef::IDENTITY).map_err(e)?;
+        let palm_space_r = palm_r.create_space(session, xr::Path::NULL, xr::Posef::IDENTITY).map_err(e)?;
+        let palm_space_l = palm_l.create_space(session, xr::Path::NULL, xr::Posef::IDENTITY).map_err(e)?;
+        info!("VR: controller actions ready (Touch, Index and simple controller bindings suggested)");
+        Ok(Self { set, move_stick, turn_stick, trigger_r, trigger_l, grip_r, grip_l, a, b, x, y, click_l, click_r, menu, dpad, aim_r, aim_l, space_r, space_l, palm_r, palm_l, palm_space_r, palm_space_l })
+    }
+}
+
+/// The controllers this frame.
+#[derive(Resource, Default, Clone, Debug)]
+pub struct VrInput {
+    pub move_stick: Vec2,
+    pub turn_stick: Vec2,
+    pub trigger_r: f32,
+    pub trigger_l: f32,
+    pub grip_r: f32,
+    pub grip_l: f32,
+    pub a: bool,
+    pub b: bool,
+    pub x: bool,
+    pub y: bool,
+    pub click_l: bool,
+    pub click_r: bool,
+    pub menu: bool,
+    /// The Steam Frame's D-pad: up, down, left, right.
+    pub dpad: [bool; 4],
+    /// Aim poses (stage space, metres), when tracked.
+    pub hand_r: Option<Transform>,
+    pub hand_l: Option<Transform>,
+    /// Grip poses (stage space, metres), when tracked.
+    pub palm_r: Option<Transform>,
+    pub palm_l: Option<Transform>,
+    /// What the log last said the controllers held, and how many times it said so.
+    said: (String, u32),
+}
+
+/// How many changes of the controllers' buttons the log shows (`VrInput::read`): enough to
+/// see in a player's log that presses arrive, without a line for every press of a session.
+const INPUT_LINES: u32 = 40;
+
+impl VrInput {
+    pub fn read(&mut self, a: &VrActions, session: &xr::Session<xr::Vulkan>, stage: &xr::Space, time: xr::Time) {
+        if let Err(e) = session.sync_actions(&[xr::ActiveActionSet::new(&a.set)]) {
+            warn!("VR: xrSyncActions: {e}");
+            return;
+        }
+        let v2 = |act: &xr::Action<xr::Vector2f>| act.state(session, xr::Path::NULL).map(|s| Vec2::new(s.current_state.x, s.current_state.y)).unwrap_or_default();
+        let f = |act: &xr::Action<f32>| act.state(session, xr::Path::NULL).map(|s| s.current_state).unwrap_or_default();
+        let b = |act: &xr::Action<bool>| act.state(session, xr::Path::NULL).map(|s| s.current_state).unwrap_or_default();
+        self.move_stick = v2(&a.move_stick);
+        self.turn_stick = v2(&a.turn_stick);
+        self.trigger_r = f(&a.trigger_r);
+        self.trigger_l = f(&a.trigger_l);
+        self.grip_r = f(&a.grip_r);
+        self.grip_l = f(&a.grip_l);
+        self.a = b(&a.a);
+        self.b = b(&a.b);
+        self.x = b(&a.x);
+        self.y = b(&a.y);
+        self.click_l = b(&a.click_l);
+        self.click_r = b(&a.click_r);
+        self.menu = b(&a.menu);
+        self.dpad = [b(&a.dpad[0]), b(&a.dpad[1]), b(&a.dpad[2]), b(&a.dpad[3])];
+        if self.said.1 < INPUT_LINES {
+            let now = self.held();
+            if now != self.said.0 {
+                self.said.1 += 1;
+                info!("VR: controllers: {}", if now.is_empty() { "nothing held" } else { &now });
+                self.said.0 = now;
+            }
+        }
+        let pose = |space: &xr::Space| {
+            space.locate(stage, time).ok().filter(|l| l.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID | xr::SpaceLocationFlags::POSITION_VALID)).map(|l| super::xr::pose_to_transform(&l.pose, 1.0))
+        };
+        self.hand_r = pose(&a.space_r);
+        self.hand_l = pose(&a.space_l);
+        self.palm_r = pose(&a.palm_space_r);
+        self.palm_l = pose(&a.palm_space_l);
+        let _ = (&a.aim_r, &a.aim_l, &a.palm_r, &a.palm_l);
+    }
+}
+
+impl VrInput {
+    /// A controller's frame as FNVVR Reborn draws the hands with it (stage space, metres): the
+    /// grip's position with the aim's orientation [observed: vr_pipboy_gaze.h,
+    /// `vrComputeControllerPoint`]; the aim pose alone where no grip is tracked. `hand` 0 is
+    /// the left, 1 the right.
+    pub fn frame(&self, hand: usize) -> Option<Transform> {
+        let (aim, palm) = if hand == 0 { (self.hand_l, self.palm_l) } else { (self.hand_r, self.palm_r) };
+        let aim = aim?;
+        Some(Transform { translation: palm.map_or(aim.translation, |p| p.translation), ..aim })
+    }
+
+    /// The sticks pushed (past the dead zone) and the buttons held, as the log says them.
+    fn held(&self) -> String {
+        let mut out = Vec::new();
+        let dir = |v: Vec2| match (v.x.abs() > 0.5, v.y.abs() > 0.5) {
+            (_, true) if v.y.abs() >= v.x.abs() => Some(if v.y > 0.0 { "up" } else { "down" }),
+            (true, _) => Some(if v.x > 0.0 { "right" } else { "left" }),
+            _ => None,
+        };
+        if let Some(d) = dir(self.move_stick) {
+            out.push(format!("left stick {d}"));
+        }
+        if let Some(d) = dir(self.turn_stick) {
+            out.push(format!("right stick {d}"));
+        }
+        for (on, name) in [
+            (self.trigger_r > 0.5, "right trigger"),
+            (self.trigger_l > 0.5, "left trigger"),
+            (self.grip_r > 0.6, "right grip"),
+            (self.grip_l > 0.6, "left grip"),
+            (self.a, "A"),
+            (self.b, "B"),
+            (self.x, "X"),
+            (self.y, "Y"),
+            (self.click_l, "left stick click"),
+            (self.click_r, "right stick click"),
+            (self.menu, "menu"),
+            (self.dpad[0], "D-pad up"),
+            (self.dpad[1], "D-pad down"),
+            (self.dpad[2], "D-pad left"),
+            (self.dpad[3], "D-pad right"),
+        ] {
+            if on {
+                out.push(name.to_string());
+            }
+        }
+        out.join(", ")
+    }
+}
+
+/// The virtual gamepad's entity and what it last told Bevy.
+#[derive(Default)]
+struct PadState {
+    entity: Option<Entity>,
+    buttons: Vec<(GamepadButton, f32)>,
+    axes: Vec<(GamepadAxis, f32)>,
+}
+
+fn feed_gamepad(
+    mut commands: Commands,
+    vr: Res<VrInput>,
+    actions: Option<Res<VrActions>>,
+    state: Option<Res<State<nvf_play::PlayState>>>,
+    paused: Option<Res<nvf_play::pause::Paused>>,
+    vats: Option<Res<nvf_play::vats_mode::VatsMode>>,
+    mut raw: MessageWriter<RawGamepadEvent>,
+    mut connections: MessageWriter<GamepadConnectionEvent>,
+    time: Res<Time<Real>>,
+    (comfort, body, wrist, laser, hands): (Res<super::comfort::VrComfort>, Res<super::body::VrBody>, Res<super::pipboy::VrPipBoy>, Res<super::laser::VrLaser>, Res<super::hands::VrHands>),
+    mut pad: Local<PadState>,
+    mut y_press: Local<YPress>,
+) {
+    if actions.is_none() {
+        return;
+    }
+    let entity = match pad.entity {
+        Some(e) => e,
+        None => {
+            let e = connect_pad(&mut commands, &mut raw, &mut connections);
+            info!("VR: the controllers are a gamepad to the game");
+            pad.entity = Some(e);
+            return;
+        }
+    };
+    let playing = state.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing);
+    let dead = |v: f32| if v.abs() < 0.12 { 0.0 } else { v };
+    let axes = [
+        (GamepadAxis::LeftStickX, dead(vr.move_stick.x)),
+        (GamepadAxis::LeftStickY, dead(vr.move_stick.y)),
+        // Turning is this module's while playing (steps); menus scroll with it.
+        (GamepadAxis::RightStickX, if playing { 0.0 } else { dead(vr.turn_stick.x) }),
+        (GamepadAxis::RightStickY, if playing { 0.0 } else { dead(vr.turn_stick.y) }),
+    ];
+    // The main menu and the pause menu hold the game paused while it stays Playing (nvf_play
+    // `pad::menu_keys` counts them as menus the same way). V.A.T.S.' target choice is a menu
+    // too: B leaves it, as the pad's B [observed: rig 2026-12-16, B as Jump left it open].
+    let choosing = vats.is_some_and(|v| v.phase == nvf_play::vats_mode::Phase::Marking);
+    let menus = !(playing && !paused.is_some_and(|p| p.0)) || choosing;
+    // The prompts name these controls, not the pad's buttons (nvf_play `pad::headset_name`).
+    if nvf_play::pad::headset_names() != Some(menus) {
+        nvf_play::pad::set_headset_names(Some(menus));
+    }
+    let y = y_press.step(vr.y, time.elapsed_secs(), menus);
+    let mut buttons = pad_buttons(&vr, menus, y);
+    // The laser's trigger is the mouse's button (vr/laser.rs), not the pad's.
+    if laser.on_panel || laser.on_pipboy {
+        if let Some(b) = buttons.iter_mut().find(|(b, _)| *b == GamepadButton::RightTrigger2) {
+            b.1 = 0.0;
+        }
+    }
+    // A real crouch (the VR tab's Sneak, vr/body.rs) holds the sneak control; the stick's
+    // click then sneaks no more, which the crouch would only undo [design].
+    if comfort.real_crouch && !menus {
+        if let Some(b) = buttons.iter_mut().find(|(b, _)| *b == GamepadButton::LeftThumb) {
+            b.1 = if body.press_sneak { 1.0 } else { 0.0 };
+        }
+    }
+    // The left wrist (vr/pipboy.rs): looking at it taps the Pip-Boy button (the pad's B, in a
+    // menu its back); the right grip there is the light's, not Grab's.
+    for b in buttons.iter_mut() {
+        if b.0 == GamepadButton::East && wrist.press {
+            b.1 = 1.0;
+        }
+        if b.0 == GamepadButton::RightThumb && (wrist.right_at_wrist || hands.holster.at) && !menus {
+            b.1 = 0.0;
+        }
+        // The manual reload's magazine went in (vr/hands.rs): the game's Reload.
+        if b.0 == GamepadButton::West && hands.press_reload && !menus {
+            b.1 = 1.0;
+        }
+        // Melee weapons and fists swing with the hand, not the trigger; the guard blocks.
+        if b.0 == GamepadButton::RightTrigger2 && !menus && hands.trigger_held_back {
+            b.1 = if hands.press_attack { 1.0 } else { 0.0 };
+        }
+        if b.0 == GamepadButton::LeftTrigger2 && !menus && hands.hold_block {
+            b.1 = 1.0;
+        } else if b.0 == GamepadButton::LeftTrigger2 && !menus && hands.left_trigger_taken {
+            // The manual reload's trigger aims down no sights [observed: rig 2026-12-16,
+            // each pull at the well and the pouch raised the iron sights].
+            b.1 = 0.0;
+        }
+    }
+    for (axis, value) in axes {
+        let last = pad.axes.iter_mut().find(|(a, _)| *a == axis);
+        let changed = match last {
+            Some((_, v)) if (*v - value).abs() < 1e-3 => false,
+            Some((_, v)) => {
+                *v = value;
+                true
+            }
+            None => {
+                pad.axes.push((axis, value));
+                true
+            }
+        };
+        if changed {
+            raw.write(RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(entity, axis, value)));
+        }
+    }
+    for (button, value) in buttons {
+        let last = pad.buttons.iter_mut().find(|(b, _)| *b == button);
+        let changed = match last {
+            Some((_, v)) if (*v - value).abs() < 1e-3 => false,
+            Some((_, v)) => {
+                *v = value;
+                true
+            }
+            None => {
+                pad.buttons.push((button, value));
+                true
+            }
+        };
+        if changed {
+            raw.write(RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(entity, button, value)));
+        }
+    }
+}
+
+/// Y's two uses while playing, as Reborn's (tapped: Wait; held: the pause menu), and the
+/// pad's Y in menus. A press that began on the other side of a menu opening or closing presses
+/// nothing until it is let go, so the press that opened a menu does not act in it too.
+#[derive(Default)]
+struct YPress {
+    /// When it went down, and whether in a menu.
+    down: Option<(f32, bool)>,
+    /// The hold already acted, or the press crossed into or out of a menu.
+    spent: bool,
+}
+
+/// What Y presses this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct YOut {
+    /// Tapped while playing: the pad's Back (the game's Wait) for this frame.
+    wait: bool,
+    /// Held while playing: Start (the pause menu).
+    pause: bool,
+    /// In a menu: the pad's Y.
+    menu_y: bool,
+}
+
+/// How long Y is held before it opens the pause menu rather than waiting [design: Reborn holds
+/// for its pause too; half a second keeps a tap well short of it].
+const Y_HOLD: f32 = 0.5;
+
+impl YPress {
+    fn step(&mut self, held: bool, now: f32, menus: bool) -> YOut {
+        if !held {
+            let tapped = matches!(self.down, Some((_, false))) && !self.spent && !menus;
+            *self = YPress::default();
+            return YOut { wait: tapped, ..default() };
+        }
+        let (at, in_menu) = *self.down.get_or_insert((now, menus));
+        if in_menu != menus {
+            self.spent = true;
+        }
+        if self.spent {
+            return YOut::default();
+        }
+        if in_menu {
+            return YOut { menu_y: true, ..default() };
+        }
+        // A press that opens the pause menu stops there: the menu's own Y is a new press.
+        YOut { pause: now - at >= Y_HOLD, ..default() }
+    }
+}
+
+/// The game's gamepad buttons the controllers press (module notes): in play Reborn's controls
+/// as the game's buttons for them, in menus the pad's own.
+fn pad_buttons(vr: &VrInput, menus: bool, y: YOut) -> [(GamepadButton, f32); 16] {
+    let bf = |on: bool| if on { 1.0 } else { 0.0 };
+    let stick = menu_dpad(!menus, vr.move_stick);
+    let dpad: [bool; 4] = std::array::from_fn(|i| vr.dpad[i] || stick[i]);
+    let grip_r = vr.grip_r > 0.6;
+    let grip_l = vr.grip_l > 0.6;
+    let (rb, lb, east, north, right_thumb, start, select) = if menus {
+        (grip_r, grip_l, vr.b, y.menu_y, vr.click_r, vr.menu, false)
+    } else {
+        // RB is V.A.T.S., Y Jump, B the Pip-Boy, RS Grab, Back Wait, Start the pause menu;
+        // LB (Toggle POV) is left alone.
+        (vr.click_r, false, vr.menu, vr.b, grip_r, y.pause, y.wait)
+    };
+    [
+        (GamepadButton::DPadUp, bf(dpad[0])),
+        (GamepadButton::DPadDown, bf(dpad[1])),
+        (GamepadButton::DPadLeft, bf(dpad[2])),
+        (GamepadButton::DPadRight, bf(dpad[3])),
+        (GamepadButton::RightTrigger2, vr.trigger_r),
+        (GamepadButton::LeftTrigger2, vr.trigger_l),
+        (GamepadButton::RightTrigger, bf(rb)),
+        (GamepadButton::LeftTrigger, bf(lb)),
+        (GamepadButton::South, bf(vr.a)),
+        (GamepadButton::East, bf(east)),
+        (GamepadButton::West, bf(vr.x)),
+        (GamepadButton::North, bf(north)),
+        (GamepadButton::LeftThumb, bf(vr.click_l)),
+        (GamepadButton::RightThumb, bf(right_thumb)),
+        (GamepadButton::Start, bf(start)),
+        (GamepadButton::Select, bf(select)),
+    ]
+}
+
+/// The D-pad (up, down, left, right) the left stick stands for in a menu: the controllers have
+/// none, and the game's menus that go by the D-pad alone (the main menu's column, a list the
+/// stick does not move, nvf_play `pad::menu_stick`) moved with nothing [observed: rig
+/// 2026-12-15, the stick read, the main menu's highlight still]. Pushed past 0.6 one way, the
+/// way it is pushed most; none while playing, where the stick moves the player [design].
+fn menu_dpad(playing: bool, stick: Vec2) -> [bool; 4] {
+    if playing || stick.length() < 0.6 {
+        return [false; 4];
+    }
+    if stick.y.abs() >= stick.x.abs() {
+        [stick.y > 0.0, stick.y < 0.0, false, false]
+    } else {
+        [false, false, stick.x < 0.0, stick.x > 0.0]
+    }
+}
+
+/// The controllers' gamepad, announced as bevy_gilrs announces a real pad: with both messages.
+/// Bevy makes the gamepad (its `Gamepad` component) only from `GamepadConnectionEvent`; the
+/// raw one alone left every press of the controllers without a gamepad to land on, and the
+/// menus never moved [observed: rig 2026-12-15, the presses read, no gamepad].
+/// A free hand pushes after this long free (Reborn's `VrHandBodyGate::SettleTime`), seconds.
+const HAND_SETTLE: f32 = 0.3;
+
+/// Whether `hand` (stage, metres) is at the chest of `head` (stage): 15 to 50 cm below the
+/// head, 10 cm behind it to 35 cm ahead along its heading, within 22 cm to either side
+/// [observed: Reborn's vr_grab.h `VrGrabChestZone`].
+pub fn at_chest(head: &Transform, hand: Vec3) -> bool {
+    let fwd = head.rotation * Vec3::NEG_Z;
+    let flat = Vec3::new(fwd.x, 0.0, fwd.z).try_normalize().unwrap_or(Vec3::NEG_Z);
+    let side = Vec3::new(-flat.z, 0.0, flat.x);
+    let o = hand - head.translation;
+    let (below, ahead, across) = (-o.y, o.dot(flat), o.dot(side));
+    (0.15..=0.50).contains(&below) && (-0.10..=0.35).contains(&ahead) && across.abs() <= 0.22
+}
+
+/// The controllers' own gamepad (not hidden by [`hide_real_pads`]).
+#[derive(Component)]
+struct VrPad;
+
+/// A real gamepad taken away from the game, as it was connected.
+struct HiddenPad {
+    entity: Entity,
+    name: String,
+    vendor_id: Option<u16>,
+    product_id: Option<u16>,
+}
+
+/// Real gamepads are hidden from the game while the VR tab's Hide gamepads is on (Reborn's
+/// `d3d9.vrHideGamepad`, on by default [observed: README; vr_gamepad_hook.h "Report no
+/// gamepad even if one is connected"]): each gets a disconnection, which keeps its entity but
+/// takes its `Gamepad` away, so Bevy drops its input [observed: bevy_input 0.20.1
+/// gamepad.rs, `gamepad_connection_system` removes `Gamepad`, `gamepad_event_processing_system`
+/// skips an entity without it]. A pad plugged in later is hidden the frame after; turning the
+/// row off connects them again as they were.
+fn hide_real_pads(
+    comfort: Res<super::comfort::VrComfort>,
+    pads: Query<(Entity, &Gamepad, Option<&Name>), Without<VrPad>>,
+    mut hidden: Local<Vec<HiddenPad>>,
+    mut raw: MessageWriter<RawGamepadEvent>,
+    mut connections: MessageWriter<GamepadConnectionEvent>,
+) {
+    let mut send = |e: GamepadConnectionEvent| {
+        raw.write(RawGamepadEvent::Connection(e.clone()));
+        connections.write(e);
+    };
+    if !comfort.hide_gamepad {
+        for pad in hidden.drain(..) {
+            info!("VR: the gamepad \"{}\" is the game's again", pad.name);
+            send(GamepadConnectionEvent::new(pad.entity, GamepadConnection::Connected { name: pad.name, vendor_id: pad.vendor_id, product_id: pad.product_id }));
+        }
+        return;
+    }
+    for (entity, pad, name) in &pads {
+        let name = name.map_or_else(|| "gamepad".to_string(), |n| n.as_str().to_string());
+        info!("VR: the gamepad \"{name}\" is hidden from the game while the headset is used");
+        hidden.retain(|h| h.entity != entity);
+        hidden.push(HiddenPad { entity, name, vendor_id: pad.vendor_id(), product_id: pad.product_id() });
+        send(GamepadConnectionEvent::new(entity, GamepadConnection::Disconnected));
+    }
+}
+
+fn connect_pad(commands: &mut Commands, raw: &mut MessageWriter<RawGamepadEvent>, connections: &mut MessageWriter<GamepadConnectionEvent>) -> Entity {
+    let e = commands.spawn((Name::new("VR controllers"), VrPad)).id();
+    let connected = GamepadConnectionEvent::new(e, GamepadConnection::Connected { name: "VR controllers".into(), vendor_id: None, product_id: None });
+    raw.write(RawGamepadEvent::Connection(connected.clone()));
+    connections.write(connected);
+    e
+}
+
+/// While playing, the player's heading and pitch follow the head (the stage's yaw plus the
+/// headset's), so everything the game aims along the view goes where the player looks. A
+/// heading the game set itself (a load, a door, a script, the mouse) turns the stage instead.
+fn follow_head(
+    vr: Res<VrInput>,
+    mut state: ResMut<VrState>,
+    player: Option<ResMut<nvf_play::player::Player>>,
+    play: Option<Res<State<nvf_play::PlayState>>>,
+    comfort: Res<super::comfort::VrComfort>,
+    time: Res<Time<Real>>,
+    (mut snapped, wheel): (Local<bool>, Option<Res<nvf_play::weapon_wheel::HandWheel>>),
+) {
+    let Some(mut player) = player else { return };
+    if !state.tracking {
+        return;
+    }
+    let playing = play.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing);
+    // The game moved the heading since this module wrote it: turn the stage by as much.
+    if let Some(w) = state.written_heading {
+        let d = player.heading - w;
+        if d.abs() > 1e-4 {
+            state.yaw_base -= d;
+        }
+    } else {
+        // First tracked frame: the stage turned so the head looks where the player did.
+        let (hmd_yaw, _, _) = state.head.rotation.to_euler(EulerRot::YXZ);
+        state.yaw_base = -player.heading - hmd_yaw;
+    }
+    // The right stick held down holds the quick wheel open (vr/hands.rs): no turn.
+    if playing && !wheel.is_some_and(|w| w.held) {
+        // Snap or smooth, as the VR tab says (vr/comfort.rs).
+        let (d, held) = super::comfort::turn(&comfort, vr.turn_stick.x, time.delta_secs(), *snapped);
+        state.yaw_base -= d;
+        *snapped = held;
+    }
+    let world = Quat::from_rotation_y(state.yaw_base) * state.head.rotation;
+    let (yaw, pitch, _) = world.to_euler(EulerRot::YXZ);
+    player.heading = -yaw;
+    if playing {
+        player.pitch = pitch.clamp(-1.5, 1.5);
+    }
+    state.written_heading = Some(player.heading);
+}
+
+/// The hands' marks and the weapon's laser.
+#[derive(Component)]
+pub struct HandMark(pub usize);
+
+#[derive(Component)]
+pub struct Laser;
+
+/// Laser length (metres).
+const LASER_M: f32 = 3.0;
+
+/// The tracked hands in the world (Bevy space), each frame; the right hand's aim line becomes
+/// the weapon's (`nvf_play::HandAim`) while a weapon is out and the player plays.
+#[allow(clippy::type_complexity)]
+fn place_hands(
+    mut commands: Commands,
+    state: Res<VrState>,
+    vr: Res<VrInput>,
+    control: Option<Res<nvf_play::control::PlayerControl>>,
+    play: Option<Res<State<nvf_play::PlayState>>>,
+    mut aim: ResMut<nvf_play::HandAim>,
+    mut held: ResMut<RightHandHolds>,
+    pointing: Res<super::laser::VrLaser>,
+    mut marks: Query<(&HandMark, &mut Transform, &mut Visibility), Without<Laser>>,
+    mut lasers: Query<(&mut Transform, &mut Visibility), (With<Laser>, Without<HandMark>)>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut made: Local<bool>,
+    (time, mut free_for): (Res<Time<Real>>, Local<[f32; 2]>),
+) {
+    let upm = super::UNITS_PER_METER;
+    if !*made {
+        *made = true;
+        let layer = bevy::camera::visibility::RenderLayers::layer(super::stereo::HUD_LAYER);
+        // The palm; its fingers are vr/fingers.rs's, curled by the triggers and grips.
+        let hand_mesh = meshes.add(Cuboid::new(0.03 * upm, 0.07 * upm, 0.08 * upm));
+        let hand_mat = materials.add(StandardMaterial { base_color: Color::srgb(0.35, 0.38, 0.42), unlit: true, ..default() });
+        for i in 0..2 {
+            commands.spawn((Name::new("VR hand"), HandMark(i), Mesh3d(hand_mesh.clone()), MeshMaterial3d(hand_mat.clone()), Transform::default(), Visibility::Hidden, layer.clone(), bevy::light::NotShadowCaster));
+        }
+        let laser_mesh = meshes.add(Cuboid::new(0.003 * upm, 0.003 * upm, LASER_M * upm));
+        let laser_mat = materials.add(StandardMaterial { base_color: Color::srgba(1.0, 0.15, 0.1, 0.6), emissive: LinearRgba::rgb(4.0, 0.4, 0.2), unlit: true, alpha_mode: AlphaMode::Add, ..default() });
+        commands.spawn((Name::new("VR laser"), Laser, Mesh3d(laser_mesh), MeshMaterial3d(laser_mat), Transform::default(), Visibility::Hidden, layer, bevy::light::NotShadowCaster));
+        return;
+    }
+    let world_of = |local: &Transform| -> Transform {
+        let yaw = Quat::from_rotation_y(state.yaw_base);
+        let c = state.center.unwrap_or(Vec3::ZERO);
+        Transform { translation: state.eye_base() + yaw * ((local.translation - c) * upm), rotation: yaw * local.rotation, scale: Vec3::ONE }
+    };
+    // Test aid `NVF_VR_TEST_HAND=1` or `=<right m>,<up m>,<ahead m>,<yaw left deg>`: without
+    // a tracked right controller (SteamVR's null headset), one held there from the head
+    // (1: 18 cm right, 25 cm down, 35 cm ahead, pointing 10 degrees left).
+    static TEST_HAND: std::sync::OnceLock<Option<[f32; 4]>> = std::sync::OnceLock::new();
+    let test_r = TEST_HAND
+        .get_or_init(|| {
+            let v = std::env::var("NVF_VR_TEST_HAND").ok()?;
+            if v == "1" {
+                return Some([0.18, -0.25, 0.35, 10.0]);
+            }
+            let n: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            (n.len() == 4).then(|| [n[0], n[1], n[2], n[3]])
+        })
+        .map(|[x, y, z, deg]| {
+            let yaw = Quat::from_rotation_y(state.head.rotation.to_euler(EulerRot::YXZ).0);
+            Transform { translation: state.head.translation + yaw * Vec3::new(x, y, -z), rotation: yaw * Quat::from_rotation_y(deg.to_radians()), scale: Vec3::ONE }
+        });
+    let hand_r = vr.hand_r.or(test_r);
+    let hands = [vr.hand_l, hand_r];
+    let holding = control.as_ref().is_some_and(|c| c.weapon_out) && play.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing);
+    for (m, mut t, mut v) in &mut marks {
+        // The right hand's mark gives way to the weapon held in it (`hold_weapon`).
+        match hands[m.0].filter(|_| state.tracking && !(m.0 == 1 && holding)) {
+            Some(h) => {
+                *t = world_of(&h);
+                *v = Visibility::Visible;
+            }
+            None => *v = Visibility::Hidden,
+        }
+    }
+    let playing = play.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing);
+    let weapon_out = control.as_ref().is_some_and(|c| c.weapon_out);
+    let right = hand_r.filter(|_| state.tracking && playing).map(|h| world_of(&h));
+    held.0 = right.filter(|_| weapon_out);
+    held.1.left = vr.hand_l.filter(|_| state.tracking && playing).map(|h| world_of(&h));
+    held.1.grip = vr.grip_l > 0.6;
+    if held.0.is_none() || !held.1.grip || held.1.left.is_none() {
+        held.1.holding = false;
+    }
+    // A free hand pushes loose objects (nvf_play `grab::hand_pushers`): tracked, its grip
+    // open, the right one without the weapon, the left one not on the weapon, after 0.3 s
+    // so (Reborn's `VrHandBodyGate::SettleTime`: not while the grip closes on something,
+    // nor right after it let go).
+    let dt = time.delta_secs();
+    let free = [
+        held.1.left.is_some() && vr.grip_l < 0.3 && !held.1.holding,
+        right.is_some() && vr.grip_r < 0.3 && !weapon_out,
+    ];
+    let palms = [vr.palm_l.or(vr.hand_l), vr.palm_r.or(vr.hand_r)];
+    for i in 0..2 {
+        free_for[i] = if free[i] { free_for[i] + dt } else { 0.0 };
+        aim.pushers[i] = palms[i].filter(|_| free_for[i] >= HAND_SETTLE && state.tracking && playing).map(|p| nvf_play::space::to_game(world_of(&p).translation));
+    }
+    // The right hand at the chest: an item let go of there is picked up (nvf_play `grab`).
+    aim.at_chest = playing && state.tracking && vr.palm_r.or(vr.hand_r).is_some_and(|p| at_chest(&state.head, p.translation));
+    // The grab picks and holds along the right hand (nvf_play `grab`, `HandAim::reach`).
+    aim.reach = right.map(|t| (nvf_play::space::to_game(t.translation), nvf_play::space::to_game(t.rotation * Vec3::NEG_Z)));
+    // The activation pick goes along both hands (nvf_play `activate::choose_hand`).
+    aim.reach_left = held.1.left.map(|t| (nvf_play::space::to_game(t.translation), nvf_play::space::to_game(t.rotation * Vec3::NEG_Z)));
+    aim.line = right.filter(|_| weapon_out).map(|t| {
+        let dir = t.rotation * Vec3::NEG_Z;
+        let origin = nvf_play::space::to_game(t.translation);
+        let d = nvf_play::space::to_game(dir);
+        (origin, d)
+    });
+    // The weapon's line while playing; in a menu the laser up to the panel or the Pip-Boy
+    // (vr/laser.rs), as long as it reaches.
+    let aims = pointing.on_panel || pointing.on_pipboy;
+    let shown = right.filter(|_| weapon_out).or_else(|| hand_r.filter(|_| state.tracking && aims).map(|h| world_of(&h)));
+    let reach = pointing.hit.map_or(LASER_M, |(_, d)| d.min(LASER_M));
+    for (mut t, mut v) in &mut lasers {
+        match shown {
+            Some(h) => {
+                let dir = h.rotation * Vec3::NEG_Z;
+                t.translation = h.translation + dir * (reach * upm * 0.5);
+                t.rotation = h.rotation;
+                t.scale = Vec3::new(1.0, 1.0, reach / LASER_M);
+                *v = Visibility::Visible;
+            }
+            None => *v = Visibility::Hidden,
+        }
+    }
+}
+
+/// The right controller's aim pose in the world (Bevy space) while a weapon is out and the
+/// player plays, for [`hold_weapon`].
+#[derive(Resource, Default)]
+pub struct RightHandHolds(pub Option<Transform>, pub TwoHands);
+
+/// The left hand for the two-handed grip (Reborn's [observed: vr_weapon_hand.cpp
+/// `updateGrip`, `TwoHandedGripDistance` 0.15 m; vr_weapon_aim.cpp `vrComputeTwoHandedPose`]):
+/// the left grip pressed within 15 cm of where the game animates the left hand on a rifle,
+/// a heavy weapon or a launcher takes the weapon in both hands until it is let go; the line
+/// between the hands then aims it. The right hand is turned by the smallest rotation that
+/// brings the left hand's place on the weapon onto the line to the left controller, so its
+/// roll is kept. Pistols and melee weapons stay in the right hand alone.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct TwoHands {
+    /// The left controller's aim pose in the world (Bevy space) while playing.
+    pub left: Option<Transform>,
+    pub grip: bool,
+    pub holding: bool,
+    /// Where the weapon takes its magazine (Bevy space), for the manual reload
+    /// (vr/hands.rs): a gun in the hand this frame.
+    pub well: Option<Vec3>,
+    /// The weapon's animation prefix while it is in the hand.
+    pub prefix: &'static str,
+    /// Why the grip held took no weapon has been said, until the grip is let go.
+    pub told: bool,
+}
+
+/// Reach from the left hand's place on the weapon for the grip to take it, metres.
+pub const TWO_HANDED_REACH: f32 = 0.15;
+
+/// The weapons held with both hands: rifles, heavy weapons and launchers.
+pub fn two_handed(prefix: &str) -> bool {
+    matches!(prefix, "2hr" | "2ha" | "2hh" | "2hl")
+}
+
+/// The turn of the right hand that points the weapon along the line between the hands:
+/// `support` from the right hand to the left hand's place on the weapon, `target` from the
+/// right hand to the left controller (any space, the same for both).
+pub fn two_handed_turn(support: Vec3, target: Vec3) -> Quat {
+    let (Some(from), Some(to)) = (support.try_normalize(), target.try_normalize()) else { return Quat::IDENTITY };
+    if from.cross(to).length() < 1e-4 {
+        return Quat::IDENTITY;
+    }
+    Quat::from_rotation_arc(from, to)
+}
+
+/// The first-person arms and weapon in the right hand (Reborn's design: the rig is turned by
+/// the turn from the view to the controller, and moved so the weapon node lands on the
+/// controller; the game's animation of the arms and the weapon plays on as before). The
+/// lens nodes that draw the rig bigger for the monitor's field of view stand still in VR, so
+/// the weapon is drawn at its true size.
+fn hold_weapon(
+    mut held: ResMut<RightHandHolds>,
+    mut aim: ResMut<nvf_play::HandAim>,
+    body: Option<Res<crate::player_body::PlayerBody>>,
+    player: Option<Res<nvf_play::player::Player>>,
+    mut transforms: Query<&mut Transform>,
+    mut said: Local<bool>,
+    mut missed: Local<u32>,
+    pip: Option<Res<nvf_play::pipboy::PipBoy>>,
+) {
+    held.1.well = None;
+    // While the Pip-Boy is up the arms hold it, not the gun: the rig stays as the game raised
+    // it (vr/pipboy.rs floats it) [observed: rig 2026-12-16, the rig moved to the right hand
+    // carried the Pip-Boy off to the side].
+    let pip_up = pip.is_some_and(|p| p.phase != nvf_play::pipboy::Phase::Down);
+    let Some(hand) = held.0.filter(|_| !pip_up) else {
+        aim.muzzle = None;
+        return;
+    };
+    aim.muzzle = None;
+    let why = match (&body, &player) {
+        (None, _) => Some("no player body"),
+        (_, None) => Some("no player"),
+        (Some(b), _) if !b.first_person_drawn() => Some("the first-person rig is not drawn"),
+        (Some(b), _) if b.first_person_held().is_none() => Some("the first-person rig has no weapon node"),
+        _ => None,
+    };
+    if let Some(why) = why {
+        if *missed < 3 {
+            *missed += 1;
+            info!("VR: the weapon is not held in the hand: {why}");
+        }
+        return;
+    }
+    let (Some(body), Some(player)) = (body, player) else { return };
+    let Some(rig) = body.first_person_held() else { return };
+    // Game space (Z up) from Bevy space: the world root's turn undone.
+    let to_game = crate::world::game_to_bevy().rotation.inverse();
+    let mut hand_rot = to_game * hand.rotation;
+    let hand_pos = to_game * hand.translation;
+    let view_rot = to_game * nvf_play::space::look_rotation(player.heading, player.pitch);
+    let weapon = Vec3::from(rig.weapon.translation);
+    let place = |hand_rot: Quat| {
+        let turn = hand_rot * view_rot.inverse();
+        Transform { translation: hand_pos - turn * weapon, rotation: turn, scale: Vec3::ONE }
+    };
+    let mut moved = place(hand_rot);
+    // Both hands on a long gun: the line between them aims it (`TwoHands`).
+    let two = &mut held.1;
+    if !two.grip {
+        two.told = false;
+    }
+    let tell = |two: &mut TwoHands, why: String| {
+        if two.grip && !two.holding && !two.told {
+            two.told = true;
+            info!("VR: the left grip takes no weapon: {why}");
+        }
+    };
+    match (two.left, rig.support.filter(|_| two_handed(rig.prefix))) {
+        (Some(left), Some(support)) => {
+            let support = moved.transform_point(support);
+            let left = to_game * left.translation;
+            let reach = support.distance(left) / super::UNITS_PER_METER;
+            if two.grip && !two.holding && reach <= TWO_HANDED_REACH {
+                two.holding = true;
+                info!("VR: the weapon is held with both hands");
+            }
+            tell(two, format!("the left hand is {:.0} cm from its place on the weapon", reach * 100.0));
+            if two.holding {
+                let r = two_handed_turn(support - hand_pos, left - hand_pos);
+                hand_rot = r * hand_rot;
+                moved = place(hand_rot);
+                if let Some((o, d)) = aim.line {
+                    aim.line = Some((o, (r * Vec3::from(d)).to_array()));
+                }
+            }
+        }
+        (left, support) => {
+            two.holding = false;
+            let why = if left.is_none() {
+                "no left controller".to_string()
+            } else if !two_handed(rig.prefix) {
+                format!("a one-handed weapon ({})", rig.prefix)
+            } else if support.is_none() {
+                "the weapon's rig has no left hand".to_string()
+            } else {
+                String::new()
+            };
+            tell(two, why);
+        }
+    }
+    let root = moved * rig.posed_root;
+    if let Some([outer, inner]) = rig.lens {
+        for e in [outer, inner] {
+            if let Ok(mut t) = transforms.get_mut(e) {
+                *t = Transform::IDENTITY;
+            }
+        }
+    }
+    if let Ok(mut t) = transforms.get_mut(rig.root) {
+        *t = root;
+    }
+    aim.muzzle = rig.muzzle.map(|m| moved.transform_point(m).to_array());
+    // The magazine well [design: no part of the model says where it is]: on a long gun 40 %
+    // of the way from the right hand to the left hand's place, 5 cm below; on a pistol in
+    // its grip, 3 cm under the hand.
+    let upm = super::UNITS_PER_METER;
+    let down = Vec3::new(0.0, 0.0, -1.0);
+    let well = match rig.support.filter(|_| two_handed(rig.prefix)) {
+        Some(s) => Some(hand_pos + (moved.transform_point(s) - hand_pos) * 0.4 + down * 0.05 * upm),
+        None if rig.prefix == "1hp" => Some(hand_pos + down * 0.03 * upm),
+        None => None,
+    };
+    held.1.well = well.map(|w| to_game.inverse() * w);
+    held.1.prefix = rig.prefix;
+    if !*said {
+        *said = true;
+        info!("VR: the first-person weapon is held in the right hand ({:.0} units from where the game drew it)", (hand_pos - weapon).length());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_chest_is_below_and_a_little_ahead_of_the_head_whichever_way_it_faces() {
+        use bevy::prelude::*;
+        let head = Transform::from_xyz(0.0, 1.7, 0.0);
+        assert!(super::at_chest(&head, Vec3::new(0.0, 1.4, -0.15)));
+        assert!(!super::at_chest(&head, Vec3::new(0.0, 1.65, -0.15)), "at the chin");
+        assert!(!super::at_chest(&head, Vec3::new(0.35, 1.4, -0.15)), "beside the body: the hip holster's side");
+        assert!(!super::at_chest(&head, Vec3::new(0.0, 1.4, -0.5)), "arm's length ahead");
+        // Turned right: the chest turns with the heading.
+        let turned = Transform::from_xyz(0.0, 1.7, 0.0).with_rotation(Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2));
+        assert!(super::at_chest(&turned, Vec3::new(0.15, 1.4, 0.0)));
+        assert!(!super::at_chest(&turned, Vec3::new(0.0, 1.4, -0.3)));
+    }
+
+    use super::*;
+
+    #[test]
+    fn two_hands_aim_along_the_line_between_them_keeping_the_roll() {
+        // The left hand's place 40 cm ahead of the right on the barrel; the left controller
+        // 40 cm ahead and 10 cm up: the weapon pitches up by atan(0.1/0.4).
+        let r = two_handed_turn(Vec3::new(0.0, 0.0, -0.4), Vec3::new(0.0, 0.1, -0.4));
+        let fwd = r * Vec3::NEG_Z;
+        assert!((fwd.y.atan2(-fwd.z) - (0.1f32).atan2(0.4)).abs() < 1e-4);
+        assert!((r * Vec3::X - Vec3::X).length() < 1e-4, "no roll: the right axis stays");
+        assert_eq!(two_handed_turn(Vec3::ZERO, Vec3::Z), Quat::IDENTITY);
+        assert_eq!(two_handed_turn(Vec3::Z, Vec3::Z * 2.0), Quat::IDENTITY);
+        assert!(two_handed("2hr") && two_handed("2hl") && !two_handed("1hp") && !two_handed("2hm") && !two_handed("h2h"));
+    }
+
+    #[test]
+    fn the_left_stick_is_the_d_pad_in_menus_only() {
+        assert_eq!(menu_dpad(false, Vec2::new(0.1, -0.9)), [false, true, false, false]);
+        assert_eq!(menu_dpad(false, Vec2::new(0.1, 0.9)), [true, false, false, false]);
+        assert_eq!(menu_dpad(false, Vec2::new(-0.8, 0.3)), [false, false, true, false]);
+        assert_eq!(menu_dpad(false, Vec2::new(0.7, 0.0)), [false, false, false, true]);
+        assert_eq!(menu_dpad(false, Vec2::new(0.3, 0.3)), [false; 4]);
+        assert_eq!(menu_dpad(true, Vec2::new(0.0, -1.0)), [false; 4]);
+    }
+
+    fn pressed(buttons: &[(GamepadButton, f32)]) -> Vec<GamepadButton> {
+        buttons.iter().filter(|(_, v)| *v > 0.5).map(|(b, _)| *b).collect()
+    }
+
+    /// Reborn's controls as the game's pad buttons while playing; the pad's own in menus.
+    #[test]
+    fn the_controllers_press_reborns_controls_in_play_and_the_pads_own_in_menus() {
+        use GamepadButton::*;
+        let play = |f: &dyn Fn(&mut VrInput)| {
+            let mut vr = VrInput::default();
+            f(&mut vr);
+            pressed(&pad_buttons(&vr, false, YOut::default()))
+        };
+        assert_eq!(play(&|v| v.a = true), [South], "A activates");
+        assert_eq!(play(&|v| v.b = true), [North], "B jumps (the pad's Y)");
+        assert_eq!(play(&|v| v.x = true), [West], "X readies and reloads");
+        assert_eq!(play(&|v| v.click_r = true), [RightTrigger], "the right stick's click is V.A.T.S. (RB)");
+        assert_eq!(play(&|v| v.grip_r = 1.0), [RightThumb], "the right grip grabs (RS)");
+        assert_eq!(play(&|v| v.grip_l = 1.0), [], "the left grip is not Toggle POV (LB)");
+        assert_eq!(play(&|v| v.menu = true), [East], "the menu button opens the Pip-Boy (B)");
+        assert_eq!(play(&|v| v.dpad = [false, true, false, false]), [DPadDown], "the Frame's D-pad is the hotkeys'");
+        assert_eq!(play(&|v| v.move_stick = Vec2::new(0.0, -1.0)), [], "the left stick moves, no D-pad");
+        let menu = |f: &dyn Fn(&mut VrInput)| {
+            let mut vr = VrInput::default();
+            f(&mut vr);
+            pressed(&pad_buttons(&vr, true, YOut { menu_y: vr.y, ..default() }))
+        };
+        assert_eq!(menu(&|v| v.b = true), [East], "B goes back");
+        assert_eq!(menu(&|v| v.y = true), [North]);
+        assert_eq!(menu(&|v| v.grip_l = 1.0), [LeftTrigger], "the grips are the tabs");
+        assert_eq!(menu(&|v| v.grip_r = 1.0), [RightTrigger]);
+        assert_eq!(menu(&|v| v.menu = true), [Start]);
+        assert_eq!(menu(&|v| v.move_stick = Vec2::new(0.0, -1.0)), [DPadDown]);
+    }
+
+    /// Y tapped waits, held opens the pause menu, and a press that crosses into a menu acts
+    /// no more until it is let go.
+    #[test]
+    fn y_tapped_waits_held_pauses_and_a_press_that_opens_a_menu_stays_out_of_it() {
+        let mut y = YPress::default();
+        assert_eq!(y.step(true, 0.0, false), YOut::default());
+        assert_eq!(y.step(true, 0.2, false), YOut::default());
+        assert_eq!(y.step(false, 0.3, false), YOut { wait: true, ..default() }, "a tap waits on release");
+        assert_eq!(y.step(false, 0.4, false), YOut::default(), "for one frame");
+        assert_eq!(y.step(true, 1.0, false), YOut::default());
+        assert_eq!(y.step(true, 1.6, false), YOut { pause: true, ..default() }, "held, the pause menu");
+        assert_eq!(y.step(true, 1.7, true), YOut::default(), "the menu opened: the press is spent");
+        assert_eq!(y.step(false, 1.8, true), YOut::default(), "and its release waits for nothing");
+        assert_eq!(y.step(true, 2.0, true), YOut { menu_y: true, ..default() }, "a new press in the menu is the pad's Y");
+        assert_eq!(y.step(true, 2.1, false), YOut::default(), "the menu closed under it: spent");
+        assert_eq!(y.step(false, 2.2, false), YOut::default(), "no wait on its release");
+    }
+
+    #[test]
+    fn the_controllers_become_a_gamepad_whose_buttons_the_game_sees() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::input::InputPlugin));
+        app.add_systems(PreUpdate, (|mut commands: Commands, mut raw: MessageWriter<RawGamepadEvent>, mut connections: MessageWriter<GamepadConnectionEvent>, mut done: Local<bool>| {
+            if !*done {
+                *done = true;
+                connect_pad(&mut commands, &mut raw, &mut connections);
+            }
+        })
+        .before(InputSystems));
+        app.update();
+        app.update();
+        let pad = app.world_mut().query_filtered::<Entity, With<Gamepad>>().single(app.world()).expect("one gamepad");
+        app.world_mut().write_message(RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(pad, GamepadButton::South, 1.0)));
+        app.update();
+        assert!(app.world().get::<Gamepad>(pad).unwrap().pressed(GamepadButton::South));
+    }
+}

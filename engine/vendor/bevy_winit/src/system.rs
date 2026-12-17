@@ -429,6 +429,7 @@ pub(crate) fn changed_windows(
             }
 
             if window.physical_cursor_position() != cache.physical_cursor_position()
+                && !crate::hardware_input::virtual_cursor()
                 && let Some(physical_position) = window.physical_cursor_position() {
                     let position = PhysicalPosition::new(physical_position.x, physical_position.y);
 

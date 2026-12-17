@@ -211,8 +211,73 @@ pub(crate) fn fit_layout(
     Some((draw_scale, pad))
 }
 
+/// A key of the keyboard drawn under the box while a headset is worn, where no keyboard is
+/// at hand (`crate::player::HeadsetView`): the right hand's laser clicks it (FNVVR Reborn's
+/// name entry on a keyboard in front of the player [observed: the user's FNVVR fork, README
+/// "Name entry on a keyboard in front of you", vr_field_keyboard.h]) [design: its layout,
+/// look and the capitals are ours].
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyButton {
+    Char(char),
+    Space,
+    Backspace,
+    Clear,
+}
+
+/// The keyboard's rows of characters; under them Clear, Space and Back.
+pub const KEY_ROWS: [&str; 4] = ["1234567890", "QWERTYUIOP", "ASDFGHJKL'", "ZXCVBNM-."];
+const KEY_W: f32 = 56.0;
+const KEY_H: f32 = 52.0;
+const KEY_GAP: f32 = 8.0;
+/// From the box's bottom edge to the first row.
+const KEYS_BELOW: f32 = 48.0;
+
+/// What a letter key types after `text`: a capital to begin the name or a word, else a
+/// small letter [design].
+pub fn key_text(text: &str, c: char) -> String {
+    if text.is_empty() || text.ends_with(' ') { c.to_uppercase().collect() } else { c.to_lowercase().collect() }
+}
+
+/// The keyboard's keys: (key, label, x, y, width), under a box of `size`.
+pub fn keyboard_keys(size: Vec2) -> Vec<(KeyButton, String, f32, f32, f32)> {
+    let row_w = |n: usize| n as f32 * (KEY_W + KEY_GAP) - KEY_GAP;
+    let top = size.y + BEHIND + KEYS_BELOW;
+    let mut keys = Vec::new();
+    for (r, row) in KEY_ROWS.iter().enumerate() {
+        let x0 = (size.x - row_w(row.chars().count())) / 2.0;
+        let y = top + r as f32 * (KEY_H + KEY_GAP);
+        for (i, ch) in row.chars().enumerate() {
+            keys.push((KeyButton::Char(ch), ch.to_string(), x0 + i as f32 * (KEY_W + KEY_GAP), y, KEY_W));
+        }
+    }
+    // Clear (2 keys wide), Space (5) and Back (3), the width of the ten-key rows.
+    let y = top + KEY_ROWS.len() as f32 * (KEY_H + KEY_GAP);
+    let mut x = (size.x - row_w(10)) / 2.0;
+    for (k, label, n) in [(KeyButton::Clear, "Clear", 2), (KeyButton::Space, "Space", 5), (KeyButton::Backspace, "Back", 3)] {
+        let w = row_w(n);
+        keys.push((k, label.to_string(), x, y, w));
+        x += w + KEY_GAP;
+    }
+    keys
+}
+
+fn spawn_keyboard(p: &mut ChildSpawnerCommands, m: &NameMenu, c: &mut Ctx) {
+    let (bright, shade) = (amber(255.0), Color::srgba(0.0, 0.0, 0.0, SHADE));
+    for (k, label, x, y, w) in keyboard_keys(m.size()) {
+        p.spawn((at(x, y, w, KEY_H), BackgroundColor(shade)));
+        c.outline(p, x, y, w, KEY_H, amber(140.0));
+        c.text(p, Which::Body, &label, x + w / 2.0, y + (KEY_H - BODY_H) / 2.0, Align::Centre, bright);
+        p.spawn((Button, k, at(x, y, w, KEY_H)));
+    }
+}
+
 /// Spawn the box under `root` (a full-screen node that places its child).
 pub fn spawn(root: &mut ChildSpawnerCommands, m: &NameMenu, c: &mut Ctx) {
+    spawn_with(root, m, c, false);
+}
+
+/// [`spawn`], with the keyboard under the box when `keyboard` ([`KeyButton`]).
+pub fn spawn_with(root: &mut ChildSpawnerCommands, m: &NameMenu, c: &mut Ctx, keyboard: bool) {
     let bright = amber(255.0);
     let size = m.size();
     root.spawn(Node { width: u(size.x), height: u(size.y), ..default() }).with_children(|p| {
@@ -263,12 +328,38 @@ pub fn spawn(root: &mut ChildSpawnerCommands, m: &NameMenu, c: &mut Ctx) {
         };
         c.text(p, Which::Body, &m.ok, ok_x + ok_w - BUTTON_PAD, ok_top, Align::Right, color);
         p.spawn((Button, OkButton, at(ok_x, ok_y, ok_w, ok_h)));
+        if keyboard {
+            spawn_keyboard(p, m, c);
+        }
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_headsets_keyboard_capitalises_words_and_fits_under_the_box() {
+        assert_eq!(key_text("", 'C'), "C");
+        assert_eq!(key_text("C", 'O'), "o");
+        assert_eq!(key_text("Courier ", 'S'), "S");
+        assert_eq!(key_text("X", '7'), "7");
+        let keys = keyboard_keys(BOX);
+        assert_eq!(keys.len(), 10 + 10 + 10 + 9 + 3);
+        // Every key under the box, inside its width, none over another.
+        for (i, a) in keys.iter().enumerate() {
+            assert!(a.2 >= 0.0 && a.2 + a.4 <= BOX.x + 1e-3 && a.3 > BOX.y, "{a:?}");
+            for b in &keys[i + 1..] {
+                let apart = a.2 + a.4 <= b.2 || b.2 + b.4 <= a.2 || a.3 + KEY_H <= b.3 || b.3 + KEY_H <= a.3;
+                assert!(apart, "{a:?} over {b:?}");
+            }
+        }
+        // The last row as wide as the ten-key rows, and the whole in the 960 units' height
+        // below a box at the top (the soft keyboard's layout, 8% down).
+        let (first, last) = (&keys[0], &keys[keys.len() - 1]);
+        assert!((last.2 + last.4 - first.2 - (10.0 * (KEY_W + KEY_GAP) - KEY_GAP)).abs() < 1e-3);
+        assert!(0.08 * 960.0 + last.3 + KEY_H < 960.0, "{}", last.3);
+    }
 
     #[test]
     fn typing_and_rubbing_out() {

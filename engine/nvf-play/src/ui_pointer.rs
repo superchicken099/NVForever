@@ -15,7 +15,11 @@
 //! - the topmost node under the pointer whose [`FocusPolicy`] is `Block` stops the nodes
 //!   beneath it from being hovered or pressed; a hidden node is always `None`;
 //! - the mouse's pointer is over nothing while it sleeps under the controller
-//!   (`crate::pad::pointer`) [design, #2310]; touches still count.
+//!   (`crate::pad::pointer`) [design, #2310]; touches still count;
+//! - the window's pointer is also over the nodes drawn into the image [`PointerOnImage`]
+//!   names, scaled from the window to the image: the VR mode's interface panel, where the
+//!   window's menus are drawn (nvforever `vr/laser.rs` moves the window's pointer) [observed:
+//!   rig 2026-12-16, a click on the pause menu's Settings in the headset did nothing].
 //!
 //! These are the rules Bevy 0.20's `ui_focus_system` applies to `Interaction`, written out
 //! again for our component (which Bevy's system no longer sees). `RelativeCursorPosition`
@@ -28,6 +32,11 @@ use bevy::input::InputSystems;
 use bevy::prelude::*;
 use bevy::ui::{CalculatedClip, ComputedUiTargetCamera, FocusPolicy, UiGlobalTransform, UiStack, UiSystems};
 use bevy::window::PrimaryWindow;
+
+/// The image the window's menus are drawn into instead of the window (the VR mode's
+/// interface panel): its cameras' nodes take the window's pointer.
+#[derive(Resource, Clone, Debug)]
+pub struct PointerOnImage(pub NormalizedRenderTarget);
 
 /// The pointer state of a UI node (none, hovered, pressed); see the module notes for when
 /// each holds.
@@ -182,7 +191,7 @@ fn update_pointer_state(
     ui_stack: Res<UiStack>,
     nodes: Query<NodeData>,
     mut states: Query<(Entity, &mut PointerState)>,
-    (pad_pointer, platform): (Option<Res<crate::pad::pointer::PadPointer>>, Option<Res<crate::pad::PlatformInputGate>>),
+    (pad_pointer, platform, on_image): (Option<Res<crate::pad::pointer::PadPointer>>, Option<Res<crate::pad::PlatformInputGate>>, Option<Res<PointerOnImage>>),
     touch_owner: Option<Res<TouchUiCapture>>,
 ) {
     if platform.as_ref().is_some_and(|g| !g.allows_actions()) {
@@ -204,15 +213,20 @@ fn update_pointer_state(
     let cursor: EntityHashMap<Vec2> = cameras
         .iter()
         .filter_map(|(entity, camera, target)| {
-            let Some(NormalizedRenderTarget::Window(window)) = target.normalize(primary_window) else {
-                return None;
+            let (window, scale) = match target.normalize(primary_window) {
+                Some(NormalizedRenderTarget::Window(window)) => (windows.get(window.entity()).ok()?, Vec2::ONE),
+                Some(t) if on_image.as_ref().is_some_and(|i| i.0 == t) => {
+                    let window = windows.get(primary_window?).ok()?;
+                    let image = camera.physical_target_size()?.as_vec2();
+                    (window, image / window.physical_size().as_vec2().max(Vec2::ONE))
+                }
+                _ => return None,
             };
-            let window = windows.get(window.entity()).ok()?;
             let origin = camera.physical_viewport_rect().map(|r| r.min.as_vec2()).unwrap_or_default();
-            let mouse_position = window.physical_cursor_position().filter(|_| !sleeping);
+            let mouse_position = window.physical_cursor_position().filter(|_| !sleeping).map(|p| p * scale);
             let touch_position = || touches.iter().chain(touches.iter_just_pressed())
                 .chain(touches.iter_just_released()).find(|t| touch_allowed(t.id()))
-                .map(|t| t.position() * window.scale_factor());
+                .map(|t| t.position() * window.scale_factor() * scale);
             // A passive retained mouse coordinate is not a fresh touch's position.
             // An admitted mouse hold/press/release keeps its existing priority.
             let mouse_active = mouse.pressed(MouseButton::Left)
@@ -278,6 +292,12 @@ mod tests {
     use super::*;
 
     fn touch_scene() -> (App, Entity, Entity) {
+        scene(RenderTarget::default(), 400)
+    }
+
+    /// A button at 20..120 x 20..70 of a 400x400 view drawn by a camera to `target`, the
+    /// primary window `window` pixels square.
+    fn scene(target: RenderTarget, window: u32) -> (App, Entity, Entity) {
         use bevy::{app::{HierarchyPropagatePlugin, PropagateSet}, camera::{ComputedCameraValues,RenderTargetInfo,visibility::VisibilityPlugin}, ui::{ComputedUiRenderTargetInfo,UiScale,ui_surface::UiSurface,update::propagate_ui_target_cameras}};
         let mut app = App::new();
         app.add_plugins((MinimalPlugins,bevy::input::InputPlugin,bevy::asset::AssetPlugin::default(),bevy::transform::TransformPlugin,bevy::text::TextPlugin));
@@ -287,8 +307,8 @@ mod tests {
         app.add_systems(PostUpdate,(ApplyDeferred,propagate_ui_target_cameras,bevy::ui::ui_layout_system).chain());
         app.configure_sets(PostUpdate,PropagateSet::<ComputedUiTargetCamera>::default().after(propagate_ui_target_cameras).before(bevy::ui::ui_layout_system));
         app.configure_sets(PostUpdate,PropagateSet::<ComputedUiRenderTargetInfo>::default().after(propagate_ui_target_cameras).before(bevy::ui::ui_layout_system));
-        let camera=app.world_mut().spawn((Camera2d,Camera {computed:ComputedCameraValues {target_info:Some(RenderTargetInfo {physical_size:UVec2::splat(400),scale_factor:1.0}),..default()},..default()})).id();
-        let window=app.world_mut().spawn((Window {resolution:bevy::window::WindowResolution::new(400,400),..default()},PrimaryWindow)).id();
+        let camera=app.world_mut().spawn((Camera2d,Camera {computed:ComputedCameraValues {target_info:Some(RenderTargetInfo {physical_size:UVec2::splat(400),scale_factor:1.0}),..default()},..default()},target)).id();
+        let window=app.world_mut().spawn((Window {resolution:bevy::window::WindowResolution::new(window,window),..default()},PrimaryWindow)).id();
         let button=app.world_mut().spawn((Button,Node {position_type:PositionType::Absolute,left:px(20.0),top:px(20.0),width:px(100.0),height:px(50.0),..default()},UiTargetCamera(camera))).id();
         for _ in 0..4 {app.update();}
         // This is real Taffy layout, not authored ComputedNode data. Its system
@@ -317,6 +337,25 @@ mod tests {
         app.update();
         assert_eq!(*app.world().get::<PointerState>(button).unwrap(),PointerState::Pressed,"physical mouse still reaches the real UI focus consumer");
         assert!(app.world().resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Left));
+    }
+
+    #[test]
+    fn the_window_pointer_reaches_a_menu_drawn_into_the_named_image_scaled_to_it() {
+        // The VR panel: the menus drawn into a 400x400 image, the window 200x200; the
+        // window's pointer at (20, 20) is the image's (40, 40), on the button.
+        let image = RenderTarget::TextureView(bevy::camera::ManualTextureViewHandle(7));
+        let press = |named: bool| {
+            let (mut app, window, button) = scene(image.clone(), 200);
+            if named {
+                app.insert_resource(PointerOnImage(image.normalize(std::option::Option::None).unwrap()));
+            }
+            app.world_mut().get_mut::<Window>(window).unwrap().set_cursor_position(Some(Vec2::splat(20.0)));
+            app.world_mut().write_message(bevy::input::mouse::MouseButtonInput { window, button: MouseButton::Left, state: bevy::input::ButtonState::Pressed });
+            app.update();
+            *app.world().get::<PointerState>(button).unwrap()
+        };
+        assert_eq!(press(true), Pressed);
+        assert_eq!(press(false), None, "another image's menus take no window pointer");
     }
 
     fn f(place: Place) -> Frame {

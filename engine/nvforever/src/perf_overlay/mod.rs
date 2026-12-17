@@ -575,7 +575,7 @@ mod tests {
         let fsr = UpscalerChoice::Fsr(UpscaleQuality::Quality);
         let upscale = readings::Upscale {
             effective: fsr,
-            model: DlssModel::Default,
+            model: DlssModel::E,
             drawn: Some(DrawnUpscale::Upscaled { choice: fsr, render: UVec2::new(853, 480), output: UVec2::new(1280, 720) }),
             window: Some(UVec2::new(1280, 720)),
         };
@@ -589,7 +589,7 @@ mod tests {
     fn the_upscaling_row_follows_every_frame_and_lets_go_while_off() {
         use crate::upscaler::{DlssModel, UpscalerChoice};
         let mut o = Overlay::default();
-        let off = readings::Upscale { effective: UpscalerChoice::Off, model: DlssModel::Default, drawn: None, window: Some(UVec2::new(1280, 720)) };
+        let off = readings::Upscale { effective: UpscalerChoice::Off, model: DlssModel::E, drawn: None, window: Some(UVec2::new(1280, 720)) };
         // Off: nothing read, nothing kept.
         follow_upscale(&mut o, false, || panic!("not read while the row is off"));
         assert_eq!(o.readings.upscale, None);
@@ -602,9 +602,9 @@ mod tests {
         follow_upscale(&mut o, true, || Some(off));
         assert!(!o.dirty);
         // A model change while FSR or nothing draws reads the same text but is kept.
-        let k = readings::Upscale { model: DlssModel::K, ..off };
-        follow_upscale(&mut o, true, || Some(k));
-        assert_eq!(o.readings.upscale, Some(k));
+        let f = readings::Upscale { model: DlssModel::F, ..off };
+        follow_upscale(&mut o, true, || Some(f));
+        assert_eq!(o.readings.upscale, Some(f));
         // Off again: let go.
         follow_upscale(&mut o, false, || None);
         assert_eq!(o.readings.upscale, None);

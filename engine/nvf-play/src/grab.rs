@@ -220,7 +220,8 @@ impl Plugin for GrabPlugin {
         let aid = std::env::var("NVF_PLAY_TEST_GRAB").map(|v| parse_aid(&v)).unwrap_or_default();
         app.insert_resource(GrabState { aid, ..default() })
             .add_systems(Update, holding_controls.after(PlaySet::Input).before(PlaySet::Physics))
-            .add_systems(Update, grab.in_set(PlaySet::Activation).after(crate::quick_loot::follow).before(crate::activate::activate));
+            .add_systems(Update, grab.in_set(PlaySet::Activation).after(crate::quick_loot::follow).before(crate::activate::activate))
+            .add_systems(Update, hand_pushers.after(grab));
     }
 }
 
@@ -321,6 +322,8 @@ fn grab(
     mut sim: ResMut<SimState>,
     mut script: Option<ResMut<crate::script::ScriptState>>,
     (control, target, seat, vats): Around,
+    hand: Option<Res<crate::HandAim>>,
+    mut next: Option<ResMut<crate::activate::ActivateNext>>,
 ) {
     let g = &mut *grab;
     let Some(mut phys) = phys else {
@@ -396,7 +399,11 @@ fn grab(
         }
     }
 
-    let (eye, dir) = Crosshair::ray(control.crosshair.as_ref(), player.eye(), player.look_dir());
+    // VR: the right hand's ray picks and holds, not the view's (`crate::HandAim::reach`).
+    let (eye, dir) = match hand.as_deref().and_then(|h| h.reach) {
+        Some((o, d)) => (o, d),
+        None => Crosshair::ray(control.crosshair.as_ref(), player.eye(), player.look_dir()),
+    };
 
     // What could be held now.
     let found = if playing && g.held.is_none() { find_candidate(&mut phys, &sim, eye, dir) } else { Err("holding or not playing".into()) };
@@ -547,8 +554,45 @@ fn grab(
         dist(at, h.from),
         velocity.map_or(String::new(), |_| format!(", at {:.0} units/s", throw_speed(h.mass)))
     );
+    // VR: an item let go of at the chest goes into the inventory, by the player's own
+    // activation of it (picked up as from the world) [observed: Reborn's README "put items
+    // away at the chest"; vr_physics_grab.h, "through the game's own activation by the
+    // player, as if it had been picked up from the world"].
+    if let (false, "let go", true, GripOn::Ref(r)) = (throw, why, hand.as_deref().is_some_and(|a| a.at_chest), h.on) {
+        if is_item(&sim, r) {
+            if let Some(n) = next.as_deref_mut() {
+                n.0 = Some(r);
+                info!("grab: {} let go of at the chest: picked up", h.name);
+            }
+        }
+    }
     g.falling = Some(Falling { on: h.on, name: h.name, from: h.body_from, seconds: 0.0 });
     tell_scripts(script.as_deref_mut(), &mut sim, None);
+}
+
+/// Whether a reference is a thing the player carries (a weapon, armour, ammunition, a misc
+/// item, aid, a book, a key, a note, a mod, a chip, caps, a card).
+fn is_item(sim: &SimState, form_id: u32) -> bool {
+    sim.base_of(form_id).and_then(|b| sim.forms.sig(b)).is_some_and(|s| matches!(&s, b"WEAP" | b"ARMO" | b"AMMO" | b"MISC" | b"ALCH" | b"BOOK" | b"KEYM" | b"NOTE" | b"IMOD" | b"CHIP" | b"CMNY" | b"CCRD"))
+}
+
+/// The VR hands' pushers (`crate::HandAim::pushers`, `fnv_phys::hands`): a free hand pushes
+/// loose objects while playing; the right one not while it holds something.
+fn hand_pushers(hand: Option<Res<crate::HandAim>>, grab: Res<GrabState>, phys: Option<ResMut<PhysState>>, state: Res<State<PlayState>>, mut had: Local<[bool; 2]>) {
+    let want = hand.as_deref().map_or([None; 2], |h| h.pushers);
+    let playing = *state.get() == PlayState::Playing;
+    let want = [want[0].filter(|_| playing), want[1].filter(|_| playing && grab.held.is_none())];
+    if want.iter().all(Option::is_none) && !had.iter().any(|h| *h) {
+        return;
+    }
+    let Some(mut phys) = phys else { return };
+    for (i, at) in want.into_iter().enumerate() {
+        phys.world.set_hand_pusher(i, at);
+        if at.is_some() != had[i] {
+            info!("grab: the {} hand {} loose objects", if i == 0 { "left" } else { "right" }, if at.is_some() { "pushes" } else { "no longer pushes" });
+        }
+        had[i] = at.is_some();
+    }
 }
 
 /// Where a held thing's body is: a loose object's body, a corpse's trunk.

@@ -402,6 +402,11 @@ impl ClipboardIo for SystemClipboard {
     }
 }
 
+/// A node drawn with the console that is part of it for the pointer (the VR mode's keyboard,
+/// nvforever `vr/console_keys.rs`): a click on it is not a pick in the world.
+#[derive(Component)]
+pub struct ConsolePart;
+
 /// The console's state.
 #[derive(Resource, Default)]
 pub struct Console {
@@ -2701,7 +2706,7 @@ fn click(
     sim: Res<SimState>,
     play: Res<PlayWorld>,
     mut script: Option<ResMut<ScriptState>>,
-    panel: Query<(&PointerState, &ComputedNode, &UiGlobalTransform), With<ConsoleRoot>>,
+    panel: Query<(&PointerState, &ComputedNode, &UiGlobalTransform), Or<(With<ConsoleRoot>, With<ConsolePart>)>>,
     free_cam: Res<crate::free_cam::FreeCam>,
     (mut wheel, mut wheel_px): (MessageReader<MouseWheel>, Local<f32>),
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,

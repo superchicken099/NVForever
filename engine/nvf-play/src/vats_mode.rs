@@ -1874,7 +1874,7 @@ fn update(
     mut script: Option<ResMut<ScriptState>>,
     mut phys: ResMut<PhysState>,
     mut player: ResMut<Player>,
-    (control, stance): (Res<PlayerControl>, Option<Res<crate::stance::StanceMotion>>),
+    (control, stance, headset): (Res<PlayerControl>, Option<Res<crate::stance::StanceMotion>>, Option<Res<crate::player::HeadsetView>>),
     locks: Res<ControlLocks>,
     mut hud: ResMut<HudMessage>,
     mut sounds: Sounds,
@@ -2084,8 +2084,9 @@ fn update(
                     (v.blast_seen, v.blast_until, v.blast_since, v.blast_flying) = (combat.vats_blast.went_off, None, None, 0);
                     v.kill_end = None;
                     v.kill_cam_held = false;
+                    // A headset's view plays the attacks without cameras (`crate::player::HeadsetView`).
                     (v.cam_ask, v.cam_wait, v.cam_led, v.cam_off, v.cam_released, v.cam_path, v.cam_projectile, v.cam_stranger) =
-                        (None, None, None, false, false, None, None, None);
+                        (None, None, None, headset.is_some(), false, None, None, None);
                     (v.shot_crit_roll, v.shot_dismember_roll, v.blow_crit_roll, v.blow_dismember_roll) = (None, None, None, None);
                     let n = v.queue.len();
                     let style = v.weapon.as_ref().map_or(AttackStyle::Single, |w| w.style);

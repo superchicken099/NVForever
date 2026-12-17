@@ -159,6 +159,8 @@ mod hdr;
 mod hdr_calibrate;
 mod aerial;
 mod fly;
+#[cfg(windows)]
+mod vr;
 mod foot_ik;
 mod npc_diagonal;
 mod upright;
@@ -761,9 +763,9 @@ struct Args {
     /// full resolution (DLSS: DLAA).
     #[arg(long, value_enum)]
     upscaler_quality: Option<upscaler::UpscaleQuality>,
-    /// The DLSS model: default (NVIDIA's pick for each mode) or NVIDIA's preset k, l, m or j
-    /// (upscaler.rs `DlssModel`, docs/dlss.md). Used while DLSS draws. Saved Graphics settings
-    /// take precedence in normal play, as for other switches. Default: default.
+    /// The DLSS model: NVIDIA's CNN preset e or f (upscaler.rs `DlssModel`, docs/dlss.md; the
+    /// transformer models are not offered). Used while DLSS draws. Saved Graphics settings take
+    /// precedence in normal play, as for other switches. Default: e.
     #[arg(long, value_enum)]
     dlss_model: Option<upscaler::DlssModel>,
     /// Instead of --graphics: exactly these improvements on, by the settings page's keys
@@ -1100,6 +1102,11 @@ struct Args {
     /// pixels (a new run taking over a load keeps the old window's place, handoff.rs).
     #[arg(long, value_parser = |s: &str| handoff::parse_at(s).ok_or("expected X,Y"))]
     window_at: Option<IVec2>,
+    /// Play in a VR headset through the active OpenXR runtime (SteamVR): both eyes drawn
+    /// into the headset, head tracking, the controllers as a gamepad (vr/mod.rs). Without a
+    /// runtime or headset the game runs on the monitor and says why in the log.
+    #[arg(long)]
+    vr: bool,
     /// With --play: host a network Co-op lobby on this UDP port.
     #[arg(long, requires = "play", conflicts_with_all = ["join", "split", "split_p2"], value_parser = clap::value_parser!(u16).range(1..))]
     host: Option<u16>,
@@ -2497,6 +2504,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     }
     // Asks for VK_AMD_anti_lag or VK_NV_low_latency2 when Bevy creates the device: before
     // DefaultPlugins (anti_lag.rs, nv_low_latency.rs).
+    // VR (--vr): the OpenXR instance and the Vulkan extensions it needs, before the renderer.
+    #[cfg(windows)]
+    let vr_on = args.vr && vr::init_before_renderer(&mut app);
     app.add_plugins(anti_lag::AntiLagInitPlugin);
     // The upscaler this run starts with, before the renderer exists: Streamline must be loaded
     // and initialised before the Vulkan instance is made (dlss/, #2198), so the settings' INI is
@@ -2730,7 +2740,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
                 visible: args.handoff.is_none(),
                 resizable: !benchmarking,
                 // Measuring frame times: not held to the display's refresh.
-                present_mode: if args.log_frame_times.is_some() || benchmarking { bevy::window::PresentMode::AutoNoVsync } else { default() },
+                // VR: the headset paces the frame (xrWaitFrame), never the monitor.
+                present_mode: if args.log_frame_times.is_some() || benchmarking || args.vr { bevy::window::PresentMode::AutoNoVsync } else { default() },
                 // `NVF_SWAPCHAIN_LATENCY=<n>`: frames the swapchain may queue (images: n + 1;
                 // Bevy's 2 otherwise), for measuring frame generation's pacing.
                 desired_maximum_frame_latency: std::env::var("NVF_SWAPCHAIN_LATENCY").ok().and_then(|v| v.trim().parse::<u32>().ok()).and_then(std::num::NonZeroU32::new),
@@ -2744,6 +2755,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     pre_window.total = pre_window_start.elapsed().as_secs_f64();
     eprintln!("{}", pre_window.line());
     app.add_plugins(default_plugins)
+    .add_plugins(VrPluginIf(
+        #[cfg(windows)]
+        vr_on,
+    ))
     .insert_resource(pre_window)
     .add_plugins((window_icon::WindowIconPlugin, window_mode::WindowModePlugin, keep_awake::KeepAwakePlugin, hdr::HdrPlugin, photo_lights::PhotoLightsPlugin))
     .add_plugins(nvf_play::audio_out::AudioOutPlugin)
@@ -3083,6 +3098,14 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.insert_resource(nvf_play::BenchmarkRun);
         } else {
             install_code_mods(&mut app, &args, fnv_install::EngineHome::user);
+        }
+        // VR's hands hold living actors' limbs on the powered rigs the code mods' physical
+        // rig uses (vr/limb_hold.rs): with no code mod installed, the rig system alone.
+        #[cfg(windows)]
+        if app.world().contains_resource::<vr::xr::XrBoot>() && !app.is_plugin_added::<codemod_rig::CodemodRigPlugin>() {
+            app.init_resource::<nvf_play::codemod_p4a::Phase4aBridge>()
+                .init_resource::<nvf_play::codemod_p4a::MotionFrame>()
+                .add_plugins(codemod_rig::CodemodRigPlugin);
         }
         app.add_plugins(nvf_play::PlayPlugin(data))
             .add_systems(Update, (worldspace::switch, world::travel, world::cell_image_space, world::cell_lighting).chain().after(nvf_play::PlaySet::Input).before(world::stream).before(sky::weather_region))
@@ -3953,6 +3976,18 @@ fn graphics_preset(args: &Args) -> graphics::Preset {
     args.graphics.unwrap_or(if test_run { graphics::Preset::Vanilla } else { graphics::PLAY_DEFAULT })
 }
 
+/// VR mode's plugin when `--vr` started a runtime (vr/mod.rs).
+struct VrPluginIf(#[cfg(windows)] bool);
+
+impl Plugin for VrPluginIf {
+    fn build(&self, _app: &mut App) {
+        #[cfg(windows)]
+        if self.0 {
+            _app.add_plugins(vr::VrPlugin);
+        }
+    }
+}
+
 #[derive(Resource)]
 struct StartPose {
     position: Vec3,
@@ -4418,16 +4453,19 @@ mod tests {
     }
 
     #[test]
-    fn dlss_model_takes_default_or_a_preset() {
+    fn dlss_model_takes_a_cnn_preset() {
         use crate::upscaler::DlssModel;
         assert_eq!(parse(&[]).dlss_model, None, "not given: the default model, the INI's in normal play");
-        for (name, model) in [("default", DlssModel::Default), ("j", DlssModel::J), ("k", DlssModel::K), ("l", DlssModel::L), ("m", DlssModel::M)] {
+        for (name, model) in [("e", DlssModel::E), ("f", DlssModel::F)] {
             assert_eq!(parse(&["--dlss-model", name]).dlss_model, Some(model), "{name}");
         }
-        assert_eq!(parse(&["--dlss-model=l"]).dlss_model, Some(DlssModel::L));
+        assert_eq!(parse(&["--dlss-model=f"]).dlss_model, Some(DlssModel::F));
         let line = |m: &str| with_default_mode(["nvforever", "--dlss-model", m].map(String::from).to_vec());
         assert!(Args::try_parse_from(line("a")).is_err(), "removed presets are not offered");
         assert!(Args::try_parse_from(line("n")).is_err());
+        for transformer in ["default", "j", "k", "l", "m"] {
+            assert!(Args::try_parse_from(line(transformer)).is_err(), "{transformer}: the transformer models are not offered");
+        }
     }
 
     #[test]

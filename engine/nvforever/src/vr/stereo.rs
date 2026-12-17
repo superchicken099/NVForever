@@ -1,0 +1,776 @@
+//! The two eye cameras (vr/mod.rs). The world camera (`fly::FlyCam`, the player's view) stays
+//! the one the game's systems place, read and change; it is placed at the head and stops
+//! drawing, and each eye camera takes a copy of its components every frame (fog, grading,
+//! layers, prepasses, everything the graphics settings put on it), with its own pose and the
+//! runtime's asymmetric field of view.
+//!
+//! The interface: cameras that would draw the interface onto the monitor draw it into the
+//! runtime's panel image instead, which the runtime shows as a quad in front of the head
+//! (render.rs `end_frame`). The eyes' own layer [`HUD_LAYER`] keeps the hands and the laser.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::{CameraProjection, ImageRenderTarget, ManualTextureViewHandle, RenderTarget, SubCameraView};
+use bevy::math::Vec3A;
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use bevy::render::texture::{ManualTextureView, ManualTextureViews};
+use bevy::transform::TransformSystems;
+use bevy::ui::IsDefaultUiCamera;
+use bevy::window::WindowRef;
+use openxr as xr;
+
+use super::{UNITS_PER_METER, VrState, XrShared};
+use crate::fly::FlyCam;
+
+/// The layer only the eye cameras draw: the hands and the laser (vr/input.rs). (29 is the rooms' culled layer,
+/// rooms.rs `CULL_LAYER`; the place slots use up to 33, place_layers.rs.)
+pub const HUD_LAYER: usize = 40;
+/// Each eye's own layer (left, right): its hidden-area occluder.
+pub const EYE_LAYERS: [usize; 2] = [41, 42];
+
+/// The lenses' hidden area of each eye (xr.rs `hidden_area`): points on the plane one metre
+/// ahead and triangle indices. Replaced when the runtime says it changed.
+#[derive(Resource, Clone, Default)]
+pub struct HiddenArea(pub [Option<(Vec<Vec2>, Vec<u32>)>; 2]);
+
+/// An eye's hidden-area occluder (a child of the eye camera).
+#[derive(Component)]
+struct HiddenAreaMesh;
+
+pub struct StereoPlugin;
+
+impl Plugin for StereoPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(First, restore_main.run_if(resource_exists::<EyeHandles>));
+        app.add_systems(
+            PostUpdate,
+            (take_game_eye, super::body::room, place_head, sync_eyes, late_targets, place_panel, retarget_interface, share_default_ui, place_hidden_area)
+                .chain()
+                .in_set(HeadPlaced)
+                .run_if(resource_exists::<EyeHandles>)
+                .before(TransformSystems::Propagate)
+                .before(bevy::camera::CameraUpdateSystems),
+        );
+    }
+}
+
+#[derive(Component)]
+pub struct VrEye(pub usize);
+
+/// The head, eyes and interface panel are placed for the frame.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HeadPlaced;
+
+/// The manual texture view handles of the two eyes.
+#[derive(Resource, Clone, Copy)]
+pub struct EyeHandles(pub [u32; 2]);
+
+/// The interface panel: its image's size (pixels), the window's, so the interface lays out as
+/// on the monitor.
+#[derive(Resource)]
+pub struct InterfacePanel {
+    pub size: UVec2,
+}
+
+/// The manual texture view handle of the interface panel's image (render.rs `begin_frame`
+/// puts the runtime's image of the frame behind it).
+pub const PANEL_HANDLE: u32 = HANDLE_BASE + 2;
+
+/// The interface panel image's size: the window's (at least 640x360), else 1920x1080.
+pub fn panel_size(window: Option<&Window>) -> UVec2 {
+    window.map(|w| UVec2::new(w.physical_width(), w.physical_height())).filter(|s| s.x >= 640 && s.y >= 360).unwrap_or(UVec2::new(1920, 1080))
+}
+
+/// The interface's own camera, the default for the interface while no menu brings its own.
+#[derive(Component)]
+pub struct VrHudCamera;
+
+const HANDLE_BASE: u32 = 0x5652_0000;
+
+pub fn spawn_eyes(commands: &mut Commands, shared: &XrShared, size: UVec2) {
+    let handles = [HANDLE_BASE, HANDLE_BASE + 1];
+    let (views, panel_view, isize) = {
+        let parts = shared.0.lock().unwrap();
+        (parts.eyes.iter().map(|e| e.views[0].clone()).collect::<Vec<_>>(), parts.panel.views[0].clone(), parts.panel.size)
+    };
+    let format = super::EYE_FORMAT.get().copied().unwrap_or(TextureFormat::Rgba8UnormSrgb);
+    commands.queue(move |world: &mut World| {
+        let mut manual = world.get_resource_or_init::<ManualTextureViews>();
+        for (i, v) in views.into_iter().enumerate() {
+            manual.insert(ManualTextureViewHandle(handles[i]), ManualTextureView { texture_view: v, size, view_format: format });
+        }
+        manual.insert(ManualTextureViewHandle(PANEL_HANDLE), ManualTextureView { texture_view: panel_view, size: isize, view_format: format });
+        for (i, h) in handles.iter().enumerate() {
+            world.spawn((
+                Name::new(if i == 0 { "VR left eye" } else { "VR right eye" }),
+                VrEye(i),
+                Camera3d::default(),
+                Camera { order: -10 + i as isize, ..default() },
+                RenderTarget::TextureView(ManualTextureViewHandle(*h)),
+                Projection::Perspective(PerspectiveProjection { near: 5.0, ..default() }),
+                Transform::default(),
+            ));
+        }
+        // The sun's shadow maps drawn once, for the left eye, and used by both (shadow_rate.rs).
+        let eyes: Vec<(Entity, usize)> = world.query::<(Entity, &VrEye)>().iter(world).map(|(e, v)| (e, v.0)).collect();
+        for (e, i) in eyes {
+            // The exposure measured once, by the left eye, and applied to both (the eyes see one
+            // scene and must adapt as one).
+            use bevy::post_process::auto_exposure::AutoExposureSharing;
+            if i == 0 {
+                world.entity_mut(e).insert((crate::shadow_rate::ShadowDonorView, AutoExposureSharing::Donor));
+            } else {
+                world.entity_mut(e).insert((crate::shadow_rate::ShadowShareView, crate::upscaler::prep::DlssViewport(i as u32), AutoExposureSharing::Receiver));
+            }
+            // The main menu switches every other 3D camera off (menu_view.rs); the eyes go on, to
+            // show its panel (`sync_eyes`).
+            world.entity_mut(e).insert(crate::menu_view::DrawsUnderMenu);
+        }
+        world.insert_resource(EyeHandles(handles));
+        world.insert_resource(EyeSize(size));
+        // The interface: the runtime's panel image, the size of the window.
+        world.spawn((
+            Name::new("VR interface camera"),
+            VrHudCamera,
+            Camera2d,
+            // First of the cameras that draw into the image: it clears it, the game's own interface cameras draw over it.
+            Camera { order: -100, clear_color: ClearColorConfig::Custom(Color::NONE), ..default() },
+            RenderTarget::TextureView(ManualTextureViewHandle(PANEL_HANDLE)),
+            IsDefaultUiCamera,
+        ));
+        world.insert_resource(InterfacePanel { size: isize });
+        info!("VR: eye cameras and the interface panel made");
+        // The interface lays out and reads its pointer by the window's size; the panel keeps
+        // the window's first size, so the window keeps it too, whatever the OS does to it
+        // [observed: rig 2026-12-16, the window made full screen at 3440x1440 and then
+        // minimised: the laser's clicks fell outside the 1280x800 panel's layout and the
+        // weapon wheel's middle on its left edge].
+        bevy::winit::hardware_input::set_keep_size(true);
+        // The menus' buttons take the window's pointer (the laser's) on the panel.
+        if let Some(t) = RenderTarget::TextureView(ManualTextureViewHandle(PANEL_HANDLE)).normalize(None) {
+            world.insert_resource(nvf_play::ui_pointer::PointerOnImage(t));
+        }
+    });
+}
+
+/// The eye images' size (pixels).
+#[derive(Resource, Clone, Copy)]
+pub struct EyeSize(pub UVec2);
+
+/// The runtime's asymmetric field of view as a symmetric perspective with a sub-view: the full
+/// frustum has the eye image's aspect (as Bevy's camera system sets it from the viewport, and as
+/// frustum culling then uses it) and covers the eye's whole view; the sub-view is the eye's part
+/// of it. A perspective projection keeps everything that reads one working (the upscalers' view
+/// preparation, the fog and level-of-detail code).
+pub fn eye_frustum(f: &xr::Fovf, main: &PerspectiveProjection, image: UVec2) -> (PerspectiveProjection, SubCameraView) {
+    let (l, r, u, d) = (f.angle_left.tan(), f.angle_right.tan(), f.angle_up.tan(), f.angle_down.tan());
+    let aspect = image.x.max(1) as f32 / image.y.max(1) as f32;
+    let half_h = u.max(-d).max(r.max(-l) / aspect);
+    let half_w = half_h * aspect;
+    // Pixels per unit of tangent: only the ratios count; large for exact sizes.
+    let k = 20_000.0;
+    let full = UVec2::new((2.0 * half_w * k).round() as u32, (2.0 * half_h * k).round() as u32);
+    let sub = SubCameraView {
+        full_size: full,
+        offset: Vec2::new((l + half_w) * k, (half_h - u) * k),
+        size: UVec2::new(((r - l) * k).round() as u32, ((u - d) * k).round() as u32),
+    };
+    let projection = PerspectiveProjection { fov: 2.0 * half_h.atan(), aspect_ratio: aspect, ..main.clone() };
+    (projection, sub)
+}
+
+/// The runtime's field of view (radians, tangents asymmetric) as a Bevy projection, reversed-Z
+/// infinite-far like Bevy's perspective, with the world camera's near plane.
+#[derive(Clone, Copy, Debug)]
+pub struct EyeProjection {
+    pub fov: [f32; 4],
+    pub near: f32,
+    pub far: f32,
+}
+
+impl Default for EyeProjection {
+    fn default() -> Self {
+        let a = 0.8;
+        Self { fov: [-a, a, a, -a], near: 5.0, far: 1.0e6 }
+    }
+}
+
+impl EyeProjection {
+    fn tangents(&self) -> (f32, f32, f32, f32) {
+        let [l, r, u, d] = self.fov;
+        (l.tan(), r.tan(), u.tan(), d.tan())
+    }
+}
+
+impl CameraProjection for EyeProjection {
+    fn get_clip_from_view(&self) -> Mat4 {
+        // Reversed Z, infinite far (Bevy's `Mat4::perspective_infinite_reverse_rh` generalised to
+        // an off-centre frustum).
+        let (l, r, u, d) = self.tangents();
+        let (w, h) = (r - l, u - d);
+        let n = self.near;
+        Mat4::from_cols(
+            Vec4::new(2.0 / w, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 2.0 / h, 0.0, 0.0),
+            Vec4::new((r + l) / w, (u + d) / h, 0.0, -1.0),
+            Vec4::new(0.0, 0.0, n, 0.0),
+        )
+    }
+
+    fn get_clip_from_view_for_sub(&self, _sub_view: &SubCameraView) -> Mat4 {
+        self.get_clip_from_view()
+    }
+
+    fn update(&mut self, _width: f32, _height: f32) {}
+
+    fn far(&self) -> f32 {
+        self.far
+    }
+
+    fn get_frustum_corners(&self, z_near: f32, z_far: f32) -> [Vec3A; 8] {
+        let (l, r, u, d) = self.tangents();
+        let corner = |z: f32, x: f32, y: f32| Vec3A::new(x * z, y * z, -z);
+        let (n, f) = (z_near.abs(), z_far.abs());
+        [
+            corner(n, r, d),
+            corner(n, r, u),
+            corner(n, l, u),
+            corner(n, l, d),
+            corner(f, r, d),
+            corner(f, r, u),
+            corner(f, l, u),
+            corner(f, l, d),
+        ]
+    }
+}
+
+/// The game's eye: what the game placed this frame, or the last one it placed when nothing
+/// moved the camera since this module did.
+fn take_game_eye(mut state: ResMut<VrState>, cams: Query<&Transform, (With<FlyCam>, With<Camera3d>, Without<VrEye>)>) {
+    let Ok(t) = cams.single() else { return };
+    if state.written_translation != Some(t.translation) {
+        state.game_eye = t.translation;
+    }
+}
+
+/// The world camera at the head: the game's eye (raised, vr/body.rs) plus the headset's offset
+/// from the centre, the headset's rotation on the stage's yaw.
+fn place_head(mut state: ResMut<VrState>, body: Res<super::body::VrBody>, mut cams: Query<&mut Transform, (With<FlyCam>, With<Camera3d>, Without<VrEye>)>) {
+    let Ok(mut t) = cams.single_mut() else { return };
+    state.raise = body.camera.raise;
+    if !state.tracking {
+        return;
+    }
+    let head_at = state.head.translation;
+    let center = *state.center.get_or_insert(head_at);
+    let yaw = Quat::from_rotation_y(state.yaw_base);
+    let offset = yaw * ((state.head.translation - center) * UNITS_PER_METER);
+    t.translation = state.eye_base() + offset;
+    t.rotation = yaw * state.head.rotation;
+    state.written_translation = Some(t.translation);
+}
+
+/// A mini-game's scene the eyes stand in (FNVVR Reborn's mini-games in the room [observed:
+/// the user's FNVVR fork, README "Mini-games in the room"; vr_minigame_space.h
+/// `vrSceneSpaceAroundHead`]): the lock, Caravan's table, the slot machine, the vigor tester
+/// and the other scenes drawn by a 3D camera of their own on their own render layers. The
+/// head as it was when the scene opened is put on the scene's camera, level, at the world's
+/// scale; the eyes then draw the scene's layers alone (the scene's own lights, its clear
+/// colour) and the scene's camera draws nothing, so the panel keeps only the menu's text
+/// over the scene. The casino tables at a table of the world are seen by the game's own
+/// camera, which the head already stands at.
+#[derive(Resource, Default)]
+pub struct SceneView {
+    /// The scene's camera, and the head (stage) when it opened.
+    pub on: Option<(Entity, Transform)>,
+}
+
+/// The scene camera among `cams`: a 3D camera moved onto the panel whose layers leave out
+/// the world's.
+fn scene_camera(world: &mut World) -> Option<(Entity, GlobalTransform, RenderLayers, PerspectiveProjection, ClearColorConfig)> {
+    let mut q = world.query_filtered::<(Entity, &Camera, &RenderTarget, &GlobalTransform, Option<&RenderLayers>, &Projection), (With<Camera3d>, Without<VrEye>, Without<FlyCam>, Without<VrHudCamera>)>();
+    let held = world.get_resource::<SceneView>().and_then(|s| s.on).map(|(e, _)| e);
+    q.iter(world)
+        .filter(|(e, c, t, _, l, _)| (c.is_active || held == Some(*e)) && matches!(t, RenderTarget::TextureView(ManualTextureViewHandle(PANEL_HANDLE))) && l.is_some_and(|l| !l.intersects(&RenderLayers::layer(0))))
+        .find_map(|(e, c, _, g, l, p)| match p {
+            Projection::Perspective(p) => Some((e, *g, l.cloned().unwrap_or_default(), p.clone(), c.clear_color)),
+            _ => None,
+        })
+}
+
+/// Each eye: the world camera's components (except its own pose, projection, target and
+/// markers), then its pose on the stage and the runtime's field of view.
+fn sync_eyes(world: &mut World) {
+    let Some(main) = world.query_filtered::<Entity, (With<FlyCam>, With<Camera3d>, Without<VrEye>)>().iter(world).next() else { return };
+    let eyes: Vec<(Entity, usize)> = world.query::<(Entity, &VrEye)>().iter(world).map(|(e, v)| (e, v.0)).collect();
+    let (tracking, yaw_base, center, game_eye, eye_poses, fovs) = {
+        let s = world.resource::<VrState>();
+        (s.tracking, s.yaw_base, s.center, s.eye_base(), s.eyes, s.fovs)
+    };
+    // The world camera's wish to draw, as the game's systems left it this frame (`restore_main`
+    // gave it back to them at the frame's start); it never draws itself.
+    let wanted = world.get::<Camera>(main).is_some_and(|c| c.is_active);
+    world.insert_resource(MainWanted(wanted));
+    let main_perspective = match world.get::<Projection>(main) {
+        Some(Projection::Perspective(p)) => p.clone(),
+        _ => PerspectiveProjection { near: 5.0, ..default() },
+    };
+    let eye_size = world.get_resource::<EyeSize>().map_or(UVec2::splat(2048), |s| s.0);
+    let main_camera = world.get::<Camera>(main).cloned();
+    // While the main menu is open the window shows the menu alone, the world camera held
+    // (menu_view.rs, #4918). The eyes then draw black (and the hands), the menu over them on
+    // the runtime's panel layer: no world, no sky, no metering of an empty view (the next
+    // frame's copy from the world camera puts its layers, clear colour and exposure back once
+    // the menu has closed). They keep drawing so the runtime has a fresh image under the
+    // panel each frame [design].
+    let menu = crate::menu_view::holds_view(world.get_resource::<nvf_play::main_menu::MainMenu>());
+    // A mini-game's scene (`SceneView`).
+    let scene = if tracking { scene_camera(world) } else { None };
+    let before = world.get_resource::<SceneView>().and_then(|s| s.on);
+    match (&scene, before) {
+        (Some((e, ..)), Some((b, _))) if *e == b => {}
+        (Some((e, g, ..)), _) => {
+            if let Some((b, _)) = before {
+                if let Some(mut c) = world.get_mut::<Camera>(b) {
+                    c.is_active = true;
+                }
+            }
+            let head = world.resource::<VrState>().head;
+            world.insert_resource(SceneView { on: Some((*e, head)) });
+            info!("VR: a mini-game's scene stands in the room around the head (its camera at {:.0},{:.0},{:.0})", g.translation().x, g.translation().y, g.translation().z);
+        }
+        (None, Some((b, _))) => {
+            if let Some(mut c) = world.get_mut::<Camera>(b) {
+                c.is_active = true;
+            }
+            world.insert_resource(SceneView::default());
+            info!("VR: the mini-game's scene closed: the eyes see the world again");
+        }
+        (None, None) => {}
+    }
+    let scene = scene.zip(world.get_resource::<SceneView>().and_then(|s| s.on).map(|(_, h)| h));
+    if let Some(((e, ..), _)) = &scene {
+        if let Some(mut c) = world.get_mut::<Camera>(*e) {
+            c.is_active = false;
+        }
+    }
+    let main_perspective = match &scene {
+        Some(((_, _, _, p, _), _)) => PerspectiveProjection { near: p.near.min(main_perspective.near), ..main_perspective },
+        None => main_perspective,
+    };
+    for (eye, i) in eyes {
+        world.entity_mut(main).clone_with_opt_out(eye, |b| {
+            b.deny::<(Camera, Transform, GlobalTransform, Projection, RenderTarget, FlyCam, nvf_play::PlayerCamera, Name, ChildOf, Children)>();
+            b.deny::<(bevy::camera::primitives::Frustum, bevy::camera::visibility::VisibleEntities)>();
+        });
+        let layers = if let Some(((_, _, l, _, _), _)) = &scene {
+            l.clone().with(HUD_LAYER).with(EYE_LAYERS[i])
+        } else if menu {
+            RenderLayers::from_layers(&[HUD_LAYER, EYE_LAYERS[i]])
+        } else {
+            world.get::<RenderLayers>(eye).cloned().unwrap_or_default().with(HUD_LAYER).with(EYE_LAYERS[i])
+        };
+        world.entity_mut(eye).insert(layers);
+        if menu || scene.is_some() {
+            world.entity_mut(eye).remove::<bevy::post_process::auto_exposure::AutoExposure>();
+        }
+        if let Some(mut cam) = world.get_mut::<Camera>(eye) {
+            if let Some(m) = &main_camera {
+                cam.hdr_output_hint(m);
+            }
+            if menu {
+                cam.clear_color = ClearColorConfig::Custom(Color::BLACK);
+            }
+            if let Some(((_, _, _, _, clear), _)) = &scene {
+                cam.clear_color = match clear {
+                    ClearColorConfig::Custom(c) if c.alpha() > 0.0 => ClearColorConfig::Custom(*c),
+                    _ => ClearColorConfig::Custom(Color::BLACK),
+                };
+            }
+            cam.is_active = (wanted || menu || scene.is_some()) && tracking;
+            cam.order = -10 + i as isize;
+        }
+        if tracking {
+            let yaw = Quat::from_rotation_y(yaw_base);
+            let c = center.unwrap_or(Vec3::ZERO);
+            let local = eye_poses[i];
+            let _ = &fovs;
+            let t = match &scene {
+                Some(((_, g, ..), head0)) => scene_eye(g, head0, &local),
+                None => Transform {
+                    translation: game_eye + yaw * ((local.translation - c) * UNITS_PER_METER),
+                    rotation: yaw * local.rotation,
+                    scale: Vec3::ONE,
+                },
+            };
+            if let Some(mut tr) = world.get_mut::<Transform>(eye) {
+                *tr = t;
+            }
+            let (projection, sub) = eye_frustum(&fovs[i], &main_perspective, eye_size);
+            if let Some(mut p) = world.get_mut::<Projection>(eye) {
+                *p = Projection::Perspective(projection);
+            }
+            if let Some(mut cam) = world.get_mut::<Camera>(eye) {
+                if cam.sub_camera_view != Some(sub) {
+                    cam.sub_camera_view = Some(sub);
+                }
+            }
+        }
+    }
+    if let Some(mut cam) = world.get_mut::<Camera>(main) {
+        if cam.is_active {
+            cam.is_active = false;
+        }
+    }
+    let frames = world.resource::<VrState>().frames;
+    if frames == 30 || frames % 900 == 0 {
+        let eyes: Vec<String> = world
+            .query::<(&VrEye, &Camera, &Transform)>()
+            .iter(world)
+            .map(|(e, c, t)| format!("eye {} active {} at {:.0},{:.0},{:.0}", e.0, c.is_active, t.translation.x, t.translation.y, t.translation.z))
+            .collect();
+        info!("VR: frame {frames}: tracking {tracking}, world camera wants to draw {wanted}; {}", eyes.join("; "));
+    }
+
+}
+
+/// An eye's pose in a mini-game's scene: the head as it was when the scene opened (`head0`,
+/// stage) on the scene's camera `cam`, level (the camera's heading, the head's own pitch and
+/// roll), at the world's scale (`SceneView`).
+pub fn scene_eye(cam: &GlobalTransform, head0: &Transform, eye: &Transform) -> Transform {
+    let (cam_yaw, _, _) = cam.compute_transform().rotation.to_euler(EulerRot::YXZ);
+    let (head_yaw, _, _) = head0.rotation.to_euler(EulerRot::YXZ);
+    let turn = Quat::from_rotation_y(cam_yaw - head_yaw);
+    Transform { translation: cam.translation() + turn * ((eye.translation - head0.translation) * UNITS_PER_METER), rotation: turn * eye.rotation, scale: Vec3::ONE }
+}
+
+/// Whether the eyes upscale last (`NVF_VR_LATE_UPSCALE=0`: as the monitor does, before bloom):
+/// each eye then draws its whole picture, every post pass included, at the upscaler's render
+/// size, and FSR or DLSS reconstructs the finished picture at the eye's size
+/// (upscaler/prep.rs `LateUpscale`, render.rs `late_blit`). [design: at 3024 pixels an eye the
+/// post passes at the display size cost more GPU time than the scene drawn at the render size
+/// (observed 2026-12-15, docs/design/vr.md "Upscalers").]
+fn late_upscale_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_VR_LATE_UPSCALE").map_or(true, |v| v != "0"))
+}
+
+/// Each eye's render-size target while it upscales last: the image and its size.
+#[derive(Resource, Default)]
+struct LateImages([Option<(Handle<Image>, UVec2)>; 2]);
+
+/// The render size an upscaler draws an eye of `output` at, before the render world has said
+/// its policy's (`prep::late_render_size`): FSR's ratio, or DLSS's usual one for the mode.
+fn guessed_render_size(fsr: Option<&crate::fsr::FsrUpscaling>, dlss: Option<&crate::upscaler::DlssUpscaling>, output: UVec2) -> Option<UVec2> {
+    use crate::upscaler::UpscaleQuality::*;
+    if let Some(f) = fsr {
+        return (!f.metalfx).then(|| f.quality.render_size(output));
+    }
+    let ratio = match dlss?.quality {
+        NativeAa => 1.0,
+        Quality => 2.0 / 3.0,
+        Balanced => 0.58,
+        Performance => 0.5,
+        UltraPerformance => 1.0 / 3.0,
+    };
+    Some((output.as_vec2() * ratio).round().as_uvec2().max(UVec2::ONE))
+}
+
+/// The eyes' targets: a render-size image and [`crate::upscaler::prep::LateUpscale`] while the
+/// eye upscales last with FSR or DLSS, else the eye's swapchain image as usual.
+fn late_targets(world: &mut World) {
+    let Some(handles) = world.get_resource::<EyeHandles>().map(|h| h.0) else { return };
+    let eye_size = world.get_resource::<EyeSize>().map_or(UVec2::splat(2048), |s| s.0);
+    world.init_resource::<LateImages>();
+    world.init_resource::<SceneView>();
+    let eyes: Vec<(Entity, usize)> = world.query::<(Entity, &VrEye)>().iter(world).map(|(e, v)| (e, v.0)).collect();
+    for (eye, i) in eyes {
+        let wanted = late_upscale_on()
+            .then(|| guessed_render_size(world.get::<crate::fsr::FsrUpscaling>(eye), world.get::<crate::upscaler::DlssUpscaling>(eye), eye_size))
+            .flatten()
+            .map(|guess| crate::upscaler::prep::late_render_size(i).unwrap_or(guess));
+        let target = match wanted {
+            Some(size) => {
+                let current = world.resource::<LateImages>().0[i].clone();
+                let image = match current {
+                    Some((image, s)) if s == size => image,
+                    _ => {
+                        let mut image = Image::new_fill(
+                            Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 },
+                            TextureDimension::D2,
+                            &[0, 0, 0, 255],
+                            TextureFormat::Rgba8UnormSrgb,
+                            RenderAssetUsages::RENDER_WORLD,
+                        );
+                        image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
+                        let image = world.resource_mut::<Assets<Image>>().add(image);
+                        info!("VR: eye {i} draws at {}x{} and is upscaled last to {}x{}", size.x, size.y, eye_size.x, eye_size.y);
+                        world.resource_mut::<LateImages>().0[i] = Some((image.clone(), size));
+                        image
+                    }
+                };
+                let late = crate::upscaler::prep::LateUpscale { output: eye_size, swapchain: handles[i], slot: i };
+                if world.get::<crate::upscaler::prep::LateUpscale>(eye) != Some(&late) {
+                    world.entity_mut(eye).insert(late);
+                }
+                RenderTarget::Image(ImageRenderTarget::from(image))
+            }
+            None => {
+                if world.get::<crate::upscaler::prep::LateUpscale>(eye).is_some() {
+                    world.entity_mut(eye).remove::<crate::upscaler::prep::LateUpscale>();
+                    world.resource_mut::<LateImages>().0[i] = None;
+                }
+                RenderTarget::TextureView(ManualTextureViewHandle(handles[i]))
+            }
+        };
+        let same = match (world.get::<RenderTarget>(eye), &target) {
+            (Some(RenderTarget::Image(a)), RenderTarget::Image(b)) => a.handle == b.handle,
+            (Some(RenderTarget::TextureView(a)), RenderTarget::TextureView(b)) => a == b,
+            _ => false,
+        };
+        if !same {
+            world.entity_mut(eye).insert(target);
+        }
+    }
+}
+
+/// Whether the game wanted the world camera drawing at the end of the last frame.
+#[derive(Resource)]
+pub struct MainWanted(pub bool);
+
+/// At the frame's start the world camera is as the game left it, so its systems read and
+/// change their own value.
+fn restore_main(wanted: Option<Res<MainWanted>>, mut cams: Query<&mut Camera, (With<FlyCam>, With<Camera3d>, Without<VrEye>)>) {
+    let Some(wanted) = wanted else { return };
+    if let Ok(mut c) = cams.single_mut() {
+        if c.is_active != wanted.0 {
+            c.is_active = wanted.0;
+        }
+    }
+}
+
+trait HdrHint {
+    fn hdr_output_hint(&mut self, from: &Camera);
+}
+
+impl HdrHint for Camera {
+    fn hdr_output_hint(&mut self, from: &Camera) {
+        self.clear_color = from.clear_color;
+        self.msaa_writeback = from.msaa_writeback;
+    }
+}
+
+/// The interface panel: as wide and as far in front of the head as the VR tab says (1.3 m at
+/// 1.6 m at first, vr/comfort.rs), following its yaw and pitch (not its roll), handed to the
+/// runtime with the frame (render.rs `end_frame`).
+/// The panel in front of the head, and the quads that show its image: all of it in a menu
+/// or while the console is open (its keyboard is above it, console_keys.rs); while playing
+/// with the HUD on the hand, its parts on the hand and the rest in front (hand_hud.rs).
+#[allow(clippy::too_many_arguments)]
+fn place_panel(
+    state: Res<VrState>,
+    panel: Option<Res<InterfacePanel>>,
+    comfort: Res<super::comfort::VrComfort>,
+    mut info: ResMut<super::XrFrameInfo>,
+    (vr, places, mut hud): (Res<super::input::VrInput>, Option<Res<nvf_play::hud::HudPlaces>>, ResMut<super::hand_hud::HandHud>),
+    (play, paused, vats, pip, console): (
+        Option<Res<State<nvf_play::PlayState>>>,
+        Option<Res<nvf_play::pause::Paused>>,
+        Option<Res<nvf_play::vats_mode::VatsMode>>,
+        Option<Res<nvf_play::pipboy::PipBoy>>,
+        Option<Res<nvf_play::console::Console>>,
+    ),
+    time: Res<Time<Real>>,
+) {
+    let Some(panel) = panel else { return };
+    info.panel = state.tracking.then(|| panel_pose(&state.head, panel.size, comfort.panel_distance, comfort.panel_width));
+    info.quads.clear();
+    let Some((pose, size)) = info.panel else { return };
+    let playing = play.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing)
+        && !paused.is_some_and(|p| p.0)
+        && !vats.is_some_and(|v| v.phase == nvf_play::vats_mode::Phase::Marking)
+        && !pip.is_some_and(|p| p.phase != nvf_play::pipboy::Phase::Down)
+        && !console.is_some_and(|c| c.open);
+    match places.filter(|_| playing && comfort.hand_hud) {
+        Some(places) => {
+            let head_panel = Transform::from_translation(Vec3::new(pose.position.x, pose.position.y, pose.position.z))
+                .with_rotation(Quat::from_xyzw(pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w));
+            let right = vr.frame(1);
+            info.quads = super::hand_hud::quads(&mut hud, &places, (&head_panel, size), panel.size, right.as_ref(), &state.head, time.delta_secs());
+        }
+        None => info.quads.push(super::render::PanelQuad { pose, size, crop: None }),
+    }
+}
+
+/// The panel's pose (stage space, metres) and size (metres) for a head pose (stage space,
+/// metres), `distance` ahead of it and `width` wide.
+fn panel_pose(head: &Transform, size: UVec2, distance: f32, width: f32) -> (xr::Posef, Vec2) {
+    let (yaw, pitch, _) = head.rotation.to_euler(EulerRot::YXZ);
+    let rot = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    let at = head.translation + rot * Vec3::new(0.0, 0.0, -distance);
+    let pose = xr::Posef {
+        orientation: xr::Quaternionf { x: rot.x, y: rot.y, z: rot.z, w: rot.w },
+        position: xr::Vector3f { x: at.x, y: at.y, z: at.z },
+    };
+    (pose, Vec2::new(width, width * size.y as f32 / size.x.max(1) as f32))
+}
+
+/// Cameras that would draw onto the monitor without being the world's (the interface, menus)
+/// draw into the interface image instead.
+fn retarget_interface(panel: Option<Res<InterfacePanel>>, mut cams: Query<(&mut RenderTarget, &mut Camera), (Without<VrEye>, Without<FlyCam>, Without<VrHudCamera>)>) {
+    if panel.is_none() {
+        return;
+    }
+    for (mut target, mut cam) in &mut cams {
+        if matches!(*target, RenderTarget::Window(WindowRef::Primary)) {
+            *target = RenderTarget::TextureView(ManualTextureViewHandle(PANEL_HANDLE));
+            // The panel's own camera cleared the image; the interface draws over it.
+            cam.clear_color = ClearColorConfig::None;
+            cam.order = panel_order(cam.order);
+        }
+    }
+}
+
+/// Where a camera moved onto the interface panel draws in the frame: after the panel's own
+/// camera clears the image (-100), its order among the others kept, and before the eyes
+/// (-10, -9). When the eyes drew the panel as a textured quad, a camera left at its own order
+/// (the main menu's 1000, a mini-game's -3) drew after them, onto a panel cleared again before
+/// the next frame's eyes looked: the headset showed no main menu [observed: player run
+/// 2026-12-16, log 001452]. The panel is the runtime's quad layer now; the order still keeps
+/// the clear first.
+fn panel_order(order: isize) -> isize {
+    (order - 50).clamp(-99, -12)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scene_stands_around_the_head_as_it_was_on_its_camera() {
+        // The scene's camera at (100, 50, 0) looking down -X (yaw 90°) and 30° down.
+        let cam = GlobalTransform::from(Transform::from_xyz(100.0, 50.0, 0.0).with_rotation(Quat::from_euler(EulerRot::YXZ, std::f32::consts::FRAC_PI_2, -0.5, 0.0)));
+        let head0 = Transform::from_xyz(0.2, 1.7, 0.1);
+        // The head itself: on the camera, level, looking along its heading.
+        let t = scene_eye(&cam, &head0, &head0);
+        assert!((t.translation - Vec3::new(100.0, 50.0, 0.0)).length() < 1e-3);
+        let f = t.rotation * Vec3::NEG_Z;
+        assert!((f - Vec3::NEG_X).length() < 1e-4, "level, along the camera's heading: {f}");
+        // A step forward in the room is a step along the camera's heading, at the world's scale.
+        let step = Transform::from_xyz(0.2, 1.7, -0.9);
+        let t = scene_eye(&cam, &head0, &step);
+        assert!((t.translation - Vec3::new(100.0 - UNITS_PER_METER, 50.0, 0.0)).length() < 1e-2, "{}", t.translation);
+    }
+
+    #[test]
+    fn interface_cameras_draw_between_the_panel_clear_and_the_eyes() {
+        for order in [-1000, -45, -6, -3, 0, 1, 1000] {
+            let o = panel_order(order);
+            assert!(o > -100 && o < -10, "order {order} -> {o}");
+        }
+        // Their order among themselves is kept.
+        assert!(panel_order(-6) < panel_order(-3));
+        assert!(panel_order(-41) < panel_order(-40));
+        assert!(panel_order(-3) < panel_order(1000));
+    }
+
+    #[test]
+    fn the_panel_stands_ahead_of_the_head_level_with_its_gaze_and_without_its_roll() {
+        let head = Transform {
+            translation: Vec3::new(0.5, 1.7, -0.2),
+            rotation: Quat::from_euler(EulerRot::YXZ, 0.6, -0.2, 0.4),
+            scale: Vec3::ONE,
+        };
+        let (pose, size) = panel_pose(&head, UVec2::new(1920, 1080), 1.6, 1.3);
+        let at = Vec3::new(pose.position.x, pose.position.y, pose.position.z);
+        let rot = Quat::from_xyzw(pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w);
+        assert!(((at - head.translation).length() - 1.6).abs() < 1e-4);
+        // Straight ahead of the head's gaze (yaw and pitch), facing it.
+        let gaze = Quat::from_euler(EulerRot::YXZ, 0.6, -0.2, 0.0) * Vec3::NEG_Z;
+        assert!((at - head.translation).normalize().dot(gaze) > 0.9999);
+        assert!((rot * Vec3::NEG_Z).dot(gaze) > 0.9999);
+        // No roll: the panel's right edge is level.
+        assert!((rot * Vec3::X).y.abs() < 1e-5);
+        assert!((size.x - 1.3).abs() < 1e-6 && (size.y - 1.3 * 1080.0 / 1920.0).abs() < 1e-6);
+    }
+}
+
+#[allow(dead_code)]
+fn fov_of(f: &xr::Fovf) -> [f32; 4] {
+    [f.angle_left, f.angle_right, f.angle_up, f.angle_down]
+}
+
+/// A menu that brings its own default interface camera (menu_view.rs, dialogue_split.rs) has
+/// it alone; the panel's camera takes the mark back when it is gone.
+fn share_default_ui(mut commands: Commands, others: Query<Entity, (With<IsDefaultUiCamera>, Without<VrHudCamera>)>, ours: Query<(Entity, Has<IsDefaultUiCamera>), With<VrHudCamera>>) {
+    let Ok((hud, marked)) = ours.single() else { return };
+    let other = !others.is_empty();
+    if other && marked {
+        commands.entity(hud).remove::<IsDefaultUiCamera>();
+    } else if !other && !marked {
+        commands.entity(hud).insert(IsDefaultUiCamera);
+    }
+}
+
+/// The hidden area as an occluder in front of each eye: opaque triangles just past the near
+/// plane on the eye's own layer, so the depth prepass marks those pixels nearest and the world
+/// behind them fails the depth test (and the occlusion culling's depth pyramid drops what only
+/// they would show). Unlit mid grey: the region is never seen, and grey keeps any screen-wide
+/// metering near where it was. Made again when the mask changes.
+fn place_hidden_area(
+    mut commands: Commands,
+    area: Option<Res<HiddenArea>>,
+    eyes: Query<(Entity, &VrEye, &Projection)>,
+    old: Query<Entity, With<HiddenAreaMesh>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut done: Local<bool>,
+) {
+    let Some(area) = area else { return };
+    if area.is_changed() {
+        *done = false;
+    }
+    if *done || eyes.is_empty() {
+        return;
+    }
+    for e in &old {
+        commands.entity(e).despawn();
+    }
+    let material = materials.add(StandardMaterial { base_color: Color::srgb(0.18, 0.18, 0.18), unlit: true, ..default() });
+    let mut made = 0;
+    for (eye, which, projection) in &eyes {
+        let Some((points, indices)) = area.0.get(which.0).and_then(|a| a.as_ref()) else { continue };
+        let near = match projection {
+            Projection::Perspective(p) => p.near,
+            _ => 5.0,
+        };
+        // Past the near plane by half again, far enough not to be clipped; eye adaptation
+        // leaves out what is nearer than a little beyond it.
+        let d = near * 1.5;
+        crate::eye_adapt::OCCLUDER_REACH.store((near * 1.6).to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let positions: Vec<[f32; 3]> = points.iter().map(|p| [p.x * d, p.y * d, -d]).collect();
+        let normals = vec![[0.0, 0.0, 1.0]; positions.len()];
+        let uvs = vec![[0.0, 0.0]; positions.len()];
+        let mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+            .with_inserted_indices(bevy::mesh::Indices::U32(indices.clone()));
+        commands.spawn((
+            Name::new("VR hidden area"),
+            HiddenAreaMesh,
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(material.clone()),
+            Transform::IDENTITY,
+            RenderLayers::layer(EYE_LAYERS[which.0]),
+            bevy::light::NotShadowCaster,
+            bevy::light::NotShadowReceiver,
+            bevy::camera::visibility::NoFrustumCulling,
+            ChildOf(eye),
+        ));
+        made += 1;
+    }
+    info!("VR: hidden-area occluders: {made} eye(s)");
+    *done = true;
+}

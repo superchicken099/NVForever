@@ -2292,6 +2292,14 @@ fn open_picker(_window: &PickerWindow, _start: PathBuf) -> Option<std::thread::J
 /// the keys typed into a path.
 fn folder_work(mut photo: ResMut<PhotoMode>, window: PickerWindow, mut typed: MessageReader<KeyboardInput>) {
     let f = &mut *photo;
+    // Nothing to do while photo mode is closed and no picker is open: the home folder is
+    // looked up (its location and the INI's name come from the disk, 0.31 ms a frame in a
+    // profile, 2026-12-15 [observed]) only when there is.
+    if !f.on && f.picking.is_none() {
+        f.typing = None;
+        typed.clear();
+        return;
+    }
     let home = fnv_install::EngineHome::user();
     let ini = home.as_ref().map(|h| h.config_file());
     let default = home.as_ref().map(|h| photos_dir(&h.root));

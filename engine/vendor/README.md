@@ -36,6 +36,22 @@ PC's keyboard and mouse are player 1's, whichever window has the focus, while in
 app writes as messages itself (test aids) still arrives. Off by default; nothing else
 changes.
 
+Third change (VR lasers), `src/hardware_input.rs` (`set_virtual_cursor`), `src/system.rs`
+(the cursor position sync) and `src/state.rs` (`window_event`): while the virtual cursor is
+on, a cursor position the app sets on a `Window` is not warped onto the OS cursor, and the
+OS cursor's `CursorMoved` and `CursorLeft` events are dropped, so the app owns the window's
+pointer and writes its own `CursorMoved` messages. nvforever's `vr/laser.rs` turns it on
+while a controller's laser points at the interface panel. Off by default; nothing else
+changes.
+
+Fourth change (VR, the window's size), `src/hardware_input.rs` (`set_keep_size`) and
+`src/state.rs` (`window_event`): while on, `Resized` and `ScaleFactorChanged` events are
+dropped, so the window keeps its size and scale in Bevy's `Window` whatever the OS does to
+it (full screen, maximised, minimised). nvforever's VR mode turns it on: its interface
+draws into the headset's panel at the window's first size, and the game's menus lay out
+and read the pointer by the window's size. No camera draws to the window in VR, so its
+surface is not reconfigured meanwhile. Off by default; nothing else changes.
+
 Source: crates.io `bevy_winit` 0.20.1, archive SHA-256
 `397c685e6ab6d4d87b89fb4ce11993c223d0e3c7b34c415cb4b9f69f213d85b6`.
 

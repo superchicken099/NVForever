@@ -113,47 +113,43 @@ impl UpscaleQuality {
 }
 
 /// Which DLSS Super Resolution model DLSS uses (the DLSS model row, `--dlss-model`,
-/// `Graphics::dlss_model`): NVIDIA's own pick for each mode, or one of the four presets
-/// offered, K, L, M and J, by the letters Streamline's header names them with (`ePresetJ` …)
-/// [design: docs/design/dlss-upscaling.md, "The DLSS model"]. The others are left out: A to D
-/// are removed, E and F deprecated, G, H, I, N and O "revert to default, not recommended"
-/// [documented: Streamline 2.14.16 `include/sl_dlss.h:46-65`]. The number each sends is
-/// `dlss::sizing::preset`'s. The `clap` names are `default`, `k`, `l`, `m`, `j`.
+/// `Graphics::dlss_model`): one of NVIDIA's two CNN models, by the letters Streamline's header
+/// names them with (`ePresetE`, `ePresetF`) [design: docs/design/dlss-upscaling.md, "The DLSS
+/// model"]. Only the CNN models are offered [design: owner 2026-12-15]: the transformer models
+/// (J, K, L, M, and Default, which picks one of them for every mode) cost 6.5-7.1 ms of GPU a
+/// frame on an RTX 4070 SUPER at 2x 3024x3024 Ultra Performance against 3.6 ms for E or F
+/// [observed 2026-12-15, docs/design/vr.md]. Streamline marks E and F deprecated; A to D are
+/// removed, G, H, I, N and O "revert to default, not recommended" [documented: Streamline
+/// 2.14.16 `include/sl_dlss.h:46-65`]. The number each sends is `dlss::sizing::preset`'s.
+/// The `clap` names are `e`, `f`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, clap::ValueEnum)]
 pub enum DlssModel {
     #[default]
-    Default,
-    K,
-    L,
-    M,
-    J,
+    E,
+    F,
 }
 
 impl DlssModel {
-    /// Every model, in the row's order: Default, K, L, M, J [design: the user's order,
-    /// 2026-11-12]. K, L and M first as the defaults of the modes [documented: `sl_dlss.h:60-63`].
-    pub const ALL: [DlssModel; 5] = [DlssModel::Default, DlssModel::K, DlssModel::L, DlssModel::M, DlssModel::J];
+    /// Every model, in the row's order: E, the default, then F.
+    pub const ALL: [DlssModel; 2] = [DlssModel::E, DlssModel::F];
 
-    /// The name the DLSS model row saves, shows and the log says: `Default` or the preset's
-    /// letter (the row's label says they are DLSS models, so no "Preset" before it).
+    /// The name the DLSS model row saves, shows and the log says: the preset's letter (the
+    /// row's label says they are DLSS models, so no "Preset" before it).
     pub fn name(self) -> &'static str {
         match self {
-            Self::Default => "Default",
-            Self::K => "K",
-            Self::L => "L",
-            Self::M => "M",
-            Self::J => "J",
+            Self::E => "E",
+            Self::F => "F",
         }
     }
 
-    /// The model of this name (any case, spaces around it ignored), also by the names the row
-    /// saved before (`Preset K` …, kept INIs load); `None`: not one of the five.
+    /// The model of this name (any case, spaces around it ignored), also spelled `Preset E`;
+    /// `None`: not one of the two. The transformer models' names saved before (Default, J, K,
+    /// L, M) are `None` too: the INI loads them as the default model (`settings::load_model`).
     pub fn named(name: &str) -> Option<Self> {
         let name = name.trim();
         let by_name = |n: &str| Self::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(n));
         match name.get(..7).filter(|p| p.eq_ignore_ascii_case("preset ")) {
-            // `Preset ` and a preset's letter; never `Preset Default`.
-            Some(_) => by_name(name[7..].trim()).filter(|m| *m != Self::Default),
+            Some(_) => by_name(name[7..].trim()),
             None => by_name(name),
         }
     }
@@ -1278,18 +1274,18 @@ mod tests {
 
     #[test]
     fn dlss_models_have_their_names_and_command_line_names() {
-        assert_eq!(DlssModel::default(), DlssModel::Default);
+        assert_eq!(DlssModel::default(), DlssModel::E);
         let names: Vec<&str> = DlssModel::ALL.iter().map(|m| m.name()).collect();
-        assert_eq!(names, ["Default", "K", "L", "M", "J"], "the presets by their letters, in the row's order");
+        assert_eq!(names, ["E", "F"], "the CNN presets by their letters, in the row's order");
         for model in DlssModel::ALL {
             assert_eq!(DlssModel::named(model.name()), Some(model));
             assert_eq!(DlssModel::named(&format!(" {} ", model.name().to_lowercase())), Some(model), "any case");
+            assert_eq!(DlssModel::named(&format!("Preset {}", model.name())), Some(model), "with the word");
         }
-        // The names the row saved before: `Preset K` and so on, any case.
-        for (older, model) in [("Preset J", DlssModel::J), ("Preset K", DlssModel::K), ("preset l", DlssModel::L), (" PRESET  M ", DlssModel::M)] {
-            assert_eq!(DlssModel::named(older), Some(model), "{older:?}");
+        assert_eq!(DlssModel::named(" PRESET  f "), Some(DlssModel::F));
+        for transformer in ["Default", "J", "K", "L", "M", "Preset K", "preset l"] {
+            assert_eq!(DlssModel::named(transformer), None, "{transformer:?}: the transformer models are not offered");
         }
-        assert_eq!(DlssModel::named("Preset Default"), None, "Default never had the word");
         assert_eq!(DlssModel::named("A"), None, "removed presets are not offered");
         assert_eq!(DlssModel::named("Preset A"), None);
         assert_eq!(DlssModel::named("N"), None, "nor the ones that revert to the default");
@@ -1297,9 +1293,10 @@ mod tests {
         assert_eq!(DlssModel::named(""), None);
         assert_eq!(DlssModel::named("Preset"), None);
         let cli: Vec<String> = DlssModel::value_variants().iter().map(|m| m.to_possible_value().unwrap().get_name().to_string()).collect();
-        assert_eq!(cli, ["default", "k", "l", "m", "j"], "--dlss-model default|k|l|m|j");
+        assert_eq!(cli, ["e", "f"], "--dlss-model e|f");
         assert_eq!(DlssModel::value_variants(), DlssModel::ALL);
-        assert_eq!(DlssModel::from_str("L", true), Ok(DlssModel::L));
+        assert_eq!(DlssModel::from_str("F", true), Ok(DlssModel::F));
+        assert!(DlssModel::from_str("k", true).is_err(), "no transformer model on the command line");
         assert!(DlssModel::from_str("a", true).is_err());
     }
 

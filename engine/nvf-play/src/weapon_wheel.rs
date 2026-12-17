@@ -144,6 +144,25 @@ pub struct Open {
     pub aimed: bool,
 }
 
+/// VR (nvforever `vr/hands.rs`, FNVVR Reborn's quick wheel): the wheel held open by the
+/// controller (as the wheel's own binding, [`WHEEL_KEY`]), and where the hand points from
+/// where it was when it opened, as the stick would (x right, y down, length 1 at full
+/// reach).
+#[derive(Resource, Debug, Default, Clone)]
+pub struct HandWheel {
+    pub held: bool,
+    pub point: Vec2,
+    was: bool,
+    /// An aid item chosen on the wheel, held in the right hand until it reaches the mouth
+    /// (FNVVR Reborn's aid by hand): its slot.
+    pub in_hand: Option<usize>,
+    /// The editor ID of the aid item in the hand: how it is used (nvforever vr/aid.rs).
+    pub in_hand_edid: Option<String>,
+    /// Use the slot in the hand now (it reached the mouth); `drop`: put it back unused.
+    pub consume: bool,
+    pub drop: bool,
+}
+
 #[derive(Resource, Debug, Default)]
 pub struct WeaponWheel {
     /// A key held, and for how long (real seconds), before the wheel opens.
@@ -458,7 +477,7 @@ fn read(
     mut control: ResMut<PlayerControl>,
     (hotkeys, mut sim, mut used, mut stats): (Res<Hotkeys>, ResMut<SimState>, MessageWriter<ItemUsed>, ResMut<WheelStats>),
     (mut sounds, anim): (MessageWriter<UiSound>, Option<Res<crate::combat::WeaponAnim>>),
-    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (tweaks, mut hand): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<HandWheel>>),
     mut script: Option<ResMut<crate::script::ScriptState>>,
     (scroll, scope, combat): Extras<'_>,
 ) {
@@ -564,6 +583,16 @@ fn read(
         let s = crate::pad::stick(&input.pads, false);
         f.stick = Some(Vec2::new(s.x, -s.y));
     }
+    // VR's quick wheel (nvforever `vr/hands.rs`): held as the wheel's own binding, the hand
+    // pointing instead of the stick.
+    if let Some(h) = hand.as_deref_mut() {
+        f.wheel_key |= h.held;
+        f.wheel_pressed |= h.held && !h.was;
+        h.was = h.held;
+        if h.held || wheel.open.is_some_and(|o| o.opener == WHEEL_KEY) {
+            f.stick = Some(h.point);
+        }
+    }
     f.click = input.mouse.just_pressed(MouseButton::Left) || aid.click;
     f.cancel = input.mouse.just_pressed(MouseButton::Right) || input.keys.just_pressed(KeyCode::Escape) || aid.cancel;
     f.blocked = *state.get() != PlayState::Playing || vats.is_some_and(|v| v.holds_input()) || input.kill_cam.as_ref().is_some_and(|k| k.active());
@@ -579,7 +608,33 @@ fn read(
         f.down[n] = false;
     }
     let was_open = wheel.is_open();
-    for o in wheel.step(&f) {
+    let mut outcomes = wheel.step(&f);
+    let mut consumed = None;
+    // VR: the aid item in the hand reached the mouth (nvforever `vr/hands.rs`).
+    if let Some(h) = hand.as_deref_mut() {
+        if h.drop && h.in_hand.take().is_some() {
+            info!("weapon wheel: the aid item in the hand is put back");
+        }
+        h.drop = false;
+        if std::mem::take(&mut h.consume) {
+            if let Some(n) = h.in_hand.take() {
+                outcomes.push(Outcome::Chose(n));
+                consumed = Some(n);
+            }
+        }
+    }
+    for o in outcomes {
+        // VR: an aid item chosen on the wheel goes to the hand, used at the mouth.
+        let aid_slot = |n: usize, sim: &SimState| hotkeys.0.get(n).copied().flatten().is_some_and(|s| sim.forms.item(FormId(s.item)).is_some_and(|i| i.kind == fnv_sim::forms::ItemKind::Aid));
+        if let (Outcome::Chose(n), Some(h)) = (o, hand.as_deref_mut()) {
+            if consumed != Some(n) && h.in_hand.is_none() && aid_slot(n, &sim) {
+                h.in_hand = Some(n);
+                let item = hotkeys.0.get(n).copied().flatten().map(|s| s.item);
+                h.in_hand_edid = item.and_then(|i| script.as_deref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.data.edid_of.get(&FormId(i)).cloned()));
+                info!("weapon wheel: closed: slot {}: an aid item, taken in the right hand to the mouth", n + 1);
+                continue;
+            }
+        }
         match o {
             Outcome::Opened(n) => {
                 stats.opened += 1;

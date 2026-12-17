@@ -70,6 +70,18 @@ pub const MAX_PITCH: f32 = 89.0 * std::f32::consts::PI / 180.0;
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ViewDriven(pub bool);
 
+/// Present while a headset drives the view (nvforever's VR, docs/design/vr.md): the
+/// player's own head turns and moves it, and any turn the game gives the heading turns the
+/// whole room around the wearer, which they feel as motion [design: FNVVR Reborn's comfort;
+/// observed: rig 2026-12-16]. So the game's own turns and moves of the view stay out: the
+/// controller aim assist (`crate::aim_assist`), the conversation's turn onto the speaker
+/// (`crate::dialogue_look`), the hit's flinch and the crippled arms' sway (`crate::combat`),
+/// the kill and attack cameras (`crate::kill_cam`, `crate::vats_mode`) and the head bob
+/// (nvforever `head_bob.rs`). What the game does besides (the flinch's broken swing, the
+/// slowed time) stays.
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeadsetView;
+
 /// Whether the view takes the look input: the pointer is captured, or this is split
 /// screen's player 2 (`crate::split_screen::PlayerTwo`), whose window never takes the
 /// focus, so its pointer is never captured; its view turns with the right stick all the
@@ -1903,7 +1915,7 @@ fn step(
     (limbs, pace, perk_pace, reload_pace, stat_pace, toddler, sprinting): Paces,
     (turbo, mut load, mut rate): Meters,
     (mut seat, mut landed, mut p2b_hooks, root_motion): StepHooks,
-    (mut blocks, noclip, mut inertia): (Option<ResMut<crate::blocking::ActorBlocks>>, Res<NoClip>, ResMut<crate::inertia::MovementInertia>),
+    (mut blocks, noclip, mut inertia, mut head): (Option<ResMut<crate::blocking::ActorBlocks>>, Res<NoClip>, ResMut<crate::inertia::MovementInertia>, Option<ResMut<crate::head_follow::HeadFollow>>),
     (mut falls, mut fell, mut lunge): (Option<ResMut<crate::falls::Falls>>, MessageWriter<crate::falls::Fell>, ResMut<Lunge>),
     (tweaks, mut control, hold, off_chain): StepSettings,
     mut jump_events: jump_event::JumpEvents,
@@ -1931,6 +1943,11 @@ fn step(
     // Measuring: the frame's time, always, for the physics rate's guard (`PhysRate`); with
     // `--log-frame-times` each step's time and the counts too, into `PhysLoad`.
     let mut meter = crate::phys_load::Meter::start(load.as_deref_mut(), rate.as_deref_mut());
+    // Room-scale walking (VR, `crate::head_follow`) moves the capsule only by walking.
+    let walks = seat.hold.is_none() && !noclip.0 && *state.get() == PlayState::Playing;
+    if let Some(h) = head.as_deref_mut().filter(|_| !walks) {
+        h.stand();
+    }
     if let Some(at) = seat.hold.filter(|_| phys.player.is_some()) {
         // Held by furniture (`crate::furniture`): the world steps on, the character
         // stays where the furniture has it and collides with nothing. Movement asked
@@ -2181,6 +2198,10 @@ fn step(
         let fast = turbo.as_deref().map_or(1.0, |t| t.0);
         let (vx, vy) = (vx * fast, vy * fast);
         let vz = if c.swimming { vz * fast } else { vz };
+        // The head's walk in the room (VR, `crate::head_follow`), through the same collision.
+        let game_move = [vx * dt, vy * dt];
+        let head_step = head.as_deref_mut().filter(|_| walks).map_or([0.0; 2], |h| h.take_step(dt));
+        let (vx, vy) = (vx + head_step[0] / dt, vy + head_step[1] / dt);
         p.prev_feet = c.feet;
         let view = Some([player.heading.sin(), player.heading.cos()]);
         // Actors stand in the way where they are now, and those that stand still give
@@ -2302,6 +2323,9 @@ fn step(
             if let Some(b) = blocks.as_deref_mut().filter(|_| got < crate::blocking::HELD_SHARE * want) {
                 b.player_held = crate::blocking::HELD_SECS;
             }
+        }
+        if let Some(h) = head.as_deref_mut().filter(|_| walks) {
+            h.record([c.feet[0] - p.prev_feet[0], c.feet[1] - p.prev_feet[1]], game_move, head_step, dt);
         }
         drop(move_span);
         move_npcs(&mut p.world, &mut p.npcs, walking, falls.as_deref_mut(), &mut fell, p2b_hooks.as_deref_mut(), dt, &mut jump_events);

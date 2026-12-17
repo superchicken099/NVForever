@@ -121,6 +121,8 @@ pub(crate) struct UpscaleCamera {
     /// picture's alpha (`imagespace.wesl` `SCREEN_MARK`), which the upscaler's output has to
     /// get back ([`Pipelines::restore_alpha`]).
     pub(crate) screen_mark: bool,
+    /// The Streamline viewport for DLSS ([`DlssViewport`]; 0 without it).
+    pub(crate) dlss_viewport: u32,
 }
 
 /// The most the field of view may magnify or widen the view in one frame (the ratio of
@@ -219,7 +221,7 @@ pub(crate) fn camera_settings(fsr: Option<&FsrUpscaling>, dlss: Option<&DlssUpsc
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn extract(
     mut commands: Commands,
-    cameras: Extract<Query<(RenderEntity, &Camera, &Projection, &GlobalTransform, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&Sgsr2Upscaling>, Option<&super::scale::BilinearUpscaling>, Option<&super::scale::RenderScale>)>>,
+    cameras: Extract<Query<(RenderEntity, &Camera, &Projection, &GlobalTransform, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&Sgsr2Upscaling>, Option<&super::scale::BilinearUpscaling>, Option<&super::scale::RenderScale>, Option<&DlssViewport>, Option<&LateUpscale>)>>,
     existing: Query<Entity, With<UpscaleCamera>>,
     frame: Extract<Res<FrameCount>>,
     time: Extract<Res<Time<Real>>>,
@@ -235,7 +237,7 @@ pub(crate) fn extract(
     // the Pip-Boy is up on the arm.
     let native = super::pipboy_native::wanted(native_row.as_ref().is_some_and(|row| row.on), pipboy.as_deref(), pipboy_screen.as_deref());
     super::pipboy_native::say(native);
-    for (entity, camera, projection, transform, fsr, dlss, sgsr2, bilinear, scale) in &cameras {
+    for (entity, camera, projection, transform, fsr, dlss, sgsr2, bilinear, scale, dlss_viewport, late) in &cameras {
         // A temporal upscaler, or the Upscaler row's Bilinear, wins over a render scale: it
         // already draws below the window's size (`graphics::apply` puts only one on).
         let settings = camera_settings(fsr, dlss, sgsr2, support.0)
@@ -259,14 +261,53 @@ pub(crate) fn extract(
             swap_generation: swaps.as_ref().map_or(0, |swaps| swaps.0),
             play_state: play_state.as_ref().map(|state| *state.get()),
             screen_mark: pipboy_screen.as_ref().is_some_and(|screen| screen.on_model),
+            dlss_viewport: dlss_viewport.map_or(0, |v| v.0),
         });
+        match late {
+            Some(late) => commands.entity(entity).insert(*late),
+            None => commands.entity(entity).remove::<LateUpscale>(),
+        };
     }
     for entity in &existing {
         if !active.contains(&entity) {
             // A backend's own prepared state goes in its prepare (`fsr::prepare`).
-            commands.entity(entity).remove::<(UpscaleCamera, PreparedUpscale, MainPassResolutionOverride, UnsuitableViewWarned)>();
+            commands.entity(entity).remove::<(UpscaleCamera, PreparedUpscale, MainPassResolutionOverride, UnsuitableViewWarned, LateUpscale)>();
         }
     }
+}
+
+/// The Streamline viewport a DLSS camera draws in (VR's right eye: 1); none is viewport 0.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct DlssViewport(pub u32);
+
+/// The upscaler runs last (VR, `vr/stereo.rs`): the camera draws its whole picture, every post
+/// pass included, at the render size into a render-size target, and the upscaler then
+/// reconstructs the finished picture into a texture of its own of size `output`
+/// ([`PreparedUpscale::late`]), which `vr` copies into the eye's swapchain image (`swapchain`,
+/// its manual texture view handle). Without it the upscaler runs before bloom as usual, on the
+/// render rectangle of display-size main textures.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LateUpscale {
+    pub output: UVec2,
+    pub swapchain: u32,
+    /// Which eye (index into [`LATE_RENDER_SIZES`]).
+    pub slot: usize,
+}
+
+/// The render size the backend's policy wants for each late-upscaled view (x << 32 | y; 0 not
+/// known yet), written by [`prepare`] and read by the main world to size the view's target.
+pub static LATE_RENDER_SIZES: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// The policy's render size for a late view `slot`, once the render world has prepared one.
+pub fn late_render_size(slot: usize) -> Option<UVec2> {
+    let v = LATE_RENDER_SIZES.get(slot)?.load(std::sync::atomic::Ordering::Relaxed);
+    (v != 0).then(|| UVec2::new((v >> 32) as u32, v as u32))
+}
+
+/// A late view's output texture ([`LateUpscale`]).
+pub(crate) struct LateTarget {
+    pub(crate) texture: wgpu::Texture,
+    pub(crate) view: wgpu::TextureView,
 }
 
 /// A view the upscaler cannot use (multisampled, not HDR, or offset) whose warning has been
@@ -329,12 +370,29 @@ pub(crate) struct PreparedUpscale {
     resolution: wgpu::Buffer,
     /// The upscaler reconstructed this frame (not the spatial fallback).
     pub(crate) history_valid: AtomicBool,
+    /// The output of a late-upscaled view ([`LateUpscale`]); `None` as usual.
+    pub(crate) late: Option<LateTarget>,
+    /// The size of textures drawn with the view's depth attachment: the output size, or the
+    /// render size for a late view (whose attachments are render-sized).
+    pub(crate) attachment_size: UVec2,
 }
 
 impl PreparedUpscale {
-    fn new(device: &RenderDevice, camera: UpscaleCamera, render_size: UVec2, output_size: UVec2) -> Self {
+    fn new(device: &RenderDevice, camera: UpscaleCamera, render_size: UVec2, output_size: UVec2, late: bool) -> Self {
         let device = device.wgpu_device();
-        let [depth, expanded_depth] = common_textures(render_size, output_size).map(|a| a.create(device));
+        let attachment_size = if late { render_size } else { output_size };
+        let [depth, expanded_depth] = common_textures(render_size, attachment_size).map(|a| a.create(device));
+        let late = late.then(|| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("nvf_late_upscale_output"),
+                size: wgpu::Extent3d { width: output_size.x, height: output_size.y, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&default());
+            LateTarget { texture, view }
+        });
         let resolution_bytes: Vec<u8> = [render_size.x, render_size.y, output_size.x, output_size.y].into_iter().flat_map(u32::to_ne_bytes).collect();
         Self {
             render_size, output_size, camera, reset: true,
@@ -343,6 +401,7 @@ impl PreparedUpscale {
                 label: Some("fsr_resolution"), contents: &resolution_bytes, usage: wgpu::BufferUsages::UNIFORM,
             }),
             history_valid: AtomicBool::new(false),
+            late, attachment_size,
         }
     }
 }
@@ -389,11 +448,11 @@ pub(crate) fn prepare(
     mut views: Query<(
         Entity, &ExtractedView, &UpscaleCamera, &Msaa, &mut CameraMainTextureUsages,
         &mut TemporalJitter, &mut MipBias, Option<&mut PreparedUpscale>, Option<&mut crate::ssao::AmbientOcclusion>,
-        Has<UnsuitableViewWarned>, Has<bevy::pbr::NvfAmbientOcclusionBindings>,
+        Has<UnsuitableViewWarned>, Has<bevy::pbr::NvfAmbientOcclusionBindings>, Option<&LateUpscale>,
     )>,
 ) {
     let mut first: Option<DrawnUpscale> = None;
-    for (entity, view, camera, msaa, mut usages, mut jitter, mut bias, old, ao, warned, ao_lighting) in &mut views {
+    for (entity, view, camera, msaa, mut usages, mut jitter, mut bias, old, ao, warned, ao_lighting, late) in &mut views {
         let choice = camera.settings.choice();
         if *msaa != Msaa::Off || view.target_format != wgpu::TextureFormat::Rgba16Float || view.viewport.xy() != UVec2::ZERO {
             first.get_or_insert(drawn(choice, None, view.viewport.zw(), false));
@@ -414,7 +473,8 @@ pub(crate) fn prepare(
         if warned {
             commands.entity(entity).remove::<UnsuitableViewWarned>();
         }
-        let output_size = view.viewport.zw();
+        // A late view draws at the render size and is upscaled to its own output.
+        let output_size = late.map_or(view.viewport.zw(), |l| l.output);
         // DLSS's optimal settings asked here, once per mode, output size and HDR-ness, before
         // the render targets and uniforms are prepared (dlss/sizing.rs).
         let hdr = crate::dlss::sizing::hdr_format(view.target_format);
@@ -431,6 +491,19 @@ pub(crate) fn prepare(
             continue;
         };
         let render_size = policy.render_size;
+        if let Some(late) = late {
+            if let Some(slot) = LATE_RENDER_SIZES.get(late.slot) {
+                slot.store(((render_size.x as u64) << 32) | render_size.y as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            // The main world sizes the target from the policy a frame later: until the view is
+            // that size, it is not upscaled (and not shown).
+            if view.viewport.zw() != render_size {
+                jitter.offset = Vec2::ZERO;
+                bias.0 = 0.0;
+                commands.entity(entity).remove::<(PreparedUpscale, MainPassResolutionOverride)>();
+                continue;
+            }
+        }
         renderer.0.get_or_insert_with(|| Pipelines::new(device.wgpu_device()));
         // DLSS's own usages on the cameras it draws (FSR adds its own in `fsr::prepare`).
         match camera.settings {
@@ -463,16 +536,21 @@ pub(crate) fn prepare(
                 ao.render_scale = Vec4::new(render_size.x as f32, render_size.y as f32, output_size.x as f32, output_size.y as f32);
             }
         }
+        let old = old.filter(|old| old.late.is_some() == late.is_some());
         match (transition(old.as_deref().map(|old| (&old.camera, old.render_size, old.output_size)), camera, render_size, output_size), old) {
             (Transition::Keep { reset }, Some(mut old)) => {
                 old.reset = reset;
                 old.camera = *camera;
             }
             _ => {
-                commands.entity(entity).insert(PreparedUpscale::new(&device, *camera, render_size, output_size));
+                commands.entity(entity).insert(PreparedUpscale::new(&device, *camera, render_size, output_size, late.is_some()));
             }
         }
-        commands.entity(entity).insert(MainPassResolutionOverride(render_size));
+        if late.is_some() {
+            commands.entity(entity).remove::<MainPassResolutionOverride>();
+        } else {
+            commands.entity(entity).insert(MainPassResolutionOverride(render_size));
+        }
     }
     shared.set(first);
 }
@@ -596,7 +674,7 @@ impl Pipelines {
     /// The depth prepass drawn at the render size expanded to the display size by nearest
     /// texels and copied back over it, for the screen-space effects after the upscaler.
     pub(crate) fn expand_depth(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, depth: &wgpu::Texture) {
-        if prepared.render_size == prepared.output_size { return; }
+        if prepared.render_size == prepared.output_size || prepared.late.is_some() { return; }
         let source = depth.create_view(&default());
         let group = self.depth_group(device, prepared, &source);
         Self::draw_depth(encoder, &prepared.expanded_depth.create_view(&default()), &self.expand_depth, &group);
@@ -609,7 +687,7 @@ impl Pipelines {
     /// the image space blur passes after the upscaler (imagespace.rs `blur_pass`). `None`
     /// without upscaling (render size = display size), where the main depth is read as it is.
     pub(crate) fn expand_main_depth(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, main_depth: &wgpu::TextureView) -> Option<wgpu::TextureView> {
-        if prepared.render_size == prepared.output_size { return None; }
+        if prepared.render_size == prepared.output_size || prepared.late.is_some() { return None; }
         let group = self.depth_group(device, prepared, main_depth);
         let view = prepared.expanded_depth.create_view(&default());
         Self::draw_depth(encoder, &view, &self.expand_depth, &group);
@@ -619,10 +697,17 @@ impl Pipelines {
     /// The render rectangle scaled up to the display size without history, when the upscaler
     /// cannot reconstruct (`fsr_fallback.wgsl` `fragment`).
     pub(crate) fn fallback(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, target: &ViewTarget) {
-        let post = target.post_process_write();
-        let group = self.fallback_group(device, "fsr_fallback_group", prepared, post.source);
+        // A late view keeps its main texture and writes its own output.
+        let (source, destination) = match &prepared.late {
+            Some(late) => (&**target.main_texture_view(), &late.view),
+            None => {
+                let post = target.post_process_write();
+                (&**post.source, &**post.destination)
+            }
+        };
+        let group = self.fallback_group(device, "fsr_fallback_group", prepared, source);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("fsr_spatial_fallback"), color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: post.destination, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+            label: Some("fsr_spatial_fallback"), color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: destination, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
             depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
         });
         pass.set_pipeline(&self.fallback);
@@ -634,6 +719,8 @@ impl Pipelines {
     /// render-resolution texel (the main texture, before the flip), so the marks drawn into
     /// it (the Pip-Boy screen's, `imagespace.wesl` `SCREEN_MARK`) reach the post passes.
     pub(crate) fn restore_alpha(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, target: &ViewTarget) {
+        // A late view's post passes already ran: nothing reads the marks after it.
+        if prepared.late.is_some() { return; }
         let group = self.fallback_group(device, "fsr_restore_alpha_group", prepared, target.main_texture_view());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fsr_restore_alpha"), color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target.main_texture_other_view(), depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
@@ -651,7 +738,7 @@ mod tests {
     use UpscaleQuality::*;
 
     fn camera(settings: UpscaleSettings, frame: u32) -> UpscaleCamera {
-        UpscaleCamera { settings, translation: Vec3::ZERO, rotation: Quat::IDENTITY, near: 5.0, fov: 1.0, frame, delta_ms: 16.0, loading_generation: 0, swap_generation: 0, play_state: None, screen_mark: false }
+        UpscaleCamera { settings, translation: Vec3::ZERO, rotation: Quat::IDENTITY, near: 5.0, fov: 1.0, frame, delta_ms: 16.0, loading_generation: 0, swap_generation: 0, play_state: None, screen_mark: false, dlss_viewport: 0 }
     }
 
     fn fsr(quality: UpscaleQuality) -> UpscaleSettings {

@@ -6,7 +6,8 @@ import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 
 struct Meter {
     // x: distance (game units) beyond which the depth is the sky dome's, y: the
-    // projection's near plane, z: the sky's weight, w unused.
+    // projection's near plane, z: the sky's weight, w: the distance (game units) inside which
+    // a pixel is VR's hidden-area occluder and not metered at all (0: none, vr/stereo.rs).
     params: vec4<f32>,
 }
 
@@ -24,6 +25,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let near = meter.params.y;
     let span = fwidth(in.uv);
     var world = 0.0;
+    var hidden = 0.0;
     for (var i = 0; i < TAPS * TAPS; i++) {
         let o = (vec2(f32(i % TAPS), f32(i / TAPS)) + 0.5) / f32(TAPS) - 0.5;
         // The mask pixel's footprint in the depth texture (in.uv is its centre).
@@ -31,11 +33,13 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         let q = clamp(vec2<i32>(uv * dims), vec2(0), vec2<i32>(dims) - 1);
         let d = textureLoad(depth, q, 0);
         // Reverse depth with an infinite far plane: distance = near / depth.
-        if d > 0.0 && near / d <= world_reach {
+        if d > 0.0 && near / d < meter.params.w {
+            hidden += 1.0;
+        } else if d > 0.0 && near / d <= world_reach {
             world += 1.0;
         }
     }
-    world /= f32(TAPS * TAPS);
+    let n = f32(TAPS * TAPS);
     let sky = meter.params.z;
-    return vec4(sky + (1.0 - sky) * world, 0.0, 0.0, 1.0);
+    return vec4((sky * (n - world - hidden) + world) / n, 0.0, 0.0, 1.0);
 }
