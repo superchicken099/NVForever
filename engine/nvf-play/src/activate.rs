@@ -67,6 +67,30 @@ impl Plugin for ActivatePlugin {
 #[derive(Resource, Default, Debug)]
 pub struct Target(pub Option<Targeted>);
 
+/// VR: the hand whose ray named the target (0 left, 1 right; [`choose_hand`]), none without
+/// the hands' rays. A grip pressed by that hand away from anything pulls the target into
+/// it (`crate::hand_grab`).
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TargetHand(pub Option<usize>);
+
+/// VR: where the pick met the target (game space), for the interaction prompt to go to the
+/// hand nearest it (nvforever `vr/hand_hud.rs`, FNVVR Reborn's `VrPromptHand`).
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq)]
+pub struct TargetPoint(pub Option<[f32; 3]>);
+
+/// VR: the interaction prompt is at the left hand, where the left hand's Ready / Reload
+/// button (X) activates (FNVVR Reborn's `VrPromptIcon` and `VrActionFilter`): the prompt
+/// names that button. Set by the VR layer each frame.
+static PROMPT_AT_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_prompt_at_left(on: bool) {
+    PROMPT_AT_LEFT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn prompt_at_left() -> bool {
+    PROMPT_AT_LEFT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Targeted {
     pub form_id: u32,
@@ -364,12 +388,12 @@ pub(crate) fn find_target(
     parts: Option<Res<crate::hitvol::ActorParts>>,
     combat: Option<Res<crate::combat::Combat>>,
     place: PickPlace,
-    (mut p2b_hooks, p2c, p3b, location, (hand_aim, mut hand_was)): (
+    (mut p2b_hooks, p2c, p3b, location, (hand_aim, mut hand_was, mut target_hand, mut target_point)): (
         Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>,
         Option<Res<crate::codemod_p2c::Phase2cBridge>>,
         Option<Res<crate::codemod_p3b::Phase3bBridge>>,
         Option<Res<crate::Location>>,
-        (Option<Res<crate::HandAim>>, Local<Option<usize>>),
+        (Option<Res<crate::HandAim>>, Local<Option<usize>>, Option<ResMut<TargetHand>>, Option<ResMut<TargetPoint>>),
     ),
 ) {
     let Some(player) = player else { return };
@@ -402,11 +426,25 @@ pub(crate) fn find_target(
                 info!("activate: picked along the {} hand", if hand == 0 { "left" } else { "right" });
                 *hand_was = Some(hand);
             }
+            if let Some(t) = target_hand.as_deref_mut() {
+                t.0 = Some(hand);
+            }
             rays[hand].unwrap_or((view_eye, view_dir))
         }
-        None => (view_eye, view_dir),
+        None => {
+            if let Some(t) = target_hand.as_deref_mut() {
+                t.0 = None;
+            }
+            (view_eye, view_dir)
+        }
     };
     let (mut new, note)=picker.at(eye,dir,true);
+    if let Some(p) = target_point.as_deref_mut() {
+        let at = new.as_ref().map(|t| (Vec3::from_array(eye) + Vec3::from_array(dir) * t.distance).to_array());
+        if p.0 != at {
+            p.0 = at;
+        }
+    }
     if let Some(touch)=touch.as_deref_mut() {
         if let Some(point)=touch.point() {
             if admission.allows(point.id) && input.virtual_action_allowed(crate::bindings::Control::Activate) {

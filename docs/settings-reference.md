@@ -1934,7 +1934,7 @@ the Graphics tab's upscaler rows.
 
 ### `vr-pipboy-size`: Pip-Boy size
 
-- On the page: How large the Pip-Boy is when it floats open in front of you.
+- On the page: How large the Pip-Boy on your wrist grows while it is open.
 - In full: Normal, 125%, 150%, 175% or 200%, as Reborn's Pip-Boy size. The open Pip-Boy
   floats 45 cm ahead of your eyes and 10 cm below them; the size grows it about that
   point.

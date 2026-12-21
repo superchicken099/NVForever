@@ -192,7 +192,10 @@ impl Prompt {
 
     /// Bind the same prompt for drawing and tile writes [design].
     pub(crate) fn bound(t: &Targeted, sim: &SimState, bindings: Option<&crate::bindings::Bindings>) -> Prompt {
-        let key = bindings.map(|b| b.prompt(crate::bindings::Control::Activate)).unwrap_or_default();
+        // VR: at the left hand the prompt names the button that activates there (Ready /
+        // Reload, X) (`crate::activate::prompt_at_left`).
+        let control = if crate::activate::prompt_at_left() { crate::bindings::Control::ReadyItem } else { crate::bindings::Control::Activate };
+        let key = bindings.map(|b| b.prompt(control)).unwrap_or_default();
         Prompt { key, ..Prompt::of(t, sim) }
     }
 

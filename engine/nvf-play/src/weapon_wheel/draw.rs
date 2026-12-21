@@ -36,7 +36,7 @@ use nvf_assets::GameData;
 /// The wheel's square, interface units, and how far above the middle of the view it
 /// stands [design: the owner's picture, the mockups].
 pub const SIZE: f32 = 824.0;
-pub(crate) const RAISE: f32 = 20.0;
+pub const RAISE: f32 = 20.0;
 /// The slices' radii, the hub's, the gap between slices (degrees each side) and the lit
 /// rim's band outside the slices.
 pub const OUTER: f32 = 372.0;
@@ -167,7 +167,7 @@ struct WheelView {
 }
 
 #[derive(Component)]
-struct WheelRoot;
+pub(crate) struct WheelRoot;
 
 #[derive(Component)]
 struct Darken;

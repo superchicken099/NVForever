@@ -13,7 +13,19 @@
 //! - The prompt (what the crosshair would use) 7 cm above the right index fingertip,
 //!   upright and facing the head.
 //! - The rest of the HUD (messages, the crosshair, the sneak state) stays on the panel in
-//!   front of the head, cut above the parts the hand shows.
+//!   front of the head, cut above the parts the hand shows; its upper half (the messages and
+//!   objectives in the top left corner) moved a sixth of the panel's width towards the
+//!   middle, so a corner is not too far to the side to read (Reborn's vr_head_hud.h).
+//!
+//! - The prompt goes to the hand nearest what it names, moving to the other hand only once
+//!   that one is 5 cm nearer (Reborn's `VrPromptHand`, `SwitchMargin`); at the left hand the
+//!   left hand's X activates and the prompt names it (`VrPromptIcon`, `VrActionFilter`;
+//!   nvf_play `activate::prompt_at_left`, vr/input.rs `feed_gamepad`).
+//! - The weapon wheel (the right stick held down, vr/hands.rs) stands where the right hand was
+//!   when it opened, facing the head, 30 cm across (Reborn's vr_quick_wheel.h, "a ring of
+//!   eight cells where the right hand is, facing the head"; `VrQuickWheelImageLayout::Width`),
+//!   and is cut out of the head panel. [design: the wheel drawn is NVForever's own wheel from
+//!   the game's pictures (nvf_play `weapon_wheel::draw`), not Reborn's painted ring.]
 //!
 //! All are parts of the one interface image (stereo.rs), each the runtime's quad layer with
 //! its own part of the image (render.rs `PanelQuad`), cut where the HUD drew its groups
@@ -35,6 +47,8 @@ pub const FINGERTIP: Vec3 = Vec3::new(0.0, 0.0, -0.08);
 pub const PROMPT_LIFT: f32 = 0.07;
 /// Metres per interface unit for the prompt.
 pub const PROMPT_METRES_PER_UNIT: f32 = 0.000_6;
+/// The wheel's width at the hand, metres (Reborn's `VrQuickWheelImageLayout::Width`).
+pub const WHEEL_WIDTH: f32 = 0.30;
 
 /// The wrist's gaze (Reborn's `VrWristGaze`).
 pub const WRIST_MAX_ANGLE: f32 = 0.523_598_8;
@@ -119,7 +133,38 @@ pub fn panel_part(pose: &Transform, size: Vec2, image: UVec2, crop: [i32; 4]) ->
 pub struct HandHud {
     pub wrist: WristGaze,
     said: bool,
+    wheel_said: bool,
+    /// The prompt is at the left hand (Reborn's `VrPromptHand`), while it shows.
+    pub prompt_left: bool,
+    prompt_hand: usize,
 }
+
+/// How much nearer the other hand must be before the prompt moves to it, metres (Reborn's
+/// `VrPromptHand::SwitchMargin`).
+pub const PROMPT_SWITCH_MARGIN: f32 = 0.05;
+
+/// Reborn's `VrPromptHand::update`: the hand the prompt shows at, from the one it was at.
+pub fn prompt_hand(hands: [Option<&Transform>; 2], target: Option<Vec3>, was: usize) -> Option<usize> {
+    let tip = |t: &Transform| t.translation + t.rotation * FINGERTIP;
+    let other = 1 - was;
+    match (hands[was], hands[other]) {
+        (None, None) => None,
+        (None, Some(_)) => Some(other),
+        (Some(_), None) => Some(was),
+        (Some(a), Some(b)) => Some(match target {
+            Some(t) if (tip(b) - t).length() + PROMPT_SWITCH_MARGIN < (tip(a) - t).length() => other,
+            _ => was,
+        }),
+    }
+}
+
+/// How far the head panel's upper half (the messages and objectives in the top left corner)
+/// moves towards the middle, as a share of the panel's width [observed: the user's FNVVR
+/// fork, vr_head_hud.h `vrComputeHeadHudLayout`; vr_stereo_renderer.h `hudMessagesOffset`
+/// 0.25 m over `hudWidth` 1.5 m].
+pub const MESSAGES_SHIFT: f32 = 0.25 / 1.5;
+/// Interface units (of 960 high) left above the middle for the crosshair under the moved half.
+const CROSSHAIR_CLEAR: f32 = 48.0;
 
 /// The quads of a frame while playing with the HUD on the hand. `head_panel`: the panel in
 /// front of the head (pose, metres); `image`: its image's size (pixels); `right`: the right
@@ -130,28 +175,79 @@ pub fn quads(
     places: &nvf_play::hud::HudPlaces,
     head_panel: (&Transform, Vec2),
     image: UVec2,
-    right: Option<&Transform>,
+    hands: [Option<&Transform>; 2],
     head: &Transform,
+    (wheel_at, target): (Option<Vec3>, Option<Vec3>),
     dt: f32,
 ) -> Vec<PanelQuad> {
+    let right = hands[1];
     let unit = image.y.max(1) as f32 / 960.0;
     let margin = MARGIN * unit;
     let mut out = Vec::new();
     let health = places.health.and_then(|r| crop_of(r, margin, image));
     let action = places.action.and_then(|r| crop_of(r, margin, image));
     let prompt = places.prompt.and_then(|r| crop_of(r, margin, image));
-    // The head panel: above everything the hand shows.
+    let wheel = places.wheel.filter(|_| wheel_at.is_some()).and_then(|r| crop_of(r, 0.0, image));
+    // The head panel: above everything the hand shows, without the wheel's rows.
     let cut = [health, action, prompt].iter().flatten().map(|c| c[1]).min().unwrap_or(image.y as i32).clamp(0, image.y as i32);
-    if cut > 0 {
-        let crop = [0, 0, image.x as i32, cut];
-        let (pose, size) = panel_part(head_panel.0, head_panel.1, image, crop);
-        out.push(PanelQuad { pose: posef(&pose), size, crop: Some(crop) });
+    let rows: Vec<(i32, i32)> = match wheel {
+        Some(c) => vec![(0, c[1].min(cut)), ((c[1] + c[3]).max(0), cut)],
+        None => vec![(0, cut)],
+    };
+    let (w, h) = (image.x as i32, image.y as i32);
+    // Above the crosshair in the middle, which stays whole and in place [design].
+    let split = ((h as f32 / 2.0 - CROSSHAIR_CLEAR * unit) as i32).clamp(0, cut);
+    let shift = ((MESSAGES_SHIFT * w as f32).round() as i32).clamp(0, w / 2);
+    for (a, b) in rows.into_iter().filter(|(a, b)| b > a) {
+        // The top left corner's messages and objectives move towards the middle (Reborn's
+        // head HUD): the image's upper half is drawn [`MESSAGES_SHIFT`] of the panel's width
+        // to the right, the rest where it is.
+        let top_end = b.min(split);
+        if top_end > a && w > shift {
+            let from = [0, a, w - shift, top_end - a];
+            let (pose, size) = panel_part(head_panel.0, head_panel.1, image, [shift, a, w - shift, top_end - a]);
+            out.push(PanelQuad { pose: posef(&pose), size, crop: Some(from) });
+        }
+        let low = a.max(split);
+        if b > low {
+            let crop = [0, low, w, b - low];
+            let (pose, size) = panel_part(head_panel.0, head_panel.1, image, crop);
+            out.push(PanelQuad { pose: posef(&pose), size, crop: Some(crop) });
+        }
+    }
+    // The wheel where the hand opened it, facing the head.
+    if let (Some(c), Some(at)) = (wheel, wheel_at) {
+        let to_head = head.translation - at;
+        let rot = if to_head.length_squared() > 1e-6 { Transform::default().looking_to(-to_head, Vec3::Y).rotation } else { Quat::IDENTITY };
+        let side = WHEEL_WIDTH / c[2].max(1) as f32;
+        let t = Transform::from_translation(at).with_rotation(rot);
+        out.push(PanelQuad { pose: posef(&t), size: Vec2::new(c[2] as f32, c[3] as f32) * side, crop: Some(c) });
+        if !hud.wheel_said {
+            hud.wheel_said = true;
+            info!("VR: the weapon wheel stands at the right hand");
+        }
+    }
+    let metres = |c: [i32; 4], per_unit: f32| Vec2::new(c[2] as f32, c[3] as f32) / unit * per_unit;
+    // The prompt above the fingertip of the hand nearest what it names, upright, facing the
+    // head.
+    hud.prompt_left = false;
+    if let Some(c) = prompt {
+        if let Some(i) = prompt_hand(hands, target, hud.prompt_hand) {
+            hud.prompt_hand = i;
+            hud.prompt_left = i == 0;
+            let hand = hands[i].expect("a tracked hand");
+            let tip = hand.translation + hand.rotation * FINGERTIP + Vec3::Y * PROMPT_LIFT;
+            let to_head = head.translation - tip;
+            let flat = Vec3::new(to_head.x, 0.0, to_head.z);
+            let rot = if flat.length_squared() > 1e-6 { Quat::from_rotation_arc(Vec3::Z, flat.normalize()) } else { Quat::IDENTITY };
+            let t = Transform::from_translation(tip).with_rotation(rot);
+            out.push(PanelQuad { pose: posef(&t), size: metres(c, PROMPT_METRES_PER_UNIT), crop: Some(c) });
+        }
     }
     let Some(hand) = right else {
         hud.wrist.update(Some(head), None, dt);
         return out;
     };
-    let metres = |c: [i32; 4], per_unit: f32| Vec2::new(c[2] as f32, c[3] as f32) / unit * per_unit;
     // The wrist: the health piece at the offset, the action piece under it.
     let rot = hand.rotation * wrist_rotation();
     let at = hand.translation + hand.rotation * WRIST_OFFSET;
@@ -172,15 +268,6 @@ pub fn quads(
             hud.said = true;
             info!("VR: the HUD shows on the back of the right hand");
         }
-    }
-    // The prompt above the fingertip, upright, facing the head.
-    if let Some(c) = prompt {
-        let tip = hand.translation + hand.rotation * FINGERTIP + Vec3::Y * PROMPT_LIFT;
-        let to_head = head.translation - tip;
-        let flat = Vec3::new(to_head.x, 0.0, to_head.z);
-        let rot = if flat.length_squared() > 1e-6 { Quat::from_rotation_arc(Vec3::Z, flat.normalize()) } else { Quat::IDENTITY };
-        let t = Transform::from_translation(tip).with_rotation(rot);
-        out.push(PanelQuad { pose: posef(&t), size: metres(c, PROMPT_METRES_PER_UNIT), crop: Some(c) });
     }
     out
 }
@@ -234,16 +321,52 @@ mod tests {
             health: Some(Rect::new(40.0, 800.0, 400.0, 880.0)),
             action: Some(Rect::new(1200.0, 790.0, 1560.0, 880.0)),
             prompt: Some(Rect::new(700.0, 500.0, 900.0, 560.0)),
+            wheel: None,
         };
         let head = Transform::from_translation(Vec3::new(0.0, 1.6, 0.0)).looking_to(Vec3::new(0.0, -1.0, -1.0), Vec3::Y);
         let pose = Transform::from_translation(Vec3::new(0.0, 1.6, -1.6));
         let right = Transform::from_translation(Vec3::new(0.2, 1.1, -0.3));
         let mut hud = HandHud::default();
-        let q = quads(&mut hud, &places, (&pose, Vec2::new(1.6, 0.9)), UVec2::new(1600, 900), Some(&right), &head, 0.016);
+        let q = quads(&mut hud, &places, (&pose, Vec2::new(1.6, 0.9)), UVec2::new(1600, 900), [None, Some(&right)], &head, (None, None), 0.016);
         let top = q[0].crop.unwrap();
         assert_eq!(top[1], 0);
         assert!(top[3] < 500, "cut above the prompt: {top:?}");
         // The prompt follows the hand.
         assert!(q.iter().any(|p| p.crop.is_some_and(|c| c[1] >= 490 && c[1] < 500)));
+    }
+
+    #[test]
+    fn the_prompt_goes_to_the_nearer_hand_only_once_it_is_clearly_nearer() {
+        let at = |x: f32| Transform::from_translation(Vec3::new(x, 1.0, 0.0));
+        let (l, r) = (at(-0.2), at(0.2));
+        let target = |x: f32| Some(Vec3::new(x, 1.0, -0.08));
+        assert_eq!(prompt_hand([Some(&l), Some(&r)], target(-0.01), 1), Some(1), "about as near: it stays");
+        assert_eq!(prompt_hand([Some(&l), Some(&r)], target(-0.1), 1), Some(0));
+        assert_eq!(prompt_hand([Some(&l), None], target(0.5), 1), Some(0), "the only tracked hand");
+        assert_eq!(prompt_hand([None, None], target(0.0), 1), None);
+    }
+
+    #[test]
+    fn the_wheel_stands_at_the_hand_facing_the_head_and_leaves_the_head_panel() {
+        let places = nvf_play::hud::HudPlaces { wheel: Some(Rect::new(400.0, 50.0, 1200.0, 850.0)), ..default() };
+        let head = Transform::from_translation(Vec3::new(0.0, 1.6, 0.0));
+        let pose = Transform::from_translation(Vec3::new(0.0, 1.6, -1.6));
+        let at = Vec3::new(0.2, 1.2, -0.4);
+        let mut hud = HandHud::default();
+        let q = quads(&mut hud, &places, (&pose, Vec2::new(1.6, 0.9)), UVec2::new(1600, 900), [None, None], &head, (Some(at), None), 0.016);
+        let w = q.iter().find(|p| p.crop == Some([400, 50, 800, 800])).expect("the wheel's quad");
+        assert!((w.size.x - WHEEL_WIDTH).abs() < 1e-5);
+        let p = w.pose.position;
+        assert!((Vec3::new(p.x, p.y, p.z) - at).length() < 1e-5);
+        let o = w.pose.orientation;
+        let facing = Quat::from_xyzw(o.x, o.y, o.z, o.w) * Vec3::Z;
+        assert!(facing.dot((head.translation - at).normalize()) > 0.999, "it faces the head");
+        // The head panel shows the rows above and below it only.
+        for c in q.iter().filter_map(|p| p.crop).filter(|c| *c != [400, 50, 800, 800]) {
+            assert!(c[1] + c[3] <= 50 || c[1] >= 850, "{c:?}");
+        }
+        // Without the hand's wheel it stays on the head panel.
+        let q = quads(&mut hud, &places, (&pose, Vec2::new(1.6, 0.9)), UVec2::new(1600, 900), [None, None], &head, (None, None), 0.016);
+        assert!(q.iter().all(|p| p.crop != Some([400, 50, 800, 800])));
     }
 }

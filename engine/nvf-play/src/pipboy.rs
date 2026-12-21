@@ -347,6 +347,10 @@ pub struct PipBoy {
     pub clip_time: f32,
     /// Authored raise/lower durations of the loaded `pipboy.kf` / `pipboyfemale.kf` clip.
     pub timing: PipBoyTiming,
+    /// VR: the arm's raise and lower clips are skipped, the Pip-Boy is up (or down) on the
+    /// next step, the sounds and menus as ever (FNVVR Reborn's `VrPipBoyAnimation`: the
+    /// forearm already follows the controller, the clips only delay the Pip-Boy).
+    pub instant: bool,
     /// Owned direct arm preview: rendered on the real rig, without menu input.
     manual_pose: bool,
     pub page: Page,
@@ -447,8 +451,7 @@ impl PipBoy {
         if self.warming.is_some() || self.manual_pose {
             return false;
         }
-        let raise_dt = dt * self.timing.raise_rate();
-        let lower_dt = dt * self.timing.lower_rate();
+        let (raise_dt, lower_dt) = if self.instant { (f32::INFINITY, f32::INFINITY) } else { (dt * self.timing.raise_rate(), dt * self.timing.lower_rate()) };
         match self.phase {
             Phase::Raising => {
                 self.clip_time = (self.clip_time + raise_dt).min(self.hold());

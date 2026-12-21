@@ -1,160 +1,1098 @@
-//! The weapon's own magazine in the manual reload (vr/hands.rs `Reload`), as FNVVR Reborn
-//! takes it [observed: the user's FNVVR fork, src/d3d9/vr/vr_magazine.h
-//! `vrClassifyWeaponPart`, vr_manual_reload.h]: the part of the weapon's model named as its
-//! magazine is where the weapon takes it (the well), the left hand takes that part out of the
-//! weapon and holds it, as it held it when it took it, and puts it back in. A model with no
-//! such part keeps the plain block and the well at the grip (vr/input.rs `hold_weapon`).
+//! The weapon's own parts in the reload by hand (vr/reload.rs), as FNVVR Reborn finds and
+//! draws them [observed: the user's FNVVR fork, src/d3d9/vr/vr_weapon_parts.h,
+//! vr_reload_animation.h and .cpp, vr_weapon_hand.cpp `findAction`, `placeMagazine`,
+//! `openAction`, vr_part_highlight.h, vr_manual_reload.cpp `showNoAmmo`]:
 //!
-//! A magazine is a part named "##…" (the ":n" suffix of its geometry ignored) that names a
-//! clip, magazine, drum, cell, battery, ammo or canister, in any case, unless it also names
-//! something beside the magazine (a release, latch, lock, spring, peg, bay or assembly) or a
-//! magazine that stays in (a revolver's moon clip); the sniper rifle's second clip model and
-//! the Tesla cannon's clamp are not. [design: Reborn also works the rack parts (slides,
-//! bolts, levers), speed loaders, loading gates and single rounds; not here.]
+//! - **The parts**: the nodes of the weapon's model named "##…" (vr/reload.rs `classify`; a
+//!   node before its geometry, the nearest the root first). What the hand loads the weapon
+//!   with is its magazine; for a weapon loaded round by round (but a revolver) the round its
+//!   reload clip carries in; for a break action (a "stock" part and no magazine) its shells;
+//!   for a revolver (a pistol with a speed loader, or one loaded round by round with a
+//!   loading gate) its speed loader; for a launcher with no magazine its missile or
+//!   mini-nuke. A rack part (slide, bolt, lever) and a lock over the magazine, but not on an
+//!   action that opens; a break action's stock, a revolver's gate or crane, which open.
+//! - **Their motion**: read from the weapon's reload clip, without playing it: the tracks on
+//!   the part and on its named parents, sampled 60 times a second in the weapon's frame. The
+//!   magazine's way out and when it goes out and in (`find_magazine_timing`); a round's or
+//!   speed loader's place and way in (`find_round_timing`); the rack part's way back, travel
+//!   and poses along it (`find_rack_motion`); the open pose of the action (the turn furthest
+//!   from rest, at least 10°; for a revolver the speed loader's named parent turned most)
+//!   and of the lock; the loop that loads one round (to its `Hit` key, or 0.2 s past the
+//!   round's place). Without a clip that moves the magazine it comes straight out under the
+//!   weapon (the hand's down) [design: Reborn takes the way away from the model's middle].
+//! - **Their sounds**: the clip's `Sound:` keys within 0.4 s of those times (the magazine out
+//!   and in, the rack from its start to its return, the action and the lock opening and
+//!   shutting; every key of the loading loop, as the loop crosses it), played where the
+//!   part is.
+//! - **Drawn**: the magazine slides along its well with the hand, is held in the left hand as
+//!   it sits in the weapon held like the controller (a round between the fingers, 5 cm ahead
+//!   of the grip), and is gone from the weapon while out; the rack part is pulled back along
+//!   its poses (all the way while locked back, 30 % while jammed); the lock turns; an open
+//!   action takes the clip's open pose; a break action's other shells are gone while it is
+//!   emptied.
+//! - **The parts to work glow** in the HUD's colour, pulsing as the enemy bar's ticks do
+//!   (Reborn's "as V.A.T.S. highlights a limb"; here the parts' own surfaces lit [design]).
+//! - **No rounds**: reaching behind the back with none left shows the game's
+//!   `sVATSMessageNoAmmo` in the corner with `UIPopUpMessageGeneral`, at most every 2 s.
+//!
+//! Positions are game units in the world (Bevy space); the rig's root is in game space
+//! (vr/input.rs `hold_weapon`).
 
 use bevy::math::Affine3A;
 use bevy::prelude::*;
+use std::collections::HashMap;
+use std::sync::Arc;
 
-use super::hands::{Reload, VrHands};
-use super::input::RightHandHolds;
+use nvf_assets::anim_play::Clip;
+use nvf_assets::nif_material::NifMaterial;
 
-const MAGAZINE_WORDS: [&str; 7] = ["clip", "magazine", "drum", "cell", "battery", "ammo", "canister"];
-const NOT_MAGAZINE_WORDS: [&str; 8] = ["release", "latch", "lock", "spring", "peg", "bay", "assembly", "moon"];
-const NOT_MAGAZINES: [&str; 2] = ["srcliphigh", "tcclip"];
+use super::input::{RightHandHolds, VrInput};
+use super::reload::{self, Cue, Geometry, LoopTiming, MagazineState, ManualReload, PartKind, Sample};
+use super::VrState;
 
-/// The part's name without its "##" and ":n", in lower case; none if not a part.
-pub fn part_name(name: &str) -> Option<String> {
-    let rest = name.strip_prefix("##")?;
-    Some(rest.split(':').next().unwrap_or("").to_ascii_lowercase())
-}
+/// The clip is read this many times a second (Reborn's `SamplesPerSecond`).
+const SAMPLES: f32 = 60.0;
+/// Sounds within this of a part's time are its (Reborn's `SoundWindow`).
+const SOUND_WINDOW: f32 = 0.4;
+/// The least turn of an opening action, radians (Reborn's `MinHingeAngle`, 10°).
+const MIN_HINGE: f32 = 0.1745;
+/// A loop without a `Hit` key after the round's place ends this long after it (Reborn's
+/// `LoopAfterPlace`).
+const LOOP_AFTER_PLACE: f32 = 0.2;
+/// A round held between the fingers sits this far ahead of the grip, metres.
+pub const PINCH_AHEAD: f32 = 0.05;
+/// The loading port's mouth: this far out of the round's place along its way in, metres.
+const PORT_OUT: f32 = 0.03;
+/// The no ammo message's sound (Reborn's `NoAmmoSound`).
+const NO_AMMO_SOUND: &str = "UIPopUpMessageGeneral";
+/// The action's swing open or shut (Reborn's `ActionSwingTime`), seconds.
+const ACTION_SWING: f32 = 0.15;
+/// The magazine's blend between the well and the hand (Reborn's `MagazineBlendTime`).
+const MAGAZINE_BLEND: f32 = 0.12;
+const SAD_ICON: &str = "interface\\icons\\message icons\\glow_message_vaultboy_sad.dds";
 
-/// Whether a node of the weapon's model is its magazine (module notes).
-pub fn is_magazine(name: &str) -> bool {
-    let Some(part) = part_name(name) else { return false };
-    !NOT_MAGAZINES.contains(&part.as_str()) && MAGAZINE_WORDS.iter().any(|w| part.contains(w)) && !NOT_MAGAZINE_WORDS.iter().any(|w| part.contains(w))
-}
-
-/// The magazine taken out: its node, its place on the weapon, and where it sits in the left
-/// hand (the hand's frame).
-#[derive(Default)]
-pub struct Taken {
-    node: Option<Entity>,
+/// A named part of the model and its rest pose (the parent's frame).
+#[derive(Debug, Clone)]
+struct Part {
+    e: Entity,
+    name: String,
     rest: Transform,
-    in_hand: Option<Affine3A>,
-    said: [bool; 3],
+    /// What this system last wrote to it: another value means the animator posed it.
+    written: Option<Transform>,
+    /// Its meshes' centre in its own frame, once measured.
+    centre: Option<Vec3>,
 }
 
-/// The node's place under the weapon's root: the product of its and its parents' transforms
-/// up to (not with) the root.
-fn under_root(e: Entity, root: Entity, parents: &Query<&ChildOf>, transforms: &Query<&mut Transform>) -> Option<Affine3A> {
+impl Part {
+    fn centre(&self) -> Vec3 {
+        self.centre.unwrap_or(Vec3::ZERO)
+    }
+}
+
+/// What the reload clip says about the weapon's parts (root frame; metres where said).
+#[derive(Debug, Clone, Default)]
+struct Read {
+    /// Unit way the magazine comes out, root frame.
+    axis: Option<Vec3>,
+    /// The rack's unit way back (root frame), travel (metres), and its local poses from home
+    /// to all the way back with how far back each is (metres).
+    rack: Option<(Vec3, f32, Vec<(f32, Transform)>)>,
+    /// The action's (or crane's) part and its open local pose.
+    hinge_open: Option<(usize, Transform)>,
+    /// The lock's open local pose, axis (root frame) and angle.
+    lock: Option<(Transform, Vec3, f32)>,
+    round_loop: Option<LoopTiming>,
+    /// Where a round or speed loader comes to rest (root frame).
+    round_place: Option<Vec3>,
+    sounds: HashMap<CueKey, String>,
+    /// How the clip's left hand holds the new magazine (Reborn's `VrReloadAnimation`
+    /// `magazineInHand`, `fingers`).
+    hold: Option<Hold>,
+    loop_sounds: Vec<(f32, String)>,
+}
+
+/// The new magazine in the left hand as the reload clip holds it [observed: the user's FNVVR
+/// fork, vr_reload_animation.cpp: the clip's left hand bone and magazine part at the time
+/// the hand carries it, else the last before it goes in].
+#[derive(Debug, Clone, Default)]
+struct Hold {
+    /// The magazine part's node in the left hand bone's frame.
+    in_hand: Affine3A,
+    /// The finger bones below the hand the clip turns then, and their local turns.
+    fingers: Vec<(String, Quat)>,
+}
+
+/// Farther from the hand bone than this (metres) the clip's hand never carries its magazine
+/// (Reborn's `MagazineHandReach`: the Gatling laser's stays over 50 cm away).
+const MAGAZINE_HAND_REACH: f32 = 0.3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CueKey {
+    Out,
+    In,
+    Rack,
+    HingeOpen,
+    HingeClose,
+    LockOpen,
+    LockClose,
+}
+
+/// The weapon in the hand, its parts and what its clip said.
+#[derive(Default)]
+pub struct Found {
+    hold_said: bool,
+    root: Option<Entity>,
+    weapon: Option<fnv_sim::FormId>,
+    looping: bool,
+    clip: Option<usize>,
+    parts: Vec<Part>,
+    magazine: Option<usize>,
+    rack: Option<usize>,
+    hinge: Option<usize>,
+    lock: Option<usize>,
+    /// A break action's other shells, or a revolver's cartridges (not those of its speed
+    /// loader), hidden while it is emptied (Reborn's `hideCylinder`).
+    others: Vec<usize>,
+    fired: bool,
+    swing: bool,
+    bolt: bool,
+    read: Read,
+    told: bool,
+    tries: u32,
+    /// How far the action has swung open, 0 to 1 (Reborn's `m_actionSwing`, 0.15 s).
+    action_swing: f32,
+    /// The magazine's last drawn pose and the blend from it after a change between seating
+    /// and the hand (Reborn's `m_magazineBlend`, 0.12 s).
+    mag_drawn: Option<Transform>,
+    mag_from: Option<Transform>,
+    mag_blend: f32,
+    mag_was: MagazineState,
+}
+
+/// The reload's state between frames (vr/reload.rs), what the hands take this frame, and
+/// what the parts are to show.
+#[derive(Resource, Default)]
+pub struct VrReload {
+    pub manual: ManualReload,
+    geometry: Option<Geometry>,
+    /// The left trigger is the reload's until let go: not the game's aim.
+    pub left_trigger_taken: bool,
+    /// A press of A goes to the weapon (not the game's Activate); X changes the ammunition in
+    /// the hand (not the game's Reload).
+    pub take_a: bool,
+    pub take_x: bool,
+    /// While the left hand holds the magazine: its finger bones' turns from the clip
+    /// (vr/fingers.rs poses the hand with them).
+    pub hold_fingers: Option<Vec<(String, Quat)>>,
+    /// The held magazine's centre in the left controller's frame, as drawn in the game's
+    /// hand: the gestures measure from it, so the magazine seen goes into the well (Reborn's
+    /// `held`, the middle of the magazine in the hand).
+    held_in_left: Option<Vec3>,
+    cues: Vec<(Cue, Vec3)>,
+    looped: Option<(f32, f32)>,
+    no_ammo: bool,
+    trigger_was: bool,
+    a_was: bool,
+    x_was: bool,
+    glow: reload::Parts,
+    /// The left hand holds ammunition of a weapon that takes several types: its name and the
+    /// rounds held, and whether another type is held (the label above the hand, hand_hud.rs).
+    pub label: Option<(String, u32, bool)>,
+}
+
+/// Before the pad is fed (PreUpdate): the left hand's reload gestures (vr/reload.rs).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn reload_hands(
+    mut r: ResMut<VrReload>,
+    vr: Res<VrInput>,
+    state: Res<VrState>,
+    comfort: Res<super::comfort::VrComfort>,
+    held: Res<RightHandHolds>,
+    mut game: ResMut<nvf_play::HandReload>,
+    control: Option<Res<nvf_play::control::PlayerControl>>,
+    (play, paused, vats, target): (Option<Res<State<nvf_play::PlayState>>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::activate::Target>>),
+    time: Res<Time<Real>>,
+) {
+    let r = &mut *r;
+    let playing = play.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing) && !paused.is_some_and(|p| p.0) && !vats.is_some_and(|v| v.holds_input());
+    let drawn = control.as_ref().is_some_and(|c| c.weapon_out);
+    let on = playing && state.tracking && drawn;
+    let world = |hand: usize| vr.frame(hand).filter(|_| on).map(|f| state.to_world(&f));
+    let (right, left) = (world(1), world(0));
+    let head = on.then(|| state.to_world(&state.head));
+    let grip = if r.trigger_was { vr.trigger_l > 0.4 } else { vr.trigger_l > 0.55 };
+    let pressed = grip && !r.trigger_was;
+    r.trigger_was = grip;
+    let upm = super::UNITS_PER_METER;
+    // A round is held between the fingers, a magazine in the palm.
+    let rounds = r.manual.kind() == reload::ReloadKind::Rounds;
+    let held_at = left.map_or(Vec3::ZERO, |l| match r.held_in_left {
+        _ if rounds => l.translation + l.rotation * Vec3::NEG_Z * (PINCH_AHEAD * upm),
+        Some(o) => l.translation + l.rotation * o,
+        None => l.translation,
+    });
+    let a = vr.a && on;
+    let press_a = a && !r.a_was;
+    r.a_was = a;
+    let nothing_to_use = target.as_ref().is_none_or(|t| t.0.is_none());
+    let button = r.manual.button() != reload::WeaponButton::None && nothing_to_use;
+    let frame = reload::Frame {
+        enabled: comfort.manual_reload,
+        head,
+        right,
+        left,
+        held: held_at,
+        left_on_weapon: held.1.holding,
+        grip: grip && on,
+        geometry: r.geometry.filter(|_| on),
+        press_button: press_a && button,
+        dt: time.delta_secs(),
+        rate: 1.0,
+    };
+    let ev = r.manual.update(&frame, &mut game);
+    r.take_a = a && button;
+    let x = vr.x && on;
+    let press_x = x && !r.x_was;
+    r.x_was = x;
+    r.take_x = r.manual.holds_ammo();
+    if press_x && r.take_x {
+        r.manual.cycle_ammo(&game);
+    }
+    let gesture = ev.magazine != reload::MagazineEvent::None || ev.rack != reload::RackEvent::None || ev.action != reload::BreakEvent::None || ev.lock != reload::LockEvent::None || ev.round != reload::RoundEvent::None;
+    // A press of the left trigger that did nothing: where the hand was from the pouch (behind
+    // the back over the left shoulder: at least 0.05 m behind the head, at most 0.05 m right
+    // of it, at most 0.35 m below it, within 0.6 m) and what the reload waited for, so a
+    // player's "cannot take a magazine" can be read from the log.
+    if pressed && on && !gesture {
+        let s = r.manual.situation();
+        let at = head.zip(left).and_then(|(h, l)| reload::pouch_offset(&h, l.translation));
+        info!(
+            "VR: the left trigger took nothing: reload {:?}, magazine {:?}, clip {}, rounds held {}, manual reload {}, parts found {}, left hand on the weapon {}{}",
+            s.kind,
+            s.magazine,
+            game.clip,
+            game.held,
+            comfort.manual_reload,
+            r.geometry.is_some(),
+            held.1.holding,
+            at.map_or(String::new(), |[b, rt, u, d]| format!("; from the head {b:.2} m behind, {rt:.2} m right, {u:.2} m up, {d:.2} m away"))
+        );
+    }
+    if pressed {
+        r.left_trigger_taken = gesture || r.manual.left_busy();
+    } else if !grip {
+        r.left_trigger_taken = false;
+    } else if r.manual.left_busy() {
+        r.left_trigger_taken = true;
+    }
+    r.cues.extend(ev.cues);
+    r.looped = ev.looped;
+    r.no_ammo |= ev.no_ammo;
+    r.glow = if on { reload::parts_to_work(&r.manual.situation()) } else { reload::Parts::default() };
+    r.label = None;
+    if r.manual.holds_ammo() && game.ammo_types.len() >= 2 {
+        if let Some((_, name, n)) = game.ammo_types.iter().find(|(a, _, _)| Some(*a) == r.manual.held_ammo) {
+            let more = game.ammo_types.iter().any(|(a, _, k)| Some(*a) != r.manual.held_ammo && *k > 0);
+            r.label = Some((name.clone(), *n, more));
+        }
+    }
+}
+
+/// The node's place under the root: the product of its and its parents' transforms up to
+/// (not with) the root, each from `local` when it gives one.
+fn under_root(e: Entity, root: Entity, parents: &Query<&ChildOf>, transforms: &Query<&mut Transform>, local: &dyn Fn(Entity) -> Option<Transform>) -> Option<Affine3A> {
     let mut m = Affine3A::IDENTITY;
     let mut at = e;
     for _ in 0..64 {
         if at == root {
             return Some(m);
         }
-        m = transforms.get(at).ok()?.compute_affine() * m;
+        let t = local(at).or_else(|| transforms.get(at).ok().copied())?;
+        m = t.compute_affine() * m;
         at = parents.get(at).ok()?.parent();
     }
     None
 }
 
-/// The first magazine part under the weapon's root, nearest the root first.
-fn find_magazine(root: Entity, nodes: &Query<(Option<&Name>, Option<&Children>)>) -> Option<Entity> {
-    let mut queue = std::collections::VecDeque::from([root]);
-    let mut seen = 0;
-    while let Some(e) = queue.pop_front() {
-        seen += 1;
-        if seen > 1024 {
-            break;
-        }
-        let Ok((name, children)) = nodes.get(e) else { continue };
-        if name.is_some_and(|n| is_magazine(n.as_str())) {
-            return Some(e);
-        }
-        queue.extend(children.into_iter().flatten().copied());
+/// A track's pose at `t` over `rest`.
+fn pose_at(track: &fnv_nif::anim::TransformTrack, t: f32, rest: Transform) -> Transform {
+    let mut p = rest;
+    if let Some(v) = track.translation.sample(t) {
+        p.translation = Vec3::from_array(v);
     }
-    None
+    if let Some([w, x, y, z]) = track.rotation_at(t) {
+        p.rotation = Quat::from_xyzw(x, y, z, w).normalize();
+    }
+    if let Some([s]) = track.scale.sample(t) {
+        p.scale = Vec3::splat(s);
+    }
+    p
+}
+
+/// The clip's `Sound:` keys (time, editor ID).
+pub fn sound_keys(clip: &Clip) -> Vec<(f32, String)> {
+    clip.text_keys
+        .iter()
+        .filter_map(|(t, k)| {
+            let (head, rest) = k.split_once(':')?;
+            head.trim().eq_ignore_ascii_case("sound").then(|| (*t, rest.trim().to_string()))
+        })
+        .collect()
+}
+
+fn rotation_of(a: &Affine3A) -> Quat {
+    a.to_scale_rotation_translation().1
 }
 
 /// After the weapon is put in the hand (vr/input.rs `hold_weapon`), before the transforms
-/// are propagated.
-#[allow(clippy::too_many_arguments)]
-pub fn weapon_magazine(
-    mut hands: ResMut<VrHands>,
-    mut held: ResMut<RightHandHolds>,
+/// are propagated: finds the parts, reads the clip, gives the reload its places and draws
+/// the parts as the hands left them.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn weapon_parts(
+    mut r: ResMut<VrReload>,
+    vr: Res<VrInput>,
+    state: Res<VrState>,
+    (held, free): (Res<RightHandHolds>, Res<super::free_hands::FreeHands>),
+    game: Res<nvf_play::HandReload>,
     body: Option<Res<crate::player_body::PlayerBody>>,
     nodes: Query<(Option<&Name>, Option<&Children>)>,
     parents: Query<&ChildOf>,
     mut transforms: Query<&mut Transform>,
-    mut taken: Local<Taken>,
+    mut vis: Query<&mut Visibility>,
+    (shapes, globals): (Query<&bevy::camera::primitives::Aabb, With<Mesh3d>>, Query<&GlobalTransform>),
+    (mut mats, mut materials, sfx, mut sounds, sim, mut corner): (
+        Query<&mut MeshMaterial3d<NifMaterial>>,
+        ResMut<Assets<NifMaterial>>,
+        Option<Res<nvf_play::sfx::Sfx>>,
+        MessageWriter<nvf_play::sfx::PlaySound>,
+        Option<Res<nvf_play::sim::SimState>>,
+        Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
+    ),
+    time: Res<Time<Real>>,
+    (mut found, mut lit, mut sound_ids): (Local<Found>, Local<HashMap<Entity, (Handle<NifMaterial>, Handle<NifMaterial>)>>, Local<HashMap<String, Option<fnv_sim::FormId>>>),
 ) {
-    let t = &mut *taken;
-    let rig = body.as_ref().filter(|_| held.1.well.is_some()).and_then(|b| b.first_person_held());
-    let node = rig.as_ref().and_then(|r| find_magazine(r.root, &nodes));
-    // A magazine moved into the hand goes back when the weapon changes or leaves the hand.
-    if let Some(old) = t.node.filter(|o| Some(*o) != node) {
-        if t.in_hand.take().is_some() {
-            if let Ok(mut tr) = transforms.get_mut(old) {
-                *tr = t.rest;
+    let r = &mut *r;
+    let f = &mut *found;
+    let rig = body.as_ref().filter(|_| held.0.is_some()).and_then(|b| b.first_person_held());
+    let to_bevy = crate::world::game_to_bevy().rotation;
+    let upm = super::UNITS_PER_METER;
+    // The weapon changed or left the hand: its parts go back as the model has them.
+    let root_now = rig.as_ref().map(|g| g.root);
+    if f.root != root_now || f.weapon != game.weapon || f.looping != game.looping {
+        restore(f, &mut transforms, &mut vis);
+        unlight(&mut lit, &mut mats);
+        *f = Found { root: root_now, weapon: game.weapon, looping: game.looping, ..default() };
+    }
+    let (Some(rig), Some(_)) = (rig, game.weapon) else {
+        r.geometry = None;
+        return;
+    };
+    // The parts, once the model is under the root (a few tries while it loads).
+    if f.parts.is_empty() {
+        if f.tries > 600 {
+            r.geometry = None;
+            return;
+        }
+        f.tries += 1;
+        find_parts(f, rig.root, &nodes, &transforms, game.looping, rig.prefix);
+        if f.parts.is_empty() {
+            r.geometry = None;
+            return;
+        }
+    }
+    // The animator may pose a part (the weapon parts' idle clip): that pose is its rest.
+    for p in &mut f.parts {
+        if let Ok(t) = transforms.get(p.e) {
+            if p.written != Some(*t) {
+                p.rest = *t;
+                p.written = None;
             }
         }
-        t.node = None;
     }
-    hands.own_magazine = node.is_some();
-    let (Some(rig), Some(node)) = (rig, node) else { return };
-    if t.node != Some(node) {
-        t.node = Some(node);
-        t.in_hand = None;
-        if !t.said[0] {
-            t.said[0] = true;
-            info!("VR: the weapon's magazine is its part {}: the left hand takes it out", nodes.get(node).ok().and_then(|n| n.0).map_or("?", |n| n.as_str()));
+    // The parts' meshes' centres in their own frames (the bounds are there after a frame).
+    let mut measured = false;
+    for p in &mut f.parts {
+        if p.centre.is_none() {
+            p.centre = centre_of(p.e, &nodes, &shapes, &globals);
+            measured |= p.centre.is_some();
         }
     }
-    // Game space (Z up) from Bevy space, as `hold_weapon`: the rig's root is placed there.
-    let to_game = crate::world::game_to_bevy().rotation.inverse();
-    let Ok(root) = transforms.get(rig.root).map(|r| r.compute_affine()) else { return };
-    let Some(at) = under_root(node, rig.root, &parents, &transforms) else { return };
-    let parent = parents.get(node).ok().map(|p| p.parent());
-    let Some(parent_at) = parent.and_then(|p| under_root(p, rig.root, &parents, &transforms)) else { return };
-    let left = held.1.left.map(|l| Affine3A::from_rotation_translation(to_game * l.rotation, to_game * l.translation));
-    let out = matches!(hands.reload, Reload::Out | Reload::Holding);
-    match (out, left) {
-        (true, Some(left)) => {
-            let world = match t.in_hand {
-                Some(grip) => left * grip,
-                None => {
-                    // Taken now: held as it sat on the weapon when the hand took it.
-                    let on_weapon = root * at;
-                    t.rest = transforms.get(node).copied().unwrap_or_default();
-                    t.in_hand = Some(left.inverse() * on_weapon);
-                    if !t.said[1] {
-                        t.said[1] = true;
-                        info!("VR: the left hand holds the weapon's own magazine");
+    // The clip: read again when it changes or a centre was measured.
+    let (reload_clip, open_clip) = body.as_ref().map(|b| b.reload_clips()).unwrap_or_default();
+    let clip = reload_clip.or(open_clip);
+    let key = clip.as_ref().map(|c| Arc::as_ptr(c) as usize);
+    if key != f.clip || (measured && key.is_some()) {
+        f.clip = key;
+        if let Some(c) = clip.as_ref() {
+            // The rig's bones carry no `Name`: their names are the skeleton's.
+            let bones = body.as_ref().and_then(|b| b.first_person_bone_names()).unwrap_or_default();
+            let hand = body.as_ref().and_then(|b| b.first_person_node("Bip01 L Hand"));
+            let below: Vec<(String, Entity)> = bones.iter().filter(|(_, n)| n.starts_with("Bip01 L Finger") || n.starts_with("Bip01 L Thumb")).map(|(e, n)| (n.clone(), *e)).collect();
+            let name_of = |e: Entity| bones.get(&e).cloned().or_else(|| nodes.get(e).ok().and_then(|(n, _)| n.map(|n| n.as_str().to_string())));
+            read_clip(f, c, rig.root, &parents, &transforms, game.looping, hand.map(|h| (h, below)), &name_of);
+        }
+    }
+    let Ok(root) = transforms.get(rig.root).map(|t| t.compute_affine()) else { return };
+    let root_scale = root.matrix3.x_axis.length().max(1e-6);
+    let Some(mi) = f.magazine else {
+        r.geometry = None;
+        return;
+    };
+    let parts = f.parts.clone();
+    let rest_of = |e: Entity| parts.iter().find(|p| p.e == e).map(|p| p.rest);
+    let at_root = |i: usize| under_root(parts[i].e, rig.root, &parents, &transforms, &rest_of);
+    let world_point = |p: Vec3| to_bevy * Vec3::from(root.transform_point3(p));
+    let world_dir = |d: Vec3| (to_bevy * Vec3::from(root.transform_vector3(d))).normalize_or_zero();
+    let Some(mag_at) = at_root(mi) else { return };
+    let well_root = f.read.round_place.unwrap_or_else(|| mag_at.transform_point3(parts[mi].centre()));
+    // The way out: the clip's, else down out of the weapon held in the hand.
+    let hand = held.0.unwrap_or_default();
+    let axis_root = f.read.axis.unwrap_or_else(|| root.inverse().transform_vector3(to_bevy.inverse() * (hand.rotation * Vec3::NEG_Y)).normalize_or_zero());
+    let mut g = Geometry { well: world_point(well_root), axis: world_dir(axis_root), fired: f.fired, bolt: f.bolt, round_loop: f.read.round_loop, ..default() };
+    if let (Some(ri), Some((axis, travel, _))) = (f.rack, f.read.rack.as_ref()) {
+        if let Some(at) = at_root(ri) {
+            g.rack = Some((world_point(at.transform_point3(parts[ri].centre())), world_dir(*axis), *travel));
+        }
+    }
+    if let (Some(li), Some((_, axis, angle))) = (f.lock, f.read.lock.as_ref()) {
+        if let Some(at) = at_root(li) {
+            let pivot = Vec3::from(at.translation);
+            let mid = at.transform_point3(parts[li].centre());
+            g.lock = Some((world_point(pivot), world_dir(*axis), to_bevy * Vec3::from(root.transform_vector3(mid - pivot)), *angle));
+        }
+    }
+    // The barrel, from the breech to the muzzle.
+    let muzzle_root = rig.muzzle.map(|m| rig.posed_root.compute_affine().inverse().transform_point3(m));
+    let barrel_root = muzzle_root.map(|m| (m - well_root).normalize_or_zero()).filter(|d| *d != Vec3::ZERO);
+    if f.hinge.is_some() && !f.swing {
+        g.barrel = barrel_root.map(world_dir);
+    }
+    if f.swing {
+        // Flicked about the barrel the way that rolls the top towards the side the cylinder
+        // swings out to, the left [design: Reborn reads the side from the clip's crane].
+        if let Some(b) = barrel_root.map(world_dir) {
+            let up = hand.rotation * Vec3::Y;
+            let roll = up.cross(hand.rotation * Vec3::NEG_X);
+            g.roll = Some(if roll.dot(b) >= 0.0 { b } else { -b });
+        }
+    }
+    if game.looping {
+        g.port = Some(world_point(well_root) + g.axis * (PORT_OUT * upm));
+    }
+    r.geometry = Some(g);
+    if !f.told {
+        f.told = true;
+        info!(
+            "VR: {} is reloaded by hand with its part {}{}{}{}{}{}",
+            game.weapon.map_or_else(|| "?".to_string(), |w| w.to_string()),
+            parts[mi].name,
+            f.rack.map_or(String::new(), |i| format!(", rack part {} ({:.1} cm back{})", parts[i].name, f.read.rack.as_ref().map_or(0.0, |r| r.1 * 100.0), if f.bolt { ", a bolt action" } else { "" })),
+            f.hinge.map_or(String::new(), |i| format!(", opens about {}", parts[i].name)),
+            f.lock.map_or(String::new(), |i| format!(", lock {}", parts[i].name)),
+            f.read.round_loop.map_or(String::new(), |l| format!(", one round per {:.2} s loop (in place at {:.2} s)", l.length, l.placed)),
+            if f.fired { ", its round leaves with the shot" } else { "" }
+        );
+    }
+    // Draw the parts as the hands left them.
+    let m = &r.manual;
+    let write = |f: &mut Found, i: usize, t: Transform, transforms: &mut Query<&mut Transform>| {
+        if let Ok(mut tr) = transforms.get_mut(f.parts[i].e) {
+            tr.set_if_neq(t);
+            f.parts[i].written = Some(t);
+        }
+    };
+    let parent_at = |i: usize| parents.get(parts[i].e).ok().and_then(|p| under_root(p.parent(), rig.root, &parents, &transforms, &rest_of));
+    let mag_parent = parent_at(mi);
+    let state_now = m.magazine_state();
+    let dt = time.delta_secs();
+    // Between the well and the hand the magazine blends from where it was drawn.
+    let moving = matches!((f.mag_was, state_now), (MagazineState::Seating, MagazineState::InHand) | (MagazineState::InHand, MagazineState::Seating));
+    if moving && f.mag_drawn.is_some() {
+        f.mag_from = f.mag_drawn;
+        f.mag_blend = 0.0;
+    }
+    if !matches!(state_now, MagazineState::Seating | MagazineState::InHand) {
+        f.mag_blend = 1.0;
+        f.mag_drawn = None;
+    }
+    f.mag_was = state_now;
+    f.mag_blend = (f.mag_blend + dt / MAGAZINE_BLEND).min(1.0);
+    let blend = |f: &mut Found, t: Transform| -> Transform {
+        let out = match f.mag_from.filter(|_| f.mag_blend < 1.0) {
+            Some(from) => {
+                let u = f.mag_blend * f.mag_blend * (3.0 - 2.0 * f.mag_blend);
+                Transform { translation: from.translation.lerp(t.translation, u), rotation: from.rotation.slerp(t.rotation, u), scale: from.scale.lerp(t.scale, u) }
+            }
+            None => t,
+        };
+        f.mag_drawn = Some(out);
+        out
+    };
+    let mut shown = true;
+    match state_now {
+        MagazineState::InWeapon => {
+            if parts[mi].written.is_some() {
+                write(f, mi, parts[mi].rest, &mut transforms);
+            }
+        }
+        MagazineState::Seating => {
+            if let Some(pa) = mag_parent {
+                let along = pa.inverse().transform_vector3(axis_root) * (m.magazine.seat() * upm / root_scale);
+                let mut t = parts[mi].rest;
+                t.translation += along;
+                let t = blend(f, t);
+                write(f, mi, t, &mut transforms);
+            }
+        }
+        MagazineState::InHand if f.read.hold.is_some() && free.left_hand.is_some() && m.kind() != reload::ReloadKind::Rounds => {
+            // In the game's left hand, placed at the controller (vr/free_hands.rs), as the
+            // reload clip's hand holds it (Reborn's `placeOtherHand` with the held part).
+            if let (Some(pa), Some(hold), Some(hand_game)) = (mag_parent, f.read.hold.as_ref(), free.left_hand) {
+                let game_world = hand_game * hold.in_hand;
+                let centre = to_bevy * Vec3::from(game_world.transform_point3(parts[mi].centre()));
+                r.held_in_left = vr.frame(0).map(|l| state.to_world(&l)).map(|l| l.rotation.inverse() * (centre - l.translation));
+                if !f.hold_said {
+                    f.hold_said = true;
+                    if let Some(o) = r.held_in_left {
+                        info!("VR: the magazine in the left hand has its centre {:.1} cm right, {:.1} cm up, {:.1} cm back of the controller", o.x / upm * 100.0, o.y / upm * 100.0, o.z / upm * 100.0);
                     }
-                    on_weapon
                 }
-            };
-            if let Ok(mut tr) = transforms.get_mut(node) {
-                *tr = Transform::from_matrix(Mat4::from((root * parent_at).inverse() * world));
+                let local = (root * pa).inverse() * game_world;
+                let t = blend(f, Transform::from_matrix(Mat4::from(local)));
+                write(f, mi, t, &mut transforms);
             }
-            // The well stays where the magazine sat.
-            let on_weapon = root * parent_at * t.rest.compute_affine();
-            held.1.well = Some(to_game.inverse() * Vec3::from(on_weapon.translation));
         }
-        _ => {
-            if t.in_hand.take().is_some() {
-                if let Ok(mut tr) = transforms.get_mut(node) {
-                    *tr = t.rest;
-                }
-                if !t.said[2] {
-                    t.said[2] = true;
-                    info!("VR: the weapon's own magazine is back in it");
+        MagazineState::InHand => {
+            if let (Some(pa), Some(left)) = (mag_parent, vr.frame(0).map(|l| state.to_world(&l))) {
+                // Held as it sits in the weapon held like the controller (Reborn's
+                // `vrMagazineHeldAsInWeapon`).
+                let rig_world = to_bevy * rotation_of(&root);
+                let weapon_in_hand = hand.rotation.inverse() * rig_world;
+                let rot = left.rotation * weapon_in_hand * rotation_of(&mag_at);
+                let scale = root_scale * mag_at.matrix3.x_axis.length();
+                let point = if m.kind() == reload::ReloadKind::Rounds { left.translation + left.rotation * Vec3::NEG_Z * (PINCH_AHEAD * upm) } else { left.translation };
+                let world = Affine3A::from_scale_rotation_translation(Vec3::splat(scale), rot, point - rot * (parts[mi].centre() * scale));
+                let game_world = Affine3A::from_quat(to_bevy.inverse()) * world;
+                let local = (root * pa).inverse() * game_world;
+                let t = blend(f, Transform::from_matrix(Mat4::from(local)));
+                write(f, mi, t, &mut transforms);
+            }
+        }
+        MagazineState::Out => shown = false,
+    }
+    if let Ok(mut v) = vis.get_mut(parts[mi].e) {
+        v.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
+    }
+    // The hand holding it takes the clip's fingers.
+    let holding = matches!(state_now, MagazineState::InHand | MagazineState::Seating) && free.placed[0];
+    r.hold_fingers = f.read.hold.as_ref().filter(|_| holding).map(|h| h.fingers.clone());
+    if f.read.hold.is_none() || !free.placed[0] {
+        r.held_in_left = None;
+    }
+    let emptied = if f.swing { state_now != MagazineState::InWeapon } else { state_now == MagazineState::Out && f.hinge.is_some() };
+    for &o in &f.others {
+        if let Ok(mut v) = vis.get_mut(parts[o].e) {
+            v.set_if_neq(if emptied { Visibility::Hidden } else { Visibility::Inherited });
+        }
+    }
+    if let (Some(ri), Some((_, travel, poses))) = (f.rack, f.read.rack.clone()) {
+        let back = if m.rack.held() { m.rack.pull() } else { m.rack_rest() };
+        if back > 0.0 || parts[ri].written.is_some() {
+            write(f, ri, pose_along(&poses, back.min(travel), parts[ri].rest), &mut transforms);
+        }
+    }
+    if let (Some(li), Some((open, _, _))) = (f.lock, f.read.lock.clone()) {
+        let turn = m.lock.turn();
+        if turn > 0.0 || parts[li].written.is_some() {
+            let rest = parts[li].rest;
+            write(f, li, Transform { translation: rest.translation.lerp(open.translation, turn), rotation: rest.rotation.slerp(open.rotation, turn), scale: rest.scale }, &mut transforms);
+        }
+    }
+    // The action swings open and shut over 0.15 s, eased (Reborn's `openAction`).
+    f.action_swing = if m.action_open() { (f.action_swing + dt / ACTION_SWING).min(1.0) } else { (f.action_swing - dt / ACTION_SWING).max(0.0) };
+    if let Some((hi, open)) = f.read.hinge_open {
+        if f.action_swing > 0.0 || parts[hi].written.is_some() {
+            let s = f.action_swing;
+            let u = s * s * (3.0 - 2.0 * s);
+            let rest = parts[hi].rest;
+            write(f, hi, Transform { translation: rest.translation.lerp(open.translation, u), rotation: rest.rotation.slerp(open.rotation, u), scale: rest.scale }, &mut transforms);
+        }
+    }
+    // Sounds.
+    let cues = std::mem::take(&mut r.cues);
+    let mut play = |edid: &str, at: Vec3| {
+        let Some(sfx) = sfx.as_deref() else { return };
+        let id = *sound_ids.entry(edid.to_ascii_lowercase()).or_insert_with(|| sfx.sound_by_edid(edid));
+        if let Some(sound) = id {
+            sounds.write(nvf_play::sfx::PlaySound { sound, at: Some(nvf_play::space::to_game(at)) });
+        }
+    };
+    for (cue, at) in cues {
+        let k = match cue {
+            Cue::Out => Some(CueKey::Out),
+            Cue::In => Some(CueKey::In),
+            Cue::Rack => Some(CueKey::Rack),
+            Cue::HingeOpen => Some(CueKey::HingeOpen),
+            Cue::HingeClose => Some(CueKey::HingeClose),
+            Cue::LockOpen => Some(CueKey::LockOpen),
+            Cue::LockClose => Some(CueKey::LockClose),
+            Cue::Click | Cue::Loop => None,
+        };
+        if cue == Cue::Loop {
+            if let Some((from, to)) = r.looped {
+                for (t, s) in &f.read.loop_sounds {
+                    let crossed = if to >= from { *t > from && *t <= to } else { *t > from || *t <= to };
+                    if crossed {
+                        play(s, at);
+                    }
                 }
             }
-            // The well: where the magazine sits on the weapon (Bevy space).
-            let on_weapon = root * at;
-            held.1.well = Some(to_game.inverse() * Vec3::from(on_weapon.translation));
+        } else if let Some(s) = k.and_then(|k| f.read.sounds.get(&k)) {
+            play(s, at);
+        }
+    }
+    if std::mem::take(&mut r.no_ammo) {
+        play(NO_AMMO_SOUND, state.to_world(&state.head).translation);
+        let text = sim.as_deref().and_then(|s| match s.forms.settings.get("svatsmessagenoammo") {
+            Some(fnv_sim::settings::Setting::Str(t)) if !t.trim().is_empty() => Some(t.trim().to_string()),
+            _ => None,
+        });
+        if let (Some(c), Some(text)) = (corner.as_deref_mut(), text) {
+            c.push(nvf_play::script_events::Note { text, icon: Some(SAD_ICON.into()), seconds: Some(reload::NO_AMMO_TIME), source: nvf_play::script_events::Note::setting_source("sVATSMessageNoAmmo"), ..default() });
+        }
+    }
+    // The parts to work glow.
+    let glow = r.glow;
+    let mut want: Vec<Entity> = Vec::new();
+    for (on, i) in [(glow.magazine || glow.port, Some(mi)), (glow.rack, f.rack), (glow.hinge, f.hinge), (glow.lock, f.lock)] {
+        if let (true, Some(i)) = (on, i) {
+            meshes_under(parts[i].e, &nodes, &mut want);
+        }
+    }
+    want.retain(|e| mats.contains(*e));
+    let stale: Vec<Entity> = lit.keys().copied().filter(|e| !want.contains(e)).collect();
+    for e in stale {
+        if let (Some((own, _)), Ok(mut m)) = (lit.remove(&e), mats.get_mut(e)) {
+            m.0 = own;
+        }
+    }
+    if want.is_empty() {
+        return;
+    }
+    let pulse = nvf_play::hud::sight_alpha(time.elapsed_secs());
+    let [cr, cg, cb] = nvf_play::interface::hud_rgb().map(|c| f32::from(c) / 255.0);
+    let colour = LinearRgba::from(Color::srgb(cr, cg, cb)) * (0.8 * pulse);
+    for e in want {
+        let Ok(mut m) = mats.get_mut(e) else { continue };
+        let (_, glowing) = lit.entry(e).or_insert_with(|| {
+            let own = m.0.clone();
+            let copy = materials.get(&own).cloned().map_or_else(|| own.clone(), |c| materials.add(c));
+            (own, copy)
+        });
+        if m.0 != *glowing {
+            m.0 = glowing.clone();
+        }
+        if let Some(mut mat) = materials.get_mut(&*glowing) {
+            mat.base.emissive = colour;
+        }
+    }
+}
+
+/// A rack pose `back` metres along its poses.
+fn pose_along(poses: &[(f32, Transform)], back: f32, rest: Transform) -> Transform {
+    if back <= 0.0 || poses.is_empty() {
+        return rest;
+    }
+    let mut prev = (0.0, rest);
+    for &(a, t) in poses {
+        if a >= back {
+            let u = if a > prev.0 { (back - prev.0) / (a - prev.0) } else { 1.0 };
+            return Transform { translation: prev.1.translation.lerp(t.translation, u), rotation: prev.1.rotation.slerp(t.rotation, u), scale: rest.scale };
+        }
+        prev = (a, t);
+    }
+    Transform { scale: rest.scale, ..prev.1 }
+}
+
+/// A node and every node under it.
+fn meshes_under(e: Entity, nodes: &Query<(Option<&Name>, Option<&Children>)>, out: &mut Vec<Entity>) {
+    let mut stack = vec![e];
+    let mut n = 0;
+    while let Some(x) = stack.pop() {
+        n += 1;
+        if n > 512 {
+            break;
+        }
+        out.push(x);
+        if let Ok((_, Some(c))) = nodes.get(x) {
+            stack.extend(c.iter());
+        }
+    }
+}
+
+/// The centre of the meshes under a node, in its own frame (through last frame's global
+/// transforms).
+fn centre_of(e: Entity, nodes: &Query<(Option<&Name>, Option<&Children>)>, shapes: &Query<&bevy::camera::primitives::Aabb, With<Mesh3d>>, globals: &Query<&GlobalTransform>) -> Option<Vec3> {
+    let mut list = Vec::new();
+    meshes_under(e, nodes, &mut list);
+    let own = globals.get(e).ok()?.affine().inverse();
+    let mut sum = Vec3::ZERO;
+    let mut count = 0.0;
+    for x in list {
+        if let (Ok(aabb), Ok(gt)) = (shapes.get(x), globals.get(x)) {
+            sum += Vec3::from(own.transform_point3(gt.affine().transform_point3(Vec3::from(aabb.center))));
+            count += 1.0;
+        }
+    }
+    (count > 0.0).then(|| sum / count)
+}
+
+/// The parts of the weapon under `root`, and which is which (module notes).
+fn find_parts(f: &mut Found, root: Entity, nodes: &Query<(Option<&Name>, Option<&Children>)>, transforms: &Query<&mut Transform>, looping: bool, prefix: &str) {
+    let mut queue = std::collections::VecDeque::from([(root, 0u32)]);
+    let mut seen = 0;
+    let mut named: Vec<(Entity, String, u32)> = Vec::new();
+    // Each node's parent under the root.
+    let mut named_parent: Vec<(Entity, Entity)> = Vec::new();
+    while let Some((e, depth)) = queue.pop_front() {
+        seen += 1;
+        if seen > 4096 {
+            break;
+        }
+        let Ok((name, children)) = nodes.get(e) else { continue };
+        if let Some(n) = name.filter(|n| n.as_str().starts_with("##")) {
+            named.push((e, n.as_str().to_string(), depth));
+        }
+        for c in children.into_iter().flatten() {
+            named_parent.push((*c, e));
+            queue.push_back((*c, depth + 1));
+        }
+    }
+    let pick = |kind: PartKind| named.iter().filter(|(_, n, _)| reload::classify(n) == kind).min_by_key(|(_, n, d)| (n.contains(':'), *d)).map(|(e, n, _)| (*e, n.clone()));
+    let pistol = prefix == "1hp";
+    let has_magazine = pick(PartKind::Magazine).is_some();
+    let gate = if pistol && looping { pick(PartKind::Gate) } else { None };
+    let loader = if pistol && !looping { pick(PartKind::Loader) } else { None };
+    let swing = gate.is_some() || loader.is_some();
+    let hinge = if swing { gate.clone() } else if !looping && !has_magazine { pick(PartKind::Hinge) } else { None };
+    let action = swing || hinge.is_some();
+    let round = action || (looping && !pistol);
+    let kind = if swing && !looping { PartKind::Loader } else if round { PartKind::Round } else { PartKind::Magazine };
+    let mut magazine = pick(kind);
+    let mut fired = false;
+    if magazine.is_none() && kind == PartKind::Magazine {
+        magazine = pick(PartKind::Projectile);
+        fired = magazine.is_some();
+    }
+    let Some(magazine) = magazine else { return };
+    let rack = if action { None } else { pick(PartKind::Rack) };
+    let lock = if action { None } else { pick(PartKind::Lock) };
+    let add = |f: &mut Found, p: Option<(Entity, String)>| -> Option<usize> {
+        let (e, name) = p?;
+        if let Some(i) = f.parts.iter().position(|x| x.e == e) {
+            return Some(i);
+        }
+        let rest = transforms.get(e).copied().unwrap_or_default();
+        f.parts.push(Part { e, name, rest, written: None, centre: None });
+        Some(f.parts.len() - 1)
+    };
+    f.magazine = add(f, Some(magazine.clone()));
+    f.bolt = rack.as_ref().is_some_and(|(_, n)| reload::is_bolt_handle(n));
+    f.rack = add(f, rack);
+    f.hinge = add(f, hinge);
+    f.lock = add(f, lock);
+    f.fired = fired;
+    f.swing = swing;
+    if action && !swing {
+        for (e, n, _) in &named {
+            if reload::classify(n) == PartKind::Round && *e != magazine.0 && !n.contains(':') {
+                if let Some(i) = add(f, Some((*e, n.clone()))) {
+                    f.others.push(i);
+                }
+            }
+        }
+    }
+    if swing {
+        // Every cartridge but those under a cartridge or the speed loader (Reborn's
+        // `hideCylinder`).
+        let parent_of = |e: Entity| named_parent.iter().find(|(c, _)| *c == e).map(|(_, p)| *p);
+        for (e, n, _) in &named {
+            if !reload::is_cartridge(n) || *e == magazine.0 {
+                continue;
+            }
+            let mut at = parent_of(*e);
+            let mut inside = false;
+            while let Some(p) = at {
+                if let Some((_, pn, _)) = named.iter().find(|(x, _, _)| *x == p) {
+                    if reload::is_cartridge(pn) || reload::classify(pn) == PartKind::Loader {
+                        inside = true;
+                        break;
+                    }
+                }
+                at = parent_of(p);
+            }
+            if !inside {
+                if let Some(i) = add(f, Some((*e, n.clone()))) {
+                    f.others.push(i);
+                }
+            }
+        }
+    }
+    // The other named nodes: the clip's animated parents.
+    for (e, n, _) in &named {
+        if !n.contains(':') {
+            add(f, Some((*e, n.clone())));
+        }
+    }
+}
+
+/// Reads the reload clip (module notes).
+#[allow(clippy::too_many_arguments)]
+fn read_clip(f: &mut Found, clip: &Clip, root: Entity, parents: &Query<&ChildOf>, transforms: &Query<&mut Transform>, looping: bool, hand: Option<(Entity, Vec<(String, Entity)>)>, name_of: &dyn Fn(Entity) -> Option<String>) {
+    let mut read = Read::default();
+    let length = clip.length();
+    if length <= 0.0 {
+        return;
+    }
+    let count = ((length * SAMPLES) as usize).max(2);
+    let times: Vec<f32> = (0..count).map(|i| i as f32 * length / (count - 1) as f32).collect();
+    let root_scale = transforms.get(root).map(|t| t.scale.x).unwrap_or(1.0).max(1e-6);
+    let m_per_unit = root_scale / super::UNITS_PER_METER;
+    let tracks: Vec<(Entity, Arc<fnv_nif::anim::TransformTrack>, Transform)> =
+        f.parts.iter().filter_map(|p| clip.tracks.iter().find(|(n, _)| n.eq_ignore_ascii_case(&p.name)).map(|(_, t)| (p.e, t.clone(), p.rest))).collect();
+    let parts = f.parts.clone();
+    let rest_local = |x: Entity| parts.iter().find(|p| p.e == x).map(|p| p.rest);
+    let pose = |e: Entity, t: f32| under_root(e, root, parents, transforms, &|x| tracks.iter().find(|(y, _, _)| *y == x).map(|(_, tr, rest)| pose_at(tr, t, *rest)).or_else(|| rest_local(x)));
+    let rest_pose = |e: Entity| under_root(e, root, parents, transforms, &rest_local);
+    let samples_of = |i: usize, from_place: bool| -> Vec<Sample> {
+        let p = &parts[i];
+        let place = if from_place { Some(Vec3::ZERO) } else { rest_pose(p.e).map(|a| a.transform_point3(p.centre())) };
+        times.iter().filter_map(|&t| Some(Sample { time: t, offset: (pose(p.e, t)?.transform_point3(p.centre()) - place?) * m_per_unit })).collect()
+    };
+    let keys = sound_keys(clip);
+    let key_times: Vec<f32> = keys.iter().map(|k| k.0).collect();
+    let hit = clip.text_keys.iter().find(|(_, k)| k.trim().eq_ignore_ascii_case("hit")).map(|(t, _)| *t);
+    let round = looping || f.hinge.is_some() || f.swing;
+    let mut mag_times: Option<(f32, f32)> = None;
+    let mut grip_at: Option<f32> = None;
+    if let Some(mi) = f.magazine {
+        if round {
+            // Where the clip lays the round (or the speed loader), and the way it came.
+            let s = samples_of(mi, true);
+            if let Some((t, place)) = reload::find_round_timing(&s) {
+                read.axis = Some(t.axis);
+                read.round_place = Some(s[place].offset / m_per_unit);
+                mag_times = Some((t.out, t.r#in));
+                grip_at = Some(t.grip);
+                if looping {
+                    let placed = t.r#in;
+                    let end = match hit {
+                        Some(h) if h > placed => h,
+                        _ => (placed + LOOP_AFTER_PLACE).min(length),
+                    };
+                    read.round_loop = Some(LoopTiming { length: end, placed });
+                }
+            }
+        } else {
+            let s = samples_of(mi, false);
+            if let Some(t) = reload::find_magazine_timing(&s) {
+                read.axis = Some(t.axis);
+                mag_times = Some((t.out, t.r#in));
+                grip_at = Some(t.grip);
+            }
+        }
+    }
+    // How the clip's left hand holds the new magazine: every node on the way to the root
+    // posed by its own track at the time (Reborn's `toAncestor`), the hand bone and the
+    // magazine in one frame.
+    if let (Some(mi), Some((out, back)), Some(grip), Some((hand_e, below))) = (f.magazine, mag_times, grip_at, hand) {
+        let by_name: HashMap<String, &Arc<fnv_nif::anim::TransformTrack>> = clip.tracks.iter().map(|(n, t)| (n.to_ascii_lowercase(), t)).collect();
+        let track_of = |x: Entity| name_of(x).and_then(|n| by_name.get(&n.to_ascii_lowercase()).copied());
+        let full = |e: Entity, t: f32| {
+            under_root(e, root, parents, transforms, &|x| {
+                let tr = track_of(x)?;
+                let base = rest_local(x).or_else(|| transforms.get(x).ok().copied())?;
+                Some(pose_at(tr, t, base))
+            })
+        };
+        let centre = parts[mi].centre();
+        let at = |t: f32| -> Option<(Affine3A, Affine3A)> { Some((full(hand_e, t)?, full(parts[mi].e, t)?)) };
+        let rel = |h: &Affine3A, m: &Affine3A| -> (Vec3, Quat) {
+            let hr = rotation_of(h);
+            ((hr.inverse() * (Vec3::from(m.transform_point3(centre)) - Vec3::from(h.translation))) * m_per_unit, hr.inverse() * rotation_of(m))
+        };
+        let held: Vec<(f32, (Vec3, Quat))> = times.iter().filter(|&&t| t >= out && t < back).filter_map(|&t| at(t).map(|(h, m)| (t, rel(&h, &m)))).collect();
+        let poses: Vec<(Vec3, Quat)> = held.iter().map(|x| x.1).collect();
+        let carried = reload::find_magazine_hold(&poses);
+        let t = carried.map_or(grip, |i| held[i].0);
+        if let Some((h, m)) = at(t) {
+            let distance = rel(&h, &m).0.length();
+            let fingers: Vec<(String, Quat)> = below
+                .iter()
+                .filter_map(|(n, e)| {
+                    let tr = by_name.get(&n.to_ascii_lowercase())?;
+                    tr.rotation_at(t)?;
+                    let base = transforms.get(*e).ok().copied()?;
+                    Some((n.clone(), pose_at(tr, t, base).rotation))
+                })
+                .collect();
+            info!(
+                "VR: the reload clip's left hand holds the new magazine at {t:.2} s ({}), its centre {:.1} cm from the hand bone, with {} finger bone(s){}",
+                if carried.is_some() { "where it carries it" } else { "before it goes in: the hand never carries it" },
+                distance * 100.0,
+                fingers.len(),
+                if distance > MAGAZINE_HAND_REACH { "; too far: held at the controller instead" } else { "" }
+            );
+            if distance <= MAGAZINE_HAND_REACH {
+                read.hold = Some(Hold { in_hand: h.inverse() * m, fingers });
+            }
+        }
+    }
+    let mut rack_times = None;
+    if let Some(ri) = f.rack {
+        let s = samples_of(ri, false);
+        if let Some(k) = reload::find_rack_motion(&s) {
+            let own = tracks.iter().find(|(e, _, _)| *e == parts[ri].e);
+            let mut most = 0.0f32;
+            let poses: Vec<(f32, Transform)> = (k.start..=k.back)
+                .filter_map(|j| {
+                    let (_, tr, rest) = own?;
+                    most = most.max(s[j].offset.dot(k.axis));
+                    Some((most, pose_at(tr, times[j], *rest)))
+                })
+                .collect();
+            rack_times = Some((times[k.start], times[k.home]));
+            read.rack = Some((k.axis, k.travel, poses));
+        }
+    }
+    let turn_of = |e: Entity, t: f32| -> Option<(f32, Transform)> {
+        let (_, tr, rest) = tracks.iter().find(|(x, _, _)| *x == e)?;
+        let p = pose_at(tr, t, *rest);
+        Some((rest.rotation.angle_between(p.rotation), p))
+    };
+    // The part that opens: a break action's stock, a revolver's gate, or the named parent of
+    // its speed loader the clip turns most.
+    let mut candidates: Vec<usize> = f.hinge.into_iter().collect();
+    if f.swing && f.hinge.is_none() {
+        if let Some(mi) = f.magazine {
+            let mut at = parents.get(parts[mi].e).ok().map(|p| p.parent());
+            while let Some(e) = at.filter(|e| *e != root) {
+                if let Some(i) = parts.iter().position(|p| p.e == e) {
+                    candidates.push(i);
+                }
+                at = parents.get(e).ok().map(|p| p.parent());
+            }
+        }
+    }
+    let mut best: Option<(usize, f32, Transform, usize)> = None;
+    for i in candidates {
+        for (j, &t) in times.iter().enumerate() {
+            if let Some((a, p)) = turn_of(parts[i].e, t) {
+                if best.is_none_or(|b| a > b.1) {
+                    best = Some((i, a, p, j));
+                }
+            }
+        }
+    }
+    let mut hinge_times = None;
+    if let Some((i, a, p, j)) = best.filter(|b| b.1 >= MIN_HINGE) {
+        read.hinge_open = Some((i, p));
+        if f.swing && f.hinge.is_none() {
+            f.hinge = Some(i);
+        }
+        let e = parts[i].e;
+        let first = (0..=j).find(|&k| turn_of(e, times[k]).is_some_and(|x| x.0 >= 0.1 * a)).unwrap_or(j);
+        let last = (j..times.len()).rev().find(|&k| turn_of(e, times[k]).is_some_and(|x| x.0 >= 0.1 * a));
+        hinge_times = Some((times[first], last.map(|k| times[(k + 1).min(times.len() - 1)])));
+    }
+    let mut lock_times = None;
+    if let Some(li) = f.lock {
+        let e = parts[li].e;
+        let mut most: Option<(f32, Transform, usize)> = None;
+        for (j, &t) in times.iter().enumerate() {
+            if let Some((a, p)) = turn_of(e, t) {
+                if most.is_none_or(|m| a > m.0) {
+                    most = Some((a, p, j));
+                }
+            }
+        }
+        if let Some((a, p, j)) = most.filter(|m| m.0 > 0.05) {
+            let rest = parts[li].rest.rotation;
+            let (axis_local, angle) = (rest.inverse() * p.rotation).to_axis_angle();
+            let parent = parents.get(e).ok().and_then(|x| rest_pose(x.parent()));
+            let axis = parent.map_or(rest * axis_local, |pa| Vec3::from(pa.transform_vector3(rest * axis_local))).normalize_or_zero();
+            read.lock = Some((p, axis, angle));
+            let first = (0..=j).find(|&k| turn_of(e, times[k]).is_some_and(|x| x.0 >= 0.5 * a)).unwrap_or(j);
+            let last = (j..times.len()).rev().find(|&k| turn_of(e, times[k]).is_some_and(|x| x.0 >= 0.5 * a)).unwrap_or(j);
+            lock_times = Some((times[first], times[last]));
+        }
+    }
+    // The sounds, each taken once.
+    let mut taken: Vec<usize> = Vec::new();
+    let give = |read: &mut Read, taken: &mut Vec<usize>, k: CueKey, i: Option<usize>| {
+        if let Some(i) = i {
+            read.sounds.insert(k, keys[i].1.clone());
+            taken.push(i);
+        }
+    };
+    if let Some((out, inn)) = mag_times {
+        let o = if round { None } else { reload::sound_during(&key_times, out, out, SOUND_WINDOW, None) };
+        let i = reload::sound_during(&key_times, inn, inn, SOUND_WINDOW, o);
+        give(&mut read, &mut taken, CueKey::Out, o);
+        give(&mut read, &mut taken, CueKey::In, i);
+    }
+    let others: Vec<f32> = key_times.iter().enumerate().map(|(i, t)| if taken.contains(&i) { f32::MAX } else { *t }).collect();
+    if let Some((from, to)) = rack_times {
+        give(&mut read, &mut taken, CueKey::Rack, reload::sound_during(&others, from, to, SOUND_WINDOW, None));
+    }
+    if let Some((from, to)) = hinge_times {
+        let o = reload::sound_during(&others, from, from, SOUND_WINDOW, None);
+        give(&mut read, &mut taken, CueKey::HingeOpen, o);
+        if let Some(to) = to {
+            give(&mut read, &mut taken, CueKey::HingeClose, reload::sound_during(&others, to, to, SOUND_WINDOW, o));
+        }
+    }
+    if let Some((from, to)) = lock_times {
+        let o = reload::sound_during(&others, from, from, SOUND_WINDOW, None);
+        give(&mut read, &mut taken, CueKey::LockOpen, o);
+        give(&mut read, &mut taken, CueKey::LockClose, reload::sound_during(&others, to, to, SOUND_WINDOW, o));
+    }
+    if let Some(l) = read.round_loop {
+        read.loop_sounds = keys.iter().filter(|(t, _)| *t < l.length).cloned().collect();
+    }
+    info!(
+        "VR: the reload clip ({length:.2} s, {} sound keys) gives {}{}{}{}{}; sounds {:?}",
+        keys.len(),
+        if read.axis.is_some() { "the magazine's way out" } else { "no magazine motion (it comes straight down)" },
+        if read.rack.is_some() { ", the rack's travel" } else { "" },
+        if read.hinge_open.is_some() { ", the action's opening" } else { "" },
+        if read.lock.is_some() { ", the lock's turn" } else { "" },
+        if read.round_loop.is_some() { ", the loading loop" } else { "" },
+        read.sounds.iter().map(|(k, v)| format!("{k:?} {v}")).collect::<Vec<_>>()
+    );
+    f.read = read;
+}
+
+/// The parts as the model has them.
+fn restore(f: &mut Found, transforms: &mut Query<&mut Transform>, vis: &mut Query<&mut Visibility>) {
+    for p in &f.parts {
+        if p.written.is_some() {
+            if let Ok(mut t) = transforms.get_mut(p.e) {
+                *t = p.rest;
+            }
+        }
+        if let Ok(mut v) = vis.get_mut(p.e) {
+            if *v == Visibility::Hidden {
+                *v = Visibility::Inherited;
+            }
+        }
+    }
+}
+
+fn unlight(lit: &mut HashMap<Entity, (Handle<NifMaterial>, Handle<NifMaterial>)>, mats: &mut Query<&mut MeshMaterial3d<NifMaterial>>) {
+    for (e, (own, _)) in lit.drain() {
+        if let Ok(mut m) = mats.get_mut(e) {
+            m.0 = own;
         }
     }
 }
@@ -164,12 +1102,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn magazines_are_told_from_their_neighbours_by_name() {
-        for m in ["##Clip", "##10mmClip:0", "##MAGAZINE", "##MinigunAmmoBox", "##TCECCell", "##RedGlareCanister", "##LaserRifleCell:1", "##Drum"] {
-            assert!(is_magazine(m), "{m}");
-        }
-        for n in ["Clip", "##ClipRelease", "##MagazineLatch", "##MinigunAmmoLock", "##MoonClip", "##SRClipHigh", "##TCClip", "##Barrel", "##CellBay"] {
-            assert!(!is_magazine(n), "{n}");
-        }
+    fn a_rack_part_moves_along_its_poses_by_how_far_back_it_is() {
+        let rest = Transform::from_xyz(0.0, 0.0, 0.0);
+        let poses = [(0.0, rest), (0.02, Transform::from_xyz(0.0, 0.0, -2.0)), (0.04, Transform::from_xyz(0.0, 0.0, -4.0))];
+        assert_eq!(pose_along(&poses, 0.0, rest).translation, Vec3::ZERO);
+        assert!((pose_along(&poses, 0.03, rest).translation.z + 3.0).abs() < 1e-4);
+        assert!((pose_along(&poses, 0.1, rest).translation.z + 4.0).abs() < 1e-4);
     }
 }

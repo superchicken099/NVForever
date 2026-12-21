@@ -128,6 +128,7 @@ pub mod sprint;
 pub mod game_start;
 pub mod furniture;
 pub mod grab;
+pub mod hand_grab;
 pub mod hitvol;
 pub mod inertia;
 pub mod holotape;
@@ -366,6 +367,11 @@ pub struct HandAim {
     /// The hands' blades this frame, left and right (nvforever vr/hands.rs): what they touch
     /// takes the melee weapon's or the fist's hit (`hand_melee`, `combat::melee`).
     pub blades: [Option<hand_melee::BladeSweep>; 2],
+    /// The bare fists' knuckles this frame, left and right: the left one while the right
+    /// hand holds a weapon, the right one with the weapon holstered (nvforever vr/hands.rs).
+    /// What they touch takes the Fists' blow, whatever is in the other hand (`combat::melee`,
+    /// FNVVR Reborn's `VrBareHand`).
+    pub bare: [Option<hand_melee::BladeSweep>; 2],
     /// The hand's swing pressing Use now is a charged one (the trigger held first, nvforever
     /// vr/hands.rs): a power attack, at its action points' cost (`combat::melee`, FNVVR
     /// Reborn's power attacks); the blade's touches during it are power blows.
@@ -384,9 +390,72 @@ pub struct HandAim {
     /// fast, FNVVR Reborn's throw): the thrown weapon leaves this frame along `line`, at
     /// this share of the game's throw speed (`combat`). One frame.
     pub throw: Option<f32>,
+    /// With `throw`: the fastest it leaves, game units a second (a mine placed by a press
+    /// leaves as fast as the hand moves, however slowly: FNVVR Reborn's `vrThrowIsPlaced`).
+    pub throw_max: Option<f32>,
     /// The headset's eyes (game space) while it is tracked: whom the actors look at
     /// (nvforever `head_look`), FNVVR Reborn's NPC gaze.
     pub head: Option<[f32; 3]>,
+    /// The hands for the grab in the hands, left and right, while tracked and playing
+    /// (`hand_grab`, FNVVR Reborn's physics grab). With either set, the grab along the
+    /// right hand's ray (`grab`, [`HandAim::reach`]) picks nothing.
+    pub hands: [Option<hand_grab::HandInput>; 2],
+}
+
+/// VR (nvforever's `vr/reload.rs`): the weapon in the right hand reloaded by the hands, as
+/// FNVVR Reborn's manual reload does it [observed: the user's FNVVR fork,
+/// src/d3d9/vr/vr_manual_reload.h]. The VR side sets what the hands did (`by_hand` and the
+/// one-frame requests); [`combat`] does it to the player's weapon before its cycle steps
+/// and writes back what the weapon holds.
+///
+/// The rounds in the magazine are counted in the inventory, as the original's clip is a
+/// view on it [documented: `combat` `carried = total - magazine`]: emptying the magazine
+/// loses no round, filling it takes what the inventory holds.
+#[derive(Resource, Default, Clone, Debug)]
+pub struct HandReload {
+    /// The weapon reloaded by the hands (set by VR each frame): the Reload control and the
+    /// automatic reload of an empty magazine are refused for it (an empty magazine clicks),
+    /// and its jams wait for the hands ([`HandReload::hold_jam`]). VATS mode's reload stays
+    /// the game's.
+    pub by_hand: Option<fnv_sim::FormId>,
+    /// A jam of the weapon is held until [`HandReload::clear_jam`]: its jam clip does not
+    /// play. Set by VR with `by_hand`.
+    pub hold_jam: bool,
+    /// Nothing fires: the action or the lock is open, or nothing is chambered. A pull
+    /// clicks.
+    pub hold_fire: bool,
+    /// Requests, taken by `combat` this frame: leave this many rounds in the magazine (the
+    /// magazine taken out, a chambered round kept: 1).
+    pub empty_to: Option<u32>,
+    /// Fill the magazine from the inventory now, with no animation (a magazine pushed home).
+    pub fill: bool,
+    /// Add one round, with no animation (the loading loop placed one); refused when full.
+    pub add_round: bool,
+    /// The jam is cleared (racked, the magazine changed, the action opened).
+    pub clear_jam: bool,
+    /// Load this ammunition before filling (the type the hand took).
+    pub select_ammo: Option<fnv_sim::FormId>,
+    /// Written by `combat`: the weapon in hand, its magazine and size, the rounds of its
+    /// ammunition held (the magazine's included), whether it is jammed, and its ammunition.
+    pub weapon: Option<fnv_sim::FormId>,
+    pub clip: u32,
+    pub clip_size: u32,
+    pub held: u32,
+    pub jammed: bool,
+    pub ammo: Option<fnv_sim::FormId>,
+    /// The weapon reloads round by round (its clips loop a round at a time).
+    pub looping: bool,
+    /// Written by `combat`, one frame: a jam held for the hands started; the last round
+    /// was refused (the magazine is full or nothing is left); a pull clicked on an empty
+    /// or held weapon; the game itself filled the magazine (VATS mode, an ammo swap).
+    pub jam_started: bool,
+    pub refused: bool,
+    pub clicked: bool,
+    pub game_filled: bool,
+    /// The ammunition types the weapon takes, with their names and the rounds held.
+    pub ammo_types: Vec<(fnv_sim::FormId, String, u32)>,
+    /// `combat`'s own: the trigger was held last frame (a held weapon clicks once a pull).
+    pub trigger_was: bool,
 }
 
 /// VR (nvforever's `vr/laser.rs`): the ray of the controller that points at the interface

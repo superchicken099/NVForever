@@ -11,9 +11,10 @@
 //! the touched body is pulled to where the hand holds it each frame (its velocity set
 //! towards that place over [`PULL_TIME`]), as Reborn's stiffer spring on the held body with
 //! the limb's drive weights lowered. The actor's root body stays animated, so the actor is
-//! never knocked down by it. [design: Reborn's manhandling (a yank on letting go, a shove,
-//! knocking small creatures down, dragging the actor along), the action points it costs,
-//! the actor's complaints and the fights they start are not here.]
+//! never knocked down by it. What the hands do to the actor beyond the limb (its temper,
+//! complaints, dragging, yanks, shoves, the action points) is vr/manhandle.rs, from the holds
+//! this module shares ([`Hold::holding`]).
+
 
 use bevy::prelude::*;
 use fnv_phys::{layers, Filter, Owner};
@@ -58,13 +59,35 @@ impl Hand {
     }
 }
 
-#[derive(Default)]
+#[derive(Resource, Default)]
 pub struct Hold {
     hands: [Hand; 2],
     grip: [bool; 2],
     /// Rigs let go of, kept until their time is up.
     leaving: Vec<(u32, f32)>,
     said: [bool; 3],
+    /// Per hand, the actor its limb is held of and how far the hand has taken the held body
+    /// from where it is (game units), this frame.
+    pub gaps: [Option<(u32, Vec3)>; 2],
+    /// Per hand, an actor let go of this frame.
+    pub let_go: [Option<u32>; 2],
+    force_off: [bool; 2],
+}
+
+impl Hold {
+    /// The actor whose limb a hand holds.
+    pub fn holding(&self, hand: usize) -> Option<u32> {
+        match self.hands[hand] {
+            Hand::Holding { actor, .. } => Some(actor),
+            _ => None,
+        }
+    }
+
+    /// Lets go of a hand's actor (a yank knocked it down, the actor broke free): the limb
+    /// eases back as when the grip is let go.
+    pub fn release(&mut self, hand: usize) {
+        self.force_off[hand] = true;
+    }
 }
 
 /// The body nearest `point` among `bodies` (game space), not the root (the body with no
@@ -99,7 +122,7 @@ pub fn limb_hold(
     (play, paused): (Option<Res<State<nvf_play::PlayState>>>, Option<Res<nvf_play::pause::Paused>>),
     (bridge, frame, phys): (Option<Res<Phase4aBridge>>, Option<ResMut<MotionFrame>>, Option<ResMut<PhysState>>),
     time: Res<Time<Real>>,
-    mut h: Local<Hold>,
+    mut h: ResMut<Hold>,
 ) {
     let (Some(bridge), Some(mut frame), Some(mut phys)) = (bridge, frame, phys) else { return };
     let dt = time.delta_secs();
@@ -107,11 +130,18 @@ pub fn limb_hold(
     let playing = play.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing) && !paused.is_some_and(|p| p.0);
     let weapon_out = control.as_ref().is_some_and(|c| c.weapon_out);
     let h = &mut *h;
+    h.gaps = [None; 2];
+    h.let_go = [None; 2];
     for i in 0..2 {
         let grip = if i == 0 { vr.grip_l } else { vr.grip_r };
         let was = h.grip[i];
         h.grip[i] = if was { grip > GRIP_OFF } else { grip > GRIP_ON };
         let pressed = h.grip[i] && !was;
+        // Let go by vr/manhandle.rs: held off until the grip is let go and pressed again.
+        if h.force_off[i] {
+            h.force_off[i] = grip > GRIP_OFF;
+            h.grip[i] = false;
+        }
         let pose = vr.frame(i).filter(|_| state.tracking && playing);
         let hand_world = pose.map(|p| state.to_world(&p));
         let hand_game = hand_world.map(|w| (Vec3::from(nvf_play::space::to_game(w.translation)), game_rotation(w.rotation)));
@@ -119,6 +149,7 @@ pub fn limb_hold(
         let gone = h.hands[i].actor().is_some_and(|a| bridge.rig_layout(a).is_none() && matches!(h.hands[i], Hand::Holding { .. }));
         if h.hands[i].actor().is_some() && (!h.grip[i] || hand_game.is_none() || gone) {
             if let Hand::Holding { actor, limp, .. } = std::mem::take(&mut h.hands[i]) {
+                h.let_go[i] = Some(actor);
                 frame.rig.push((MOD_ID.into(), RigCommand::SetModes { actor, modes: limp.iter().map(|&b| (b, BodyMode::Kinematic)).collect() }));
                 info!("VR: the {} hand let go of actor {actor:08X}'s limb", side(i));
                 h.leaving.push((actor, now + KEEP_AFTER));
@@ -196,6 +227,7 @@ pub fn limb_hold(
                 let Some(n) = phys.world.ragdoll_nodes(actor).and_then(|n| n.get(body as usize).copied().flatten()) else { continue };
                 let mass = bridge.rig_layout(actor).and_then(|l| l.masses.get(body as usize).copied()).filter(|m| *m > 0.0).unwrap_or(5.0);
                 let pos = Vec3::from(n.translation);
+                h.gaps[i] = Some((actor, hand_at + hand_rot * offset - pos));
                 let dv = pull(pos, Vec3::from(n.linvel), hand_at + hand_rot * offset);
                 frame.rig.push((MOD_ID.into(), RigCommand::Impulse { actor, body, point: n.translation, impulse: (dv * mass).to_array() }));
                 if !h.said[1] {

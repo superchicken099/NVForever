@@ -355,7 +355,7 @@ pub fn register(app: &mut App) {
             key: "vr-pipboy-size",
             group: GROUP_VR,
             label: "Pip-Boy size",
-            note: "How large the Pip-Boy is when it floats open in front of you.",
+            note: "How large the Pip-Boy on your wrist grows while it is open.",
             switches: "",
             get: |_| false,
             set: |_, _| {},

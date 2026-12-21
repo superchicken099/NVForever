@@ -567,10 +567,69 @@ pub fn write_breath(ui: &mut Ui, shown: bool, used: f64) {
     set(ui, BREATH_TILE, super::model::FRACTION, Value::Num(used.clamp(0.0, 1.0)));
 }
 
+/// The radiation meter's height (its `radiation_bracket` picture), interface units: the XP
+/// meter stands this far below it (FNVVR Reborn's `VrRadiationMeterHeight`).
+pub const RADIATION_METER_HEIGHT: f64 = 120.0;
+/// How far below the middle the sneak and breath meters stand, interface units (Reborn's
+/// `VrSneakMeterBelowMiddle`).
+pub const SNEAK_BELOW_MIDDLE: f64 = 30.0;
+/// The interface's height in units.
+const INTERFACE_HEIGHT: f64 = 960.0;
+
+/// VR with the HUD split between head and hand (`crate::hud::HeadHudMeters`), FNVVR Reborn's
+/// `VrHudMeters::place`: the head panel brings the top right corner towards the middle, so
+/// the radiation meter goes in the messages' row (`Messages`' y) and the XP meter right under
+/// it, in a column where neither covers the other; the sneak meter, at the top middle where
+/// the panel moves the corners to, and the breath meter, which takes its place under water,
+/// go just below the middle, where the panel leaves the lower half. Written each frame, as
+/// the menu's file sets them again. A placed trait is a plain value from then on (as a
+/// script's `SetUIFloat`) [design: Reborn keeps the XP meter's raise by the HUD's visibility
+/// mode; here the tile's own expression for it is not kept]. Returns the meters placed.
+pub fn write_meters_column(ui: &mut Ui) -> Vec<&'static str> {
+    let hud = super::draw::HUD_MENU;
+    let mut placed = Vec::new();
+    let mut put = |ui: &mut Ui, name: &'static str, y: f64| {
+        let path = format!("{hud}/{name}/y");
+        match ui.get_float(&path) {
+            Some(now) => {
+                if now != y {
+                    ui.set_by_script(&path, fnv_ui::Count::FromLast, Value::Num(y));
+                }
+                placed.push(name);
+            }
+            None => {}
+        }
+    };
+    if let Some(row) = ui.get_float(&format!("{hud}/Messages/y")) {
+        put(ui, "RadiationMeter", row);
+        put(ui, "XPMeter", row + RADIATION_METER_HEIGHT);
+    }
+    let below = (0.5 * INTERFACE_HEIGHT).floor() + SNEAK_BELOW_MIDDLE;
+    put(ui, "SneakMeter", below);
+    put(ui, BREATH_TILE, below);
+    placed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use fnv_ui::MemSource;
+
+    #[test]
+    fn the_head_hud_puts_the_corner_meters_in_a_column_and_the_sneak_meter_below_the_middle() {
+        let src = MemSource::default().with(
+            "hud.xml",
+            r#"<menu name="HUDMainMenu"><rect name="Messages"><x>40</x><y>40</y></rect>
+              <rect name="RadiationMeter"><y>20</y></rect><rect name="XPMeter"><y><copy src="Messages" trait="y"/><add>760</add></y></rect>
+              <rect name="SneakMeter"><y>30</y></rect></menu>"#,
+        );
+        let mut ui = Ui::new();
+        ui.load_menu(&src, "hud.xml").unwrap();
+        let placed = write_meters_column(&mut ui);
+        assert_eq!(placed, ["RadiationMeter", "XPMeter", "SneakMeter"]);
+        let y = |ui: &Ui, t: &str| ui.get_float(&format!("HUDMainMenu/{t}/y")).unwrap();
+        assert_eq!((y(&ui, "RadiationMeter"), y(&ui, "XPMeter"), y(&ui, "SneakMeter")), (40.0, 160.0, 510.0));
+    }
 
     #[test]
     fn the_start_line_names_the_kept_pieces_only_when_there_are_any() {

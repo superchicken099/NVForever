@@ -30,8 +30,10 @@ pub struct VrInputPlugin;
 impl Plugin for VrInputPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<nvf_play::HandAim>()
+            .init_resource::<nvf_play::HandReload>()
+            .init_resource::<super::magazine::VrReload>()
             .init_resource::<RightHandHolds>()
-            .add_systems(PreUpdate, (super::body::crouch, super::pipboy::wrist, super::hands::hands, feed_gamepad, hide_real_pads).chain().before(InputSystems))
+            .add_systems(PreUpdate, (super::body::crouch, super::pipboy::wrist, super::throw_arm::arm_throw, super::hands::hands, super::magazine::reload_hands, feed_gamepad, hide_real_pads).chain().before(InputSystems))
             .add_systems(
                 PreUpdate,
                 super::laser::point
@@ -44,7 +46,7 @@ impl Plugin for VrInputPlugin {
             .add_systems(Update, follow_head.after(nvf_play::PlaySet::Input).before(nvf_play::PlaySet::Physics))
             .add_systems(
                 PostUpdate,
-                (place_hands, hold_weapon, super::magazine::weapon_magazine, super::pipboy::hold_floating)
+                (place_hands, hold_weapon, super::free_hands::free_hands.in_set(FreeHandsPlaced), super::magazine::weapon_parts, super::pipboy::place_device)
                     .chain()
                     .after(super::stereo::HeadPlaced)
                     .after(crate::nif_mirror::MirrorSystems)
@@ -52,6 +54,10 @@ impl Plugin for VrInputPlugin {
             );
     }
 }
+
+/// The game's hands placed at the controllers (vr/free_hands.rs), for the finger curls.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FreeHandsPlaced;
 
 /// The actions and their spaces.
 #[derive(Resource)]
@@ -385,6 +391,7 @@ fn feed_gamepad(
     mut connections: MessageWriter<GamepadConnectionEvent>,
     time: Res<Time<Real>>,
     (comfort, body, wrist, laser, hands): (Res<super::comfort::VrComfort>, Res<super::body::VrBody>, Res<super::pipboy::VrPipBoy>, Res<super::laser::VrLaser>, Res<super::hands::VrHands>),
+    (reload, hand_hud, mut x_activates): (Res<super::magazine::VrReload>, Res<super::hand_hud::HandHud>, Local<Option<bool>>),
     mut pad: Local<PadState>,
     mut y_press: Local<YPress>,
 ) {
@@ -442,9 +449,13 @@ fn feed_gamepad(
         if b.0 == GamepadButton::RightThumb && (wrist.right_at_wrist || hands.holster.at) && !menus {
             b.1 = 0.0;
         }
-        // The manual reload's magazine went in (vr/hands.rs): the game's Reload.
-        if b.0 == GamepadButton::West && hands.press_reload && !menus {
-            b.1 = 1.0;
+        // The left hand holds ammunition: X changes its type, not the game's Reload; A that
+        // works the weapon (vr/magazine.rs) is not the game's Activate.
+        if b.0 == GamepadButton::West && reload.take_x && !menus {
+            b.1 = 0.0;
+        }
+        if b.0 == GamepadButton::South && reload.take_a && !menus {
+            b.1 = 0.0;
         }
         // Melee weapons and fists swing with the hand, not the trigger; the guard blocks.
         if b.0 == GamepadButton::RightTrigger2 && !menus && hands.trigger_held_back {
@@ -452,10 +463,27 @@ fn feed_gamepad(
         }
         if b.0 == GamepadButton::LeftTrigger2 && !menus && hands.hold_block {
             b.1 = 1.0;
-        } else if b.0 == GamepadButton::LeftTrigger2 && !menus && hands.left_trigger_taken {
+        } else if b.0 == GamepadButton::LeftTrigger2 && !menus && reload.left_trigger_taken {
             // The manual reload's trigger aims down no sights [observed: rig 2026-12-16,
             // each pull at the well and the pouch raised the iron sights].
             b.1 = 0.0;
+        }
+    }
+    // The prompt at the left hand: its X activates (Reborn's `VrActionFilter`), decided when
+    // the press starts and kept until it is let go.
+    let x_down = buttons.iter().any(|(b, v)| *b == GamepadButton::West && *v > 0.5);
+    *x_activates = match (x_down, *x_activates) {
+        (false, _) => None,
+        (true, None) => Some(hand_hud.prompt_left && !menus),
+        (true, kept) => kept,
+    };
+    if *x_activates == Some(true) {
+        for b in buttons.iter_mut() {
+            match b.0 {
+                GamepadButton::West => b.1 = 0.0,
+                GamepadButton::South => b.1 = 1.0,
+                _ => {}
+            }
         }
     }
     for (axis, value) in axes {
@@ -553,9 +581,11 @@ fn pad_buttons(vr: &VrInput, menus: bool, y: YOut) -> [(GamepadButton, f32); 16]
     let (rb, lb, east, north, right_thumb, start, select) = if menus {
         (grip_r, grip_l, vr.b, y.menu_y, vr.click_r, vr.menu, false)
     } else {
-        // RB is V.A.T.S., Y Jump, B the Pip-Boy, RS Grab, Back Wait, Start the pause menu;
-        // LB (Toggle POV) is left alone.
-        (vr.click_r, false, vr.menu, vr.b, grip_r, y.pause, y.wait)
+        // RB is V.A.T.S., Y Jump, B the Pip-Boy, Back Wait, Start the pause menu; LB (Toggle
+        // POV) is left alone. The grips hold in the hands themselves (nvf_play `hand_grab`),
+        // not by the game's Grab (RS) [observed: Reborn's vr_physics_grab.h, "a press of a
+        // free hand's grip holds the object the hand touches"].
+        (vr.click_r, false, vr.menu, vr.b, false, y.pause, y.wait)
     };
     [
         (GamepadButton::DPadUp, bf(dpad[0])),
@@ -732,12 +762,13 @@ fn place_hands(
     mut aim: ResMut<nvf_play::HandAim>,
     mut held: ResMut<RightHandHolds>,
     pointing: Res<super::laser::VrLaser>,
+    free: Res<super::free_hands::FreeHands>,
     mut marks: Query<(&HandMark, &mut Transform, &mut Visibility), Without<Laser>>,
     mut lasers: Query<(&mut Transform, &mut Visibility), (With<Laser>, Without<HandMark>)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut made: Local<bool>,
-    (time, mut free_for): (Res<Time<Real>>, Local<[f32; 2]>),
+    (time, mut free_for, wheel, wrist, hands_state): (Res<Time<Real>>, Local<[f32; 2]>, Option<Res<nvf_play::weapon_wheel::HandWheel>>, Res<super::pipboy::VrPipBoy>, Res<super::hands::VrHands>),
 ) {
     let upm = super::UNITS_PER_METER;
     if !*made {
@@ -780,8 +811,11 @@ fn place_hands(
     let hands = [vr.hand_l, hand_r];
     let holding = control.as_ref().is_some_and(|c| c.weapon_out) && play.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing);
     for (m, mut t, mut v) in &mut marks {
-        // The right hand's mark gives way to the weapon held in it (`hold_weapon`).
-        match hands[m.0].filter(|_| state.tracking && !(m.0 == 1 && holding)) {
+        // The marks stand in only where the game draws no hands of its own: none while its
+        // first-person body is drawn (vr/free_hands.rs, last frame's), whether its hands are
+        // at the controllers, on the weapon or at the Pip-Boy; the right one gives way to the
+        // weapon held in it (`hold_weapon`).
+        match hands[m.0].filter(|_| state.tracking && !(m.0 == 1 && holding) && !free.body_drawn) {
             Some(h) => {
                 *t = world_of(&h);
                 *v = Visibility::Visible;
@@ -816,6 +850,21 @@ fn place_hands(
     aim.at_chest = playing && state.tracking && vr.palm_r.or(vr.hand_r).is_some_and(|p| at_chest(&state.head, p.translation));
     // The grab picks and holds along the right hand (nvf_play `grab`, `HandAim::reach`).
     aim.reach = right.map(|t| (nvf_play::space::to_game(t.translation), nvf_play::space::to_game(t.rotation * Vec3::NEG_Z)));
+    // The hands hold what they touch (nvf_play `hand_grab`, Reborn's physics grab): each at its
+    // palm, free when it holds nothing else: the right one without the weapon drawn, nor at the
+    // wrist's light or the holster; the left one not on the weapon nor holding an aid item.
+    let aid_in_left = wheel.as_ref().is_some_and(|w| w.in_hand.is_some());
+    let frees = [!held.1.holding && !aid_in_left, !weapon_out && !wrist.right_at_wrist && !hands_state.holster.at];
+    let grips = [vr.grip_l > 0.6, vr.grip_r > 0.6];
+    for i in 0..2 {
+        let palm = if i == 0 { vr.palm_l.or(vr.hand_l) } else { vr.palm_r.or(vr.hand_r) };
+        aim.hands[i] = palm.filter(|_| state.tracking && playing).map(|p| {
+            let w = world_of(&p);
+            let c = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+            let g = c * w.rotation * c.inverse();
+            nvf_play::hand_grab::HandInput { at: nvf_play::space::to_game(w.translation), rot: [g.x, g.y, g.z, g.w], grip: grips[i], free: frees[i], chest: at_chest(&state.head, p.translation) }
+        });
+    }
     // The activation pick goes along both hands (nvf_play `activate::choose_hand`).
     aim.reach_left = held.1.left.map(|t| (nvf_play::space::to_game(t.translation), nvf_play::space::to_game(t.rotation * Vec3::NEG_Z)));
     aim.line = right.filter(|_| weapon_out).map(|t| {
@@ -905,9 +954,9 @@ fn hold_weapon(
     pip: Option<Res<nvf_play::pipboy::PipBoy>>,
 ) {
     held.1.well = None;
-    // While the Pip-Boy is up the arms hold it, not the gun: the rig stays as the game raised
-    // it (vr/pipboy.rs floats it) [observed: rig 2026-12-16, the rig moved to the right hand
-    // carried the Pip-Boy off to the side].
+    // While the Pip-Boy is up the arms hold it, not the gun: both are free hands at their
+    // controllers (vr/free_hands.rs), the Pip-Boy on the left wrist [observed: rig 2026-12-16,
+    // the rig moved to the right hand by the gun's hold carried the Pip-Boy off to the side].
     let pip_up = pip.is_some_and(|p| p.phase != nvf_play::pipboy::Phase::Down);
     let Some(hand) = held.0.filter(|_| !pip_up) else {
         aim.muzzle = None;
@@ -1073,7 +1122,7 @@ mod tests {
         assert_eq!(play(&|v| v.b = true), [North], "B jumps (the pad's Y)");
         assert_eq!(play(&|v| v.x = true), [West], "X readies and reloads");
         assert_eq!(play(&|v| v.click_r = true), [RightTrigger], "the right stick's click is V.A.T.S. (RB)");
-        assert_eq!(play(&|v| v.grip_r = 1.0), [RightThumb], "the right grip grabs (RS)");
+        assert_eq!(play(&|v| v.grip_r = 1.0), [], "the right grip holds in the hand, not the game's Grab (RS)");
         assert_eq!(play(&|v| v.grip_l = 1.0), [], "the left grip is not Toggle POV (LB)");
         assert_eq!(play(&|v| v.menu = true), [East], "the menu button opens the Pip-Boy (B)");
         assert_eq!(play(&|v| v.dpad = [false, true, false, false]), [DPadDown], "the Frame's D-pad is the hotkeys'");

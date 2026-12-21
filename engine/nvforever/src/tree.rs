@@ -25,6 +25,14 @@ pub type BillboardMaterial = ExtendedMaterial<StandardMaterial, TreeBillboards>;
 
 const SHADER: &str = "embedded://nvforever/tree.wesl";
 
+/// Leaf cards face the eye's position instead of lying in the view's plane (VR, vr/mod.rs):
+/// in a headset the view's axes turn and roll with the head, and the cards with them. Facing
+/// the position, they turn only as the eye moves around the tree, as a thing standing in
+/// the world does, and do not roll [observed: the user's FNVVR fork, vr_tree_leaves.h,
+/// vr_tree_leaves_rules.cpp `vrLeafCardAxesFacing`]. Read when a tree's leaf material is
+/// made (`WindParams::motion` x, tree.wesl).
+pub static LEAVES_FACE_EYE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Wind direction in game space (degrees from +x towards +y): where the wind blows to.
 /// The records give none [observed: WTHR DATA has a wind speed but no direction], so it
 /// is fixed: 120°, north-north-west (330° clockwise from north), where the original's
@@ -37,7 +45,8 @@ const WIND_DIRECTION_DEG: f32 = 120.0;
 pub struct WindParams {
     /// xyz: wind direction (Bevy world space, horizontal, unit); w: strength 0-1.
     pub wind: Vec4,
-    /// x: unused (time comes from the view globals); y: rock angular speed; z: rustle
+    /// x: leaf cards face the eye's position (1, [`LEAVES_FACE_EYE`]) or lie in the view's
+    /// plane (0; time comes from the view globals); y: rock angular speed; z: rustle
     /// angular speed (rad/s); w: tree height in the mesh's own units.
     pub motion: Vec4,
     /// Wind before the most recent change, used only on that rendered frame.
@@ -550,7 +559,13 @@ fn build(
                 reflectance: 0.1,
                 ..default()
             },
-            extension: LeafCards { wind: WindParams { crown, ..wind } },
+            extension: LeafCards {
+                wind: WindParams {
+                    crown,
+                    motion: Vec4::new(if LEAVES_FACE_EYE.load(std::sync::atomic::Ordering::Relaxed) { 1.0 } else { 0.0 }, wind.motion.y, wind.motion.z, wind.motion.w),
+                    ..wind
+                },
+            },
         });
         parts.push(TreePart { mesh: orders[0].clone(), material: PartMaterial::Leaves(mat), aabb, leaf_orders: Some(Arc::new(orders)) });
     }

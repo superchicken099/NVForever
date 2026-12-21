@@ -124,6 +124,11 @@ impl PhysWorld {
                 if self.grip.as_ref().is_some_and(|g| self.grip_handle(g.on, g.body) == Some(h)) {
                     self.grip = None;
                 }
+                for i in 0..2 {
+                    if self.hand_handles()[i] == Some(h) {
+                        self.hand_grips[i] = None;
+                    }
+                }
                 let b = &mut self.w.bodies[h];
                 b.set_body_type(RigidBodyType::Fixed, false);
                 b.set_enabled(true);
@@ -150,6 +155,11 @@ impl PhysWorld {
         for id in ragdolls {
             if self.ragdoll_held(id) {
                 self.grip = None;
+                for g in self.hand_grips.iter_mut() {
+                    if g.as_ref().is_some_and(|g| g.grip.on == crate::GripOn::Ragdoll(id)) {
+                        *g = None;
+                    }
+                }
             }
             self.set_ragdoll_at_rest(id);
         }

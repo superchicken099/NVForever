@@ -14,12 +14,8 @@
 //!   `weapon_wheel`) where the right hand is; moving the hand towards a slice picks it (15 cm
 //!   is the wheel's full reach) and letting the stick go uses it. Letting go with nothing
 //!   picked uses nothing. The stick does not turn meanwhile (vr/input.rs `follow_head`).
-//! - **Manual reload** (the VR tab's row, on by default as Reborn's): the left trigger at the
-//!   gun's magazine well takes the magazine out, the left trigger behind the left shoulder
-//!   takes a new one (the left hand holds it), and bringing it to the well reloads (the
-//!   game's Reload). X still reloads at once. [design: the game's own reload plays; the
-//!   magazine in the hand is a plain block, the well's place a measure of the hands, not
-//!   the model (vr/input.rs `hold_weapon`); Reborn draws the weapon's own magazine part.]
+//! - **Manual reload** (the VR tab's row, on by default as Reborn's): vr/reload.rs and
+//!   vr/magazine.rs, with the weapon's own parts.
 //! - **Melee**: with a melee weapon or fists drawn the hand swings: the right hand moving
 //!   at 2 m/s or more (Reborn's `vrMeleeHitSpeed`) attacks, at most 3 times a second
 //!   (`vrMeleeHitsPerSecond`); with fists either hand punches. The trigger does not attack
@@ -32,8 +28,10 @@
 //!   more throws at once, along the fastest the hand moved in the last 0.15 s over 0.05 s
 //!   spans, at the hand's speed's share of the game's throw, full at 6 m/s (Reborn's
 //!   `VrThrowConfig`, `vrComputeThrowShare`; nvf_play `HandAim::throw`). Let go slower, it
-//!   stays in the hand. Mines keep the game's own press. [design: Reborn also arms grenades
-//!   by their pins, fuses and buttons with the left hand; not here.]
+//!   stays in the hand. A mine leaves at a press of the trigger instead, as fast as the hand
+//!   moved over the last 0.05 s however slowly, along that motion, or straight ahead of the
+//!   hand (level) when it moves slower than 0.3 m/s (Reborn's `vrThrowIsPlaced`,
+//!   `placeDirectionSpeed`). The left hand arms them first (vr/throw_arm.rs).
 //! - **Aid by hand**: an aid item chosen on the quick wheel is held in the left hand (nvf_play
 //!   `weapon_wheel::HandWheel::in_hand`) and used where its kind is used (vr/aid.rs: food and
 //!   chems at the mouth, a Stimpak against the body or the right arm, a magazine read in
@@ -82,14 +80,6 @@ pub fn at_holster(head: &Transform, hand: Vec3, kind: Holster) -> bool {
     }
 }
 
-/// The left hand (stage, metres) at the magazine pouch behind the left shoulder: the back
-/// holster's mirror [observed: vr_holster.h, "the mirror of the magazine pouch"].
-pub fn at_pouch(head: &Transform, hand: Vec3) -> bool {
-    let Some((forward, right)) = heading(head) else { return false };
-    let o = hand - head.translation;
-    -o.dot(forward) >= 0.05 && o.dot(right) <= 0.05 && -o.y <= 0.35 && o.length() <= 0.60
-}
-
 /// What a press at the holster does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HolsterEvent {
@@ -122,34 +112,8 @@ impl HolsterHand {
     }
 }
 
-/// The manual reload's steps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Reload {
-    #[default]
-    Loaded,
-    /// The magazine is out.
-    Out,
-    /// A new magazine in the left hand.
-    Holding,
-}
-
-/// Reach from the well for the left hand to take the magazine out or put one in, metres.
-pub const WELL_REACH: f32 = 0.12;
 /// The wheel's full reach of the hand, metres.
 pub const WHEEL_REACH: f32 = 0.15;
-
-impl Reload {
-    /// One frame: the left trigger's press, the hand at the well and at the pouch. Returns the
-    /// next step and whether the game should reload now.
-    pub fn step(self, pressed: bool, at_well: bool, at_pouch: bool) -> (Reload, bool) {
-        match self {
-            Reload::Loaded if pressed && at_well => (Reload::Out, false),
-            Reload::Out if pressed && at_pouch => (Reload::Holding, false),
-            Reload::Holding if at_well => (Reload::Loaded, true),
-            s => (s, false),
-        }
-    }
-}
 
 /// The hand moving this fast swings a melee weapon, m/s.
 pub const SWING_SPEED: f32 = 2.0;
@@ -194,6 +158,17 @@ pub fn mouth(head: &Transform) -> Vec3 {
 
 /// The fastest velocity over `window` seconds among `samples` (time, position) taken within
 /// `lookback` of the last one.
+/// The slowest hand whose motion gives a placed mine its direction, m/s (Reborn's
+/// `VrThrowConfig::placeDirectionSpeed`).
+pub const PLACE_DIRECTION_SPEED: f32 = 0.3;
+
+/// The hand's velocity over the last `window` seconds (Reborn's `m_tracker.velocity`).
+pub fn hand_velocity(samples: &[(f32, Vec3)], window: f32) -> Option<Vec3> {
+    let &(t1, p1) = samples.last()?;
+    let &(t0, p0) = samples.iter().rev().find(|(t0, _)| t1 - t0 >= window)?;
+    Some((p1 - p0) / (t1 - t0))
+}
+
 pub fn peak_velocity(samples: &[(f32, Vec3)], lookback: f32, window: f32) -> Option<Vec3> {
     let &(end, _) = samples.last()?;
     let mut best: Option<Vec3> = None;
@@ -215,19 +190,10 @@ pub fn peak_velocity(samples: &[(f32, Vec3)], lookback: f32, window: f32) -> Opt
 #[derive(Resource, Default)]
 pub struct VrHands {
     pub holster: HolsterHand,
-    pub reload: Reload,
-    /// Tap the game's Reload this frame (vr/input.rs `feed_gamepad`, the pad's X).
-    pub press_reload: bool,
-    /// The left trigger is the reload's (pulled at the well or the pouch, or while a reload
-    /// is under way) until let go: not the game's aim.
-    pub left_trigger_taken: bool,
-    reload_tap: f32,
-    trigger_was: bool,
     /// The wheel's centre (stage, metres) and the head's right there, while held.
-    wheel_at: Option<(Vec3, Vec3)>,
-    magazine: Option<Entity>,
+    pub wheel_at: Option<(Vec3, Vec3)>,
     item: Option<Entity>,
-    said: [bool; 16],
+    said: [bool; 24],
     /// Attack this frame (a swing or a punch), and block while held.
     pub press_attack: bool,
     pub hold_block: bool,
@@ -243,11 +209,10 @@ pub struct VrHands {
     /// The charge drawn beside the hand (vr/charge_ring.rs): how full, 0 to 1, and whether
     /// the next swing is a power attack; none while nothing charges.
     pub charge_fill: Option<(f32, bool)>,
-    /// The weapon in the hand has its own magazine part, which the left hand takes
-    /// (vr/magazine.rs): no block is drawn.
-    pub own_magazine: bool,
     /// The blades' places last frame (stage, metres: the hand end and the tip), left and right.
     blade_last: [Option<(Vec3, Vec3)>; 2],
+    /// The bare fists' knuckles last frame (stage), left and right.
+    bare_last: [Option<(Vec3, Vec3)>; 2],
     since_swing: f32,
     fast: [u8; 2],
     last: [Option<Vec3>; 2],
@@ -255,24 +220,24 @@ pub struct VrHands {
     samples: Vec<(f32, Vec3)>,
     clock: f32,
     trigger_r_was: bool,
+    trigger_r_pressed_was: bool,
     throw: Option<(Vec3, f32)>,
     aid: super::aid::UseClock,
 }
 
-fn say(said: &mut [bool; 16], i: usize, text: &str) {
+fn say(said: &mut [bool; 24], i: usize, text: &str) {
     if !said[i] {
         said[i] = true;
         info!("VR: {text}");
     }
 }
 
-/// Before the pad is fed: the holsters, the quick wheel and the manual reload.
+/// Before the pad is fed: the holsters, the quick wheel, the swings, throws and aid.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn hands(
     mut hands: ResMut<VrHands>,
     vr: Res<VrInput>,
     state: Res<VrState>,
-    comfort: Res<super::comfort::VrComfort>,
     held: Res<super::input::RightHandHolds>,
     (body, mut control, mut wheel): (
         Option<Res<crate::player_body::PlayerBody>>,
@@ -289,6 +254,8 @@ pub fn hands(
     (mut meshes, mut materials, mut marks): (ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>, Query<(&mut Transform, &mut Visibility)>),
     time: Res<Time<Real>>,
     mut aim: ResMut<nvf_play::HandAim>,
+    mut kept: ResMut<super::weapon_drawn::WeaponDrawn>,
+    mut armed: ResMut<super::throw_arm::ThrowArm>,
 ) {
     let h = &mut *hands;
     let dt = time.delta_secs();
@@ -310,12 +277,14 @@ pub fn hands(
             if let Some(c) = control.as_deref_mut() {
                 c.weapon_out = false;
             }
+            kept.by_hand = true;
             say(&mut h.said, 0, "the right hand put the weapon in its holster");
         }
         HolsterEvent::Drawn => {
             if let Some(c) = control.as_deref_mut() {
                 c.weapon_out = true;
             }
+            kept.by_hand = false;
             say(&mut h.said, 1, "the right hand drew the weapon from its holster");
         }
         HolsterEvent::Entered | HolsterEvent::None => {}
@@ -339,49 +308,8 @@ pub fn hands(
             }
         }
     }
-    // Manual reload.
-    let trigger = if h.trigger_was { vr.trigger_l > 0.4 } else { vr.trigger_l > 0.55 };
-    let pressed = trigger && !h.trigger_was;
-    h.trigger_was = trigger;
-    let well = held.1.well.filter(|_| comfort.manual_reload && drawn);
-    let left_world = left.map(|l| state.to_world(&l));
+    // The manual reload is vr/magazine.rs `reload_hands` (vr/reload.rs).
     let upm = super::UNITS_PER_METER;
-    let at_well = matches!((well, left_world), (Some(w), Some(l)) if w.distance(l.translation) <= WELL_REACH * upm);
-    let at_pouch = left.is_some_and(|l| at_pouch(&head, l.translation));
-    let before = h.reload;
-    if pressed {
-        h.left_trigger_taken = well.is_some() && (at_well || at_pouch || before != Reload::Loaded);
-    } else if !trigger {
-        h.left_trigger_taken = false;
-    }
-    let (next, reload) = if well.is_some() { h.reload.step(pressed, at_well, at_pouch) } else { (Reload::Loaded, false) };
-    h.reload = next;
-    if before != next {
-        match next {
-            Reload::Out => say(&mut h.said, 3, "the left hand took the magazine out"),
-            Reload::Holding => say(&mut h.said, 4, "the left hand took a new magazine from behind the shoulder"),
-            Reload::Loaded if reload => say(&mut h.said, 5, "the new magazine went in: the weapon reloads"),
-            Reload::Loaded => {}
-        }
-    }
-    h.reload_tap = if reload { 0.1 } else { h.reload_tap - dt };
-    h.press_reload = h.reload_tap > 0.0;
-    // The magazine in the left hand while it holds one.
-    let entity = *h.magazine.get_or_insert_with(|| {
-        let mesh = meshes.add(Cuboid::new(0.03 * upm, 0.12 * upm, 0.06 * upm));
-        let mat = materials.add(StandardMaterial { base_color: Color::srgb(0.22, 0.22, 0.2), perceptual_roughness: 0.6, metallic: 0.7, ..default() });
-        let layer = bevy::camera::visibility::RenderLayers::layer(super::stereo::HUD_LAYER);
-        commands.spawn((Name::new("VR magazine"), Mesh3d(mesh), MeshMaterial3d(mat), Transform::default(), Visibility::Hidden, layer, bevy::light::NotShadowCaster)).id()
-    });
-    if let Ok((mut t, mut v)) = marks.get_mut(entity) {
-        match left_world.filter(|_| h.reload == Reload::Holding && !h.own_magazine) {
-            Some(l) => {
-                *t = l;
-                *v = Visibility::Visible;
-            }
-            None => *v = Visibility::Hidden,
-        }
-    }
     // The hands' motion (stage space: the stick's turns move the world, not the stage).
     h.clock += dt;
     let speeds = [left, right].map(|p| p.map(|p| p.translation));
@@ -401,7 +329,8 @@ pub fn hands(
     // Melee and fists: the hand swings.
     let melee = drawn && matches!(prefix, "1hm" | "2hm" | "h2h") && playing;
     let fists = prefix == "h2h";
-    let throwable = drawn && prefix == "1gt" && playing;
+    let placed = drawn && matches!(prefix, "1md" | "1lm") && playing;
+    let throwable = drawn && (prefix == "1gt" || placed) && playing;
     // An automatic melee weapon (the chainsaw, the thermic lance) keeps the trigger: its
     // blows land where the blade is (nvf_play `hand_melee`).
     let automatic = melee && aim.melee_auto;
@@ -426,6 +355,29 @@ pub fn hands(
         h.blade_last[i] = seg;
     }
     aim.blades = blades;
+    // Bare fists (FNVVR Reborn's `VrBareHand`): the left one while the right hand holds a gun
+    // or a thrown weapon (not while it supports a two-handed one), either one holstered.
+    // Their touches take the Fists' blow (nvf_play `combat::melee`).
+    let bare_hand = |i: usize| playing && !fists && !matches!(prefix, "1hm" | "2hm") && (!drawn || (i == 0 && !held.1.holding));
+    let mut bare = [None, None];
+    for (i, pose) in [left, right].into_iter().enumerate() {
+        let seg = pose.filter(|_| bare_hand(i)).map(|p| {
+            let f = p.rotation * Vec3::NEG_Z;
+            let (from, to) = blade_reach("h2h");
+            (p.translation + f * from, p.translation + f * to)
+        });
+        if let (Some(now), Some(before)) = (seg, h.bare_last[i]) {
+            if dt > 0.0 {
+                let w = |p: Vec3| nvf_play::space::to_game(state.to_world(&Transform::from_translation(p)).translation);
+                bare[i] = Some(nvf_play::hand_melee::BladeSweep { from: [w(before.0), w(before.1)], to: [w(now.0), w(now.1)], speed: (now.1 - before.1).length() / dt, fist: true });
+            }
+        }
+        h.bare_last[i] = seg;
+    }
+    aim.bare = bare;
+    if bare.iter().flatten().any(|b| b.speed >= nvf_play::hand_melee::HIT_SPEED) {
+        say(&mut h.said, 17, "a bare fist strikes as the unarmed attack");
+    }
     if blades.iter().flatten().any(|b| b.speed >= nvf_play::hand_melee::HIT_SPEED) {
         say(&mut h.said, 13, if fists { "the fists' knuckles hit what they touch" } else { "the blade hits what it touches" });
     }
@@ -482,9 +434,30 @@ pub fn hands(
         h.charging = false;
     }
     h.charge_fill = h.charging.then(|| ((h.charge / power_hold.max(1e-3)).min(1.0), h.charge > power_hold));
-    if released && throwable && right.is_some() {
+    armed.thrown = false;
+    aim.throw_max = None;
+    let pressed = trigger_r && !h.trigger_r_pressed_was;
+    h.trigger_r_pressed_was = trigger_r;
+    if placed {
+        if pressed && right.is_some() && !armed.armed {
+            say(&mut h.said, 18, "the trigger pressed with the mine not armed: kept in the hand (the left hand arms it)");
+        } else if let (true, Some(r)) = (pressed, right) {
+            let v = hand_velocity(&h.samples, THROW_WINDOW).unwrap_or(Vec3::ZERO);
+            let speed = v.length();
+            let level = Vec3::new((r.rotation * Vec3::NEG_Z).x, 0.0, (r.rotation * Vec3::NEG_Z).z).try_normalize().unwrap_or(Vec3::NEG_Z);
+            let dir = if speed >= PLACE_DIRECTION_SPEED { v / speed } else { level };
+            armed.thrown = true;
+            h.throw = Some((dir, 0.3));
+            aim.throw = Some(1.0);
+            aim.throw_max = Some(speed * upm);
+            say(&mut h.said, 19, "the trigger pressed with a mine: placed as fast as the hand moved");
+        }
+    } else if released && throwable && right.is_some() && !armed.armed {
+        say(&mut h.said, 18, "the trigger let go with the grenade not armed: kept in the hand (the left hand arms it)");
+    } else if released && throwable && right.is_some() {
         match peak_velocity(&h.samples, THROW_LOOKBACK, THROW_WINDOW).filter(|v| v.length() >= THROW_SPEED) {
             Some(v) => {
+                armed.thrown = true;
                 h.throw = Some((v.normalize(), 0.3));
                 aim.throw = Some(throw_share(v.length()));
                 say(&mut h.said, 8, "the trigger let go as the hand threw: thrown along its motion");
@@ -578,8 +551,6 @@ mod tests {
         assert!(!at_holster(&h, Vec3::new(0.25, 1.5, 0.0), Holster::Hip), "too high");
         assert!(at_holster(&h, Vec3::new(0.15, 1.6, 0.2), Holster::Back));
         assert!(!at_holster(&h, Vec3::new(0.15, 1.6, -0.2), Holster::Back), "in front");
-        assert!(at_pouch(&h, Vec3::new(-0.15, 1.6, 0.2)));
-        assert!(!at_pouch(&h, Vec3::new(0.15, 1.6, 0.2)), "the right shoulder");
         assert!(!at_holster(&h, Vec3::new(0.25, 0.9, 0.0), Holster::None));
     }
 
@@ -620,17 +591,4 @@ mod tests {
         assert_eq!(throw_share(9.0), 1.0);
     }
 
-    #[test]
-    fn the_magazine_comes_out_a_new_one_comes_from_the_pouch_and_goes_in() {
-        let r = Reload::Loaded;
-        assert_eq!(r.step(true, false, false), (Reload::Loaded, false), "away from the well");
-        let (r, _) = r.step(true, true, false);
-        assert_eq!(r, Reload::Out);
-        assert_eq!(r.step(false, true, false), (Reload::Out, false));
-        assert_eq!(r.step(true, false, false), (Reload::Out, false), "not at the pouch");
-        let (r, _) = r.step(true, false, true);
-        assert_eq!(r, Reload::Holding);
-        assert_eq!(r.step(false, false, false), (Reload::Holding, false));
-        assert_eq!(r.step(false, true, false), (Reload::Loaded, true));
-    }
 }

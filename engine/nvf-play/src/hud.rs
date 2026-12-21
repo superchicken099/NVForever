@@ -909,6 +909,15 @@ fn place_name(
 #[derive(Component)]
 struct ApPiece;
 
+/// VR with the HUD split between the head and the hand (nvforever `vr/hand_hud.rs`): the
+/// top right corner's meters go in a column where the head panel brings the corners, and the
+/// sneak and breath meters just below the middle (FNVVR Reborn's `VrHudMeters`;
+/// `crate::tiles::vanilla::write_meters_column`).
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq)]
+pub struct HeadHudMeters {
+    pub on: bool,
+}
+
 /// VR (nvforever `vr/hand_hud.rs`, as FNVVR Reborn splits its HUD): where the HUD's groups
 /// were drawn last frame, in the interface image's pixels (top left origin), for the hand to
 /// show them. Measured only while the resource exists.
@@ -920,6 +929,9 @@ pub struct HudPlaces {
     pub action: Option<Rect>,
     /// The prompt under the crosshair: what its texts cover.
     pub prompt: Option<Rect>,
+    /// The weapon wheel's square while it is open (`weapon_wheel::draw`): VR shows it at the
+    /// right hand (FNVVR Reborn's quick wheel).
+    pub wheel: Option<Rect>,
 }
 
 fn node_rect(node: &bevy::ui::ComputedNode, at: &bevy::ui::UiGlobalTransform) -> Option<Rect> {
@@ -941,6 +953,7 @@ fn measure_places(
     hp: Query<(&bevy::ui::ComputedNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility), With<HpPiece>>,
     ap: Query<(&bevy::ui::ComputedNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility), With<ApPiece>>,
     prompt: Query<Entity, With<crate::tiles::vanilla::PromptTexts>>,
+    wheel: Query<(&bevy::ui::ComputedNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility), With<crate::weapon_wheel::draw::WheelRoot>>,
     children: Query<&Children>,
     nodes: Query<(&bevy::ui::ComputedNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>,
 ) {
@@ -957,7 +970,14 @@ fn measure_places(
             }
         }
     }
-    let next = HudPlaces { health, action, prompt: text };
+    // The wheel's square in its full-view root: [`crate::weapon_wheel::draw::SIZE`] interface
+    // units (of 960 high), raised above the middle.
+    let wheel = wheel.iter().filter(|(_, _, v)| v.get()).find_map(|(n, t, _)| {
+        let size = n.size();
+        let unit = size.y / 960.0;
+        (unit > 0.0).then(|| Rect::from_center_size(t.translation - Vec2::new(0.0, crate::weapon_wheel::draw::RAISE * unit), Vec2::splat(crate::weapon_wheel::draw::SIZE * unit)))
+    });
+    let next = HudPlaces { health, action, prompt: text, wheel };
     if *places != next {
         *places = next;
     }

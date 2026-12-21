@@ -82,6 +82,10 @@ pub const MESSAGES: &[(u32, &str)] = &[
     (0x000A_BF9B, "For more information, hold the Y button and select Help."),
     // CGTutorialFireWeapon2
     (0x000A_BF9D, "To aim, pull the left trigger. Bring your left hand to the weapon and hold the left grip to hold it with both hands."),
+    // VCGTutorialGrab, VCGTutorialGrabSuccess, VCGTutorialGrab2 (Doc Mitchell's garden)
+    (0x0010_4C20, "To grab the Brahmin skull, reach for it or point at it with a free hand and hold that hand's grip. Your right hand is free once your weapon is holstered."),
+    (0x0010_4C21, "Good! Now let go of the grip to drop the skull."),
+    (0x0016_740F, "To grab an object, reach for it or point at it with a free hand and hold that hand's grip."),
 ];
 
 /// Give the messages their VR text in a VR run ([`set_run`]); the game's text otherwise.

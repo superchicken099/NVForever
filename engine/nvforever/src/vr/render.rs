@@ -35,6 +35,13 @@ pub struct XrFrameInfo {
     /// The quads that show the panel's image this frame (all of it, or parts of it: the HUD
     /// on the hand, hand_hud.rs), drawn in this order over the world.
     pub quads: Vec<PanelQuad>,
+    /// Behind a loading screen: the eyes' world is left out of the frame, the runtime shows
+    /// the panel alone on black (stereo.rs `place_panel`; Reborn's "the main menu and the
+    /// loading screens have no 3D scene", vr_stereo_renderer.h). Neither the place being
+    /// left nor the one being loaded is seen, and a frame the loading holds back cannot
+    /// carry a picture of the world along with the head: the runtime keeps the panel, a
+    /// layer of the room, where it stands.
+    pub world_hidden: bool,
 }
 
 /// A quad layer showing the panel image or a part of it.
@@ -180,9 +187,11 @@ pub fn end_frame(info: Option<Res<XrFrameInfo>>, shared: Option<Res<XrShared>>) 
                         .size(xr::Extent2Df { width: q.size.x, height: q.size.y })
                 })
                 .collect();
-            let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = vec![&layer];
+            let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = if info.world_hidden { Vec::new() } else { vec![&layer] };
             layers.extend(quads.iter().map(|q| &**q));
             parts.stream.end(time, blend, &layers)
+        } else if info.world_hidden {
+            parts.stream.end(time, blend, &[])
         } else {
             parts.stream.end(time, blend, &[&layer])
         }

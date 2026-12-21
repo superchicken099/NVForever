@@ -34,14 +34,19 @@ pub mod hand_hud;
 pub mod hands;
 pub mod input;
 pub mod fingers;
+pub mod free_hands;
 pub mod laser;
 pub mod limb_hold;
+pub mod manhandle;
 pub mod magazine;
 pub mod pipboy;
+pub mod reload;
 pub mod pipboy_touch;
 pub mod render;
 pub mod slot_lever;
 pub mod stereo;
+pub mod throw_arm;
+pub mod weapon_drawn;
 pub mod xr;
 
 use std::sync::OnceLock;
@@ -73,6 +78,10 @@ pub fn init_before_renderer(app: &mut App) -> bool {
     match xr::boot(app) {
         Ok(boot) => {
             app.insert_resource(boot);
+            // Leaf cards face each eye's position, not the head's roll (tree.rs).
+            crate::tree::LEAVES_FACE_EYE.store(true, std::sync::atomic::Ordering::Relaxed);
+            // The weapon is drawn and holstered at once (vr/weapon_drawn.rs).
+            crate::player_body::INSTANT_EQUIP.store(true, std::sync::atomic::Ordering::Relaxed);
             true
         }
         Err(why) => {
@@ -106,6 +115,12 @@ pub struct VrState {
     /// Sum of waits, frames, sum of the rest, last wait's end.
     pub timing: (f64, u32, f64, Option<std::time::Instant>),
     pub sched_ms: f64,
+    /// The tilt an animation that drives the view (the opening's wake-up in bed) gives the
+    /// head, eased in and out (stereo.rs `take_game_eye`); the identity otherwise.
+    pub tilt: Quat,
+    /// The character creator's portrait camera (the game's, Bevy space) while it shows the
+    /// face, and the head (stage) when it began (stereo.rs `take_game_eye`).
+    pub portrait: Option<(Transform, Transform)>,
     /// How far the view is raised over the game's eye this frame, game units (vr/body.rs:
     /// the game's sneak drop undone under a real crouch).
     pub raise: f32,
@@ -115,6 +130,13 @@ impl VrState {
     /// The point the head's offset is taken from: the game's eye, raised (vr/body.rs).
     pub fn eye_base(&self) -> Vec3 {
         self.game_eye + nvf_play::space::to_bevy([0.0, 0.0, self.raise])
+    }
+
+    /// A point in the world (Bevy space, game units) in the stage (metres): [`Self::to_world`]
+    /// undone.
+    pub fn to_stage(&self, world: Vec3) -> Vec3 {
+        let yaw = Quat::from_rotation_y(self.yaw_base);
+        self.center.unwrap_or(Vec3::ZERO) + yaw.inverse() * ((world - self.eye_base()) / UNITS_PER_METER)
     }
 
     /// A pose in the stage (metres) in the world (Bevy space, game units).
@@ -127,6 +149,21 @@ impl VrState {
 
 #[derive(Default)]
 pub struct VrPlugin;
+
+/// The Pip-Boy comes up and goes down at once in VR (nvf_play `pipboy::PipBoy::instant`):
+/// FNVVR Reborn skips the arm's raise and lower animations, the forearm already following
+/// the left controller [observed: the user's FNVVR fork, vr_pipboy_animation.h
+/// `VrPipBoyAnimation`, "those animations are mostly invisible and only delay the Pip-Boy"].
+fn skip_pipboy_clips(pip: Option<ResMut<nvf_play::pipboy::PipBoy>>, mut said: Local<bool>) {
+    let Some(mut pip) = pip else { return };
+    if !pip.instant {
+        pip.instant = true;
+        if !*said {
+            *said = true;
+            info!("VR: the Pip-Boy's arm raise and lower clips are skipped");
+        }
+    }
+}
 
 /// Scopes in VR, as FNVVR Reborn's [observed: README "Real scopes (a magnified lens on the
 /// weapon, with its own reticle)"]: the zoomed world in the weapon's own lens (the 3D scope,
@@ -146,6 +183,21 @@ fn scopes(mut lens: ResMut<nvf_play::aim_zoom::Scope3d>, mut scope: ResMut<nvf_p
         if !*said {
             *said = true;
             info!("VR: this scope has no lens on the weapon: no full-screen picture");
+        }
+    }
+}
+
+/// The view stays in first person: a save made in third person, or a script's or a key's
+/// switch, is put back (FNVVR Reborn's `VrComfortSettings::keepFirstPerson` [observed: the
+/// user's FNVVR fork, vr_comfort_settings.h]); the game's own seats and kill cameras do
+/// what they do (stereo.rs keeps the view in the head meanwhile).
+fn keep_first_person(control: Option<ResMut<nvf_play::control::PlayerControl>>, state: Res<VrState>, mut told: Local<bool>) {
+    let Some(mut c) = control else { return };
+    if state.tracking && c.pov == nvf_play::control::Pov::Third {
+        c.pov = nvf_play::control::Pov::First;
+        if !*told {
+            *told = true;
+            info!("VR: the view was third person: back to first person");
         }
     }
 }
@@ -220,18 +272,28 @@ impl Plugin for VrPlugin {
             .init_resource::<nvf_play::vanity::IdleVanityOff>()
             .init_resource::<nvf_play::player::HeadsetView>()
             .init_resource::<nvf_play::hud::HudPlaces>()
+            .init_resource::<nvf_play::hud::HeadHudMeters>()
             .init_resource::<nvf_play::HandPointer>()
             .init_resource::<nvf_play::head_follow::HeadFollow>()
             .add_plugins((ExtractResourcePlugin::<XrFrameInfo>::default(), ExtractResourcePlugin::<XrShared>::default()))
             .add_systems(Update, create_session.run_if(not(resource_exists::<XrSession>)))
             .add_systems(Update, scopes.after(nvf_play::PlaySet::Sync))
+            .add_systems(PreUpdate, skip_pipboy_clips)
             .add_systems(PreUpdate, live_minigames)
+            .add_systems(Update, keep_first_person.after(nvf_play::PlaySet::Input).before(nvf_play::PlaySet::Physics))
+            .init_resource::<weapon_drawn::WeaponDrawn>()
+            .init_resource::<throw_arm::ThrowArm>()
+            .add_systems(Update, weapon_drawn::keep_drawn.after(nvf_play::PlaySet::Input).before(nvf_play::PlaySet::Physics))
             .add_systems(Update, console_keys::console_keys)
             .add_systems(Update, charge_ring::charge_ring)
             .add_systems(Update, slot_lever::slot_lever)
             .init_resource::<fingers::HandCurls>()
-            .add_systems(PostUpdate, (fingers::finger_curls, fingers::block_fingers).chain().after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
-            .add_systems(Update, limb_hold::limb_hold.after(nvf_play::PlaySet::Input).before(nvf_play::PlaySet::Physics))
+            .init_resource::<free_hands::FreeHands>()
+            .add_systems(PostUpdate, free_hands::gather_arms.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
+            .add_systems(PostUpdate, (fingers::finger_curls, fingers::block_fingers).chain().after(input::FreeHandsPlaced).after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
+            .add_systems(Update, (limb_hold::limb_hold, manhandle::manhandle).chain().after(nvf_play::PlaySet::Input).after(nvf_play::codemod_p4a::hold_stunned).before(nvf_play::PlaySet::Physics))
+            .init_resource::<limb_hold::Hold>()
+            .init_resource::<manhandle::Manhandle>()
             .add_systems(PostUpdate, binoculars::binoculars.after(stereo::HeadPlaced).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(First, (poll_events, wait_frame).chain().run_if(resource_exists::<XrSession>))
             .add_systems(Last, schedule_end.run_if(resource_exists::<XrSession>))

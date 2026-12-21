@@ -245,13 +245,70 @@ impl CameraProjection for EyeProjection {
     }
 }
 
-/// The game's eye: what the game placed this frame, or the last one it placed when nothing
-/// moved the camera since this module did.
-fn take_game_eye(mut state: ResMut<VrState>, cams: Query<&Transform, (With<FlyCam>, With<Camera3d>, Without<VrEye>)>) {
+/// The game's eye: the player's own (`Player::eye`: the body's head, crouching, sitting and
+/// lying with its animations), wherever the game puts its camera besides: behind the player
+/// in third person, a scripted or mod's camera, the conversation's close-up. The view stays
+/// in the player's head [observed: the user's FNVVR fork, vr_body_view.h, vr_comfort_settings.h
+/// (the idle, kill and third-person cameras turned off); the player's report 2026-12-16
+/// "cutscenes move my perspective"]. Without a player, what the game placed this frame, or
+/// the last one it placed when nothing moved the camera since this module did.
+///
+/// While an animation drives the first-person view (the opening's wake-up), its tilt is kept
+/// under the head's own turn, so lying on the back looks at the ceiling, eased in and out
+/// over a quarter of a second (Reborn's `VrBodyView`: "Its tilt is kept then").
+///
+/// The character creator's portrait (the face's close-up) is seen from the game's portrait
+/// camera, level, the head standing there as it was when the portrait came (`scene_eye`)
+/// [design: Reborn draws the Reflectron on the menu panel].
+#[allow(clippy::type_complexity)]
+fn take_game_eye(
+    mut state: ResMut<VrState>,
+    cams: Query<&Transform, (With<FlyCam>, With<Camera3d>, Without<VrEye>)>,
+    player: Option<Res<nvf_play::player::Player>>,
+    (control, driven, time): (Option<Res<nvf_play::control::PlayerControl>>, Option<Res<nvf_play::player::ViewDriven>>, Res<Time<Real>>),
+    mut told: Local<(bool, bool)>,
+) {
     let Ok(t) = cams.single() else { return };
-    if state.written_translation != Some(t.translation) {
-        state.game_eye = t.translation;
+    let game_moved = state.written_translation != Some(t.translation);
+    let portrait = control.as_ref().is_some_and(|c| c.portrait.is_some());
+    if portrait {
+        if game_moved {
+            let head = state.portrait.map_or(state.head, |(_, h)| h);
+            state.portrait = Some((*t, head));
+            if !told.1 {
+                told.1 = true;
+                info!("VR: the character creator's portrait is seen from its camera, level");
+            }
+        }
+    } else {
+        state.portrait = None;
     }
+    match player.as_deref() {
+        Some(p) if !portrait => {
+            state.game_eye = nvf_play::space::to_bevy(p.eye());
+            if game_moved && !told.0 && (t.translation - state.game_eye).length() > 30.0 {
+                told.0 = true;
+                info!("VR: the game's camera left the player's head ({:.0} units away): the view stays in the head", (t.translation - state.game_eye).length());
+            }
+        }
+        _ => {
+            if game_moved {
+                state.game_eye = t.translation;
+            }
+        }
+    }
+    let want = player
+        .as_deref()
+        .filter(|_| driven.is_some_and(|d| d.0))
+        .and_then(|p| p.body_view)
+        .map(|q| {
+            let r = nvf_play::space::view_rotation(q);
+            let (yaw, _, _) = r.to_euler(EulerRot::YXZ);
+            Quat::from_rotation_y(-yaw) * r
+        })
+        .unwrap_or(Quat::IDENTITY);
+    let k = 1.0 - (-time.delta_secs() / 0.25).exp();
+    state.tilt = state.tilt.slerp(want, k).normalize();
 }
 
 /// The world camera at the head: the game's eye (raised, vr/body.rs) plus the headset's offset
@@ -265,9 +322,9 @@ fn place_head(mut state: ResMut<VrState>, body: Res<super::body::VrBody>, mut ca
     let head_at = state.head.translation;
     let center = *state.center.get_or_insert(head_at);
     let yaw = Quat::from_rotation_y(state.yaw_base);
-    let offset = yaw * ((state.head.translation - center) * UNITS_PER_METER);
+    let offset = yaw * state.tilt * ((state.head.translation - center) * UNITS_PER_METER);
     t.translation = state.eye_base() + offset;
-    t.rotation = yaw * state.head.rotation;
+    t.rotation = yaw * state.tilt * state.head.rotation;
     state.written_translation = Some(t.translation);
 }
 
@@ -304,9 +361,9 @@ fn scene_camera(world: &mut World) -> Option<(Entity, GlobalTransform, RenderLay
 fn sync_eyes(world: &mut World) {
     let Some(main) = world.query_filtered::<Entity, (With<FlyCam>, With<Camera3d>, Without<VrEye>)>().iter(world).next() else { return };
     let eyes: Vec<(Entity, usize)> = world.query::<(Entity, &VrEye)>().iter(world).map(|(e, v)| (e, v.0)).collect();
-    let (tracking, yaw_base, center, game_eye, eye_poses, fovs) = {
+    let (tracking, yaw_base, center, game_eye, eye_poses, fovs, tilt, portrait) = {
         let s = world.resource::<VrState>();
-        (s.tracking, s.yaw_base, s.center, s.eye_base(), s.eyes, s.fovs)
+        (s.tracking, s.yaw_base, s.center, s.eye_base(), s.eyes, s.fovs, s.tilt, s.portrait)
     };
     // The world camera's wish to draw, as the game's systems left it this frame (`restore_main`
     // gave it back to them at the frame's start); it never draws itself.
@@ -396,11 +453,12 @@ fn sync_eyes(world: &mut World) {
             let c = center.unwrap_or(Vec3::ZERO);
             let local = eye_poses[i];
             let _ = &fovs;
-            let t = match &scene {
-                Some(((_, g, ..), head0)) => scene_eye(g, head0, &local),
-                None => Transform {
-                    translation: game_eye + yaw * ((local.translation - c) * UNITS_PER_METER),
-                    rotation: yaw * local.rotation,
+            let t = match (&scene, &portrait) {
+                (Some(((_, g, ..), head0)), _) => scene_eye(g, head0, &local),
+                (None, Some((cam, head0))) => scene_eye(&GlobalTransform::from(*cam), head0, &local),
+                (None, None) => Transform {
+                    translation: game_eye + yaw * tilt * ((local.translation - c) * UNITS_PER_METER),
+                    rotation: yaw * tilt * local.rotation,
                     scale: Vec3::ONE,
                 },
             };
@@ -573,7 +631,7 @@ fn place_panel(
     panel: Option<Res<InterfacePanel>>,
     comfort: Res<super::comfort::VrComfort>,
     mut info: ResMut<super::XrFrameInfo>,
-    (vr, places, mut hud): (Res<super::input::VrInput>, Option<Res<nvf_play::hud::HudPlaces>>, ResMut<super::hand_hud::HandHud>),
+    (vr, places, mut hud, hands, mut head_meters): (Res<super::input::VrInput>, Option<Res<nvf_play::hud::HudPlaces>>, ResMut<super::hand_hud::HandHud>, Res<super::hands::VrHands>, Option<ResMut<nvf_play::hud::HeadHudMeters>>),
     (play, paused, vats, pip, console): (
         Option<Res<State<nvf_play::PlayState>>>,
         Option<Res<nvf_play::pause::Paused>>,
@@ -582,25 +640,121 @@ fn place_panel(
         Option<Res<nvf_play::console::Console>>,
     ),
     time: Res<Time<Real>>,
+    (script, face, mut placed, target_point): (Option<Res<nvf_play::script::ScriptState>>, Option<Res<nvf_play::dialogue_look::SpeakerFace>>, Local<PlacedPanel>, Option<Res<nvf_play::activate::TargetPoint>>),
 ) {
+    // Behind a loading screen the frame holds the panel alone (render.rs `XrFrameInfo::world_hidden`).
+    let loading = play.as_ref().is_some_and(|s| *s.get() == nvf_play::PlayState::Loading);
+    if info.world_hidden != loading {
+        info.world_hidden = loading;
+        info!("VR: {}", if loading { "loading: the panel alone, on black" } else { "loaded: the world is shown again" });
+    }
     let Some(panel) = panel else { return };
-    info.panel = state.tracking.then(|| panel_pose(&state.head, panel.size, comfort.panel_distance, comfort.panel_width));
     info.quads.clear();
-    let Some((pose, size)) = info.panel else { return };
+    if !state.tracking {
+        info.panel = None;
+        return;
+    }
     let playing = play.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing)
         && !paused.is_some_and(|p| p.0)
         && !vats.is_some_and(|v| v.phase == nvf_play::vats_mode::Phase::Marking)
         && !pip.is_some_and(|p| p.phase != nvf_play::pipboy::Phase::Down)
         && !console.is_some_and(|c| c.open);
+    // While playing, the HUD's panel follows the head (Reborn's head-anchored HUD panel). A
+    // menu, a conversation, the main menu or a loading screen is placed in the room once,
+    // level, ahead of the head when it appears, and stays there while the head looks around
+    // [observed: the user's FNVVR fork, vr_stereo_renderer.cpp `submitMenu`, `placePanel`,
+    // vr_math.cpp `vrComputePanelPose`; the player's report 2026-12-16 "UI interfaces follow
+    // my gaze"]. A conversation's panel goes on the line from the head to the speaker's face
+    // (tilted 45° at most) and moves when the speaker changes or the stick turns the player
+    // (`placeMenuPanel`).
+    let speaker = script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.dialogue.as_ref()).map(|c| c.through.unwrap_or(c.actor).0);
+    let face = face.and_then(|f| f.0).filter(|(id, _)| speaker == Some(*id)).map(|(_, at)| state.to_stage(nvf_play::space::to_bevy(at)));
+    let width = comfort.panel_width;
+    let pose_size = if playing {
+        placed.at = None;
+        panel_pose(&state.head, panel.size, comfort.panel_distance, width)
+    } else {
+        let turned = (state.yaw_base - placed.yaw).abs() > 1e-3;
+        let moved = speaker != placed.speaker || (speaker.is_some() && (turned || (placed.towards.is_none() && face.is_some())));
+        if placed.at.is_none() || placed.size != panel.size || placed.width != width || moved {
+            let level = level_head(&state.head);
+            let pose = match face {
+                Some(f) => panel_pose_towards(&level, f, comfort.panel_distance, MAX_SPEAKER_PITCH),
+                None => level,
+            };
+            placed.at = Some(panel_pose(&pose, panel.size, comfort.panel_distance, width));
+            placed.towards = face.map(|_| ());
+            if !placed.told {
+                placed.told = true;
+                info!("VR: menus stand in the room where they appear (not following the head)");
+            }
+        }
+        placed.speaker = speaker;
+        placed.yaw = state.yaw_base;
+        placed.size = panel.size;
+        placed.width = width;
+        placed.at.unwrap_or_else(|| panel_pose(&state.head, panel.size, comfort.panel_distance, width))
+    };
+    info.panel = Some(pose_size);
+    let (pose, size) = pose_size;
+    if let Some(m) = head_meters.as_mut() {
+        if m.on != comfort.hand_hud {
+            m.on = comfort.hand_hud;
+        }
+    }
     match places.filter(|_| playing && comfort.hand_hud) {
         Some(places) => {
             let head_panel = Transform::from_translation(Vec3::new(pose.position.x, pose.position.y, pose.position.z))
                 .with_rotation(Quat::from_xyzw(pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w));
-            let right = vr.frame(1);
-            info.quads = super::hand_hud::quads(&mut hud, &places, (&head_panel, size), panel.size, right.as_ref(), &state.head, time.delta_secs());
+            let (left, right) = (vr.frame(0), vr.frame(1));
+            let target = target_point.as_ref().and_then(|t| t.0).map(|p| state.to_stage(nvf_play::space::to_bevy(p)));
+            info.quads = super::hand_hud::quads(&mut hud, &places, (&head_panel, size), panel.size, [left.as_ref(), right.as_ref()], &state.head, (hands.wheel_at.map(|w| w.0), target), time.delta_secs());
         }
-        None => info.quads.push(super::render::PanelQuad { pose, size, crop: None }),
+        None => {
+            hud.prompt_left = false;
+            info.quads.push(super::render::PanelQuad { pose, size, crop: None });
+        }
     }
+    if nvf_play::activate::prompt_at_left() != hud.prompt_left {
+        nvf_play::activate::set_prompt_at_left(hud.prompt_left);
+    }
+}
+
+/// Steepest tilt of a conversation's panel towards the speaker's face (Reborn's
+/// `MaxSpeakerPanelPitch`, 45°).
+const MAX_SPEAKER_PITCH: f32 = std::f32::consts::FRAC_PI_4;
+
+/// Where the menu panel stands in the room while a menu is open (`place_panel`).
+#[derive(Default)]
+pub struct PlacedPanel {
+    at: Option<(xr::Posef, Vec2)>,
+    /// The conversation's speaker it was placed for, and whether towards their face.
+    speaker: Option<u32>,
+    towards: Option<()>,
+    /// The stage's yaw then: a turn of the stick moves a conversation's panel.
+    yaw: f32,
+    size: UVec2,
+    width: f32,
+    told: bool,
+}
+
+/// The head turned to its heading alone, level (Reborn's `vrComputePanelPose`).
+fn level_head(head: &Transform) -> Transform {
+    let (yaw, _, _) = head.rotation.to_euler(EulerRot::YXZ);
+    Transform { translation: head.translation, rotation: Quat::from_rotation_y(yaw), scale: Vec3::ONE }
+}
+
+/// The head turned towards `target` (stage), its tilt at most `max_pitch` (Reborn's
+/// `vrComputePanelPoseTowards`); straight above or below, level.
+fn panel_pose_towards(head: &Transform, target: Vec3, _distance: f32, max_pitch: f32) -> Transform {
+    let d = target - head.translation;
+    let horizontal = d.x.hypot(d.z);
+    if horizontal < 1e-3 {
+        return level_head(head);
+    }
+    let yaw = (-d.x).atan2(-d.z);
+    let pitch = d.y.atan2(horizontal).clamp(-max_pitch, max_pitch);
+    Transform { translation: head.translation, rotation: Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0), scale: Vec3::ONE }
 }
 
 /// The panel's pose (stage space, metres) and size (metres) for a head pose (stage space,

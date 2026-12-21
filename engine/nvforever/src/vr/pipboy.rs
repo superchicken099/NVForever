@@ -5,11 +5,14 @@
 //! - Looking at the left wrist opens the Pip-Boy: its screen within 25° of the head's
 //!   forward axis, at most 0.7 m away, facing the head within 75°, for 0.3 s. After the
 //!   Pip-Boy was open the player must look away before the gaze opens it again.
-//! - Once open it floats: it stays where it came up, still in the room, while the head moves
-//!   and the real hand goes down (Reborn's default, `d3d9.vrPipBoyFloat`). Bringing the
-//!   wrist back up to where the gaze opens it (after it has left there, held 0.3 s, the
-//!   Pip-Boy open at least 1 s) closes it, as do the controllers' back and Pip-Boy buttons;
-//!   the gaze then opens nothing for 1 s.
+//! - Open, it stays on the wrist: the game's left arm, its Pip-Boy with it, is drawn at the
+//!   left controller as when the Pip-Boy is down (vr/free_hands.rs), and looking away from
+//!   it for 0.6 s closes it, as do the controllers' back and Pip-Boy buttons.
+//! - The VR tab's Pip-Boy size grows the device while it is open, over 0.25 s, and shrinks it
+//!   back once it closes; its angle turns the device about the forearm's line (elbow to
+//!   wrist) through the point nearest the screen, a positive angle taking the screen on the
+//!   back of the wrist towards the thumb [observed: vr_weapon_hand.cpp `placePipBoy`,
+//!   vr_pipboy_size.h `vrPlaceAboutAxis`, `VrPipBoyGrowth`] ([`place_device`]).
 //! - The right hand's grip pressed at the left wrist (within 20 cm of the screen) switches
 //!   the Pip-Boy light, and grabs nothing.
 //!
@@ -20,11 +23,9 @@
 //! facing 0.0382759, -0.241239, -0.969711"]. The controller's frame is the grip's position
 //! with the aim's orientation (vr/input.rs `VrInput::frame`).
 //!
-//! In NVForever the Pip-Boy comes up on the first-person arms' own clip in front of the
-//! view; floating holds the arms' root where it was when the Pip-Boy began to come up,
-//! with the view's pitch level, so the Pip-Boy rises ahead along the head's heading and not
-//! at the feet [design: Reborn floats it 0.45 m ahead, 0.10 m below the eyes, along the
-//! heading].
+//! [Removed 2026-12-20, the owner's call: a floating Pip-Boy held 0.45 m before the face,
+//! which was not Reborn's (its files are an untracked addition to the fork, absent from the
+//! releases the owner played).]
 
 use bevy::prelude::*;
 
@@ -43,17 +44,14 @@ pub const MAX_DISTANCE: f32 = 0.7;
 pub const MAX_FACING: f32 = 1.308_997;
 /// Seconds the screen is looked at before the Pip-Boy opens.
 pub const OPEN_DELAY: f32 = 0.3;
-/// Seconds looking away before a Pip-Boy that does not float closes.
+/// Seconds looking away before the open Pip-Boy closes.
 pub const CLOSE_DELAY: f32 = 0.6;
 /// Largest distance between a hand and the screen for the hand to be at the Pip-Boy, metres.
 pub const HAND_REACH: f32 = 0.20;
 
-/// Shortest time the Pip-Boy floats before the wrist can close it, seconds.
-pub const MIN_OPEN: f32 = 1.0;
-/// Time the wrist stays up before the Pip-Boy closes, seconds.
-pub const CLOSE_HOLD: f32 = 0.3;
-/// Time after a close before the gaze may open the Pip-Boy again, seconds.
-pub const REOPEN_DELAY: f32 = 1.0;
+/// Seconds the Pip-Boy takes to grow to the VR tab's size or back (Reborn's
+/// `VrPipBoyGrowth::GrowTime`).
+pub const GROW_TIME: f32 = 0.25;
 
 /// How long the button is held for one tap, and the shortest time between taps, seconds.
 const TAP: f32 = 0.1;
@@ -146,64 +144,32 @@ impl Gaze {
     }
 }
 
-/// Keeps the open Pip-Boy still in front of the face (Reborn's `VrPipBoyFloat`).
+/// The device's size: towards the VR tab's while the Pip-Boy opens and is open, back to the
+/// game's once it closes, each change over [`GROW_TIME`] (Reborn's `VrPipBoyGrowth`).
 #[derive(Debug, Clone, Copy)]
-pub struct Float {
-    pub floating: bool,
-    armed: bool,
-    time: f32,
-    hold: f32,
-    since_close: f32,
-    last: PipState,
+pub struct Growth {
+    pub factor: f32,
+    target: f32,
+    rate: f32,
 }
 
-impl Default for Float {
+impl Default for Growth {
     fn default() -> Self {
-        Self { floating: false, armed: false, time: 0.0, hold: 0.0, since_close: REOPEN_DELAY, last: PipState::Closed }
+        Self { factor: 1.0, target: 1.0, rate: 0.0 }
     }
 }
 
-impl Float {
-    /// One frame; true when the wrist asks the Pip-Boy to close. `in_zone`: the real wrist is
-    /// where the gaze opens the Pip-Boy from.
-    pub fn update(&mut self, state: PipState, hand_tracked: bool, in_zone: bool, can_close: bool, dt: f32) -> bool {
-        let last = self.last;
-        self.last = state;
-        if !self.floating {
-            self.since_close = (self.since_close + dt).min(REOPEN_DELAY);
-            // The gaze or the game starts opening the Pip-Boy.
-            if last == PipState::Closed && state != PipState::Closed && hand_tracked {
-                *self = Self { floating: true, last: state, since_close: self.since_close, ..default() };
-            }
-            return false;
+impl Growth {
+    /// One frame: the size, `grown` towards `scale` (at least 1), else towards 1.
+    pub fn update(&mut self, grown: bool, scale: f32, dt: f32) -> f32 {
+        let target = if grown { scale.max(1.0) } else { 1.0 };
+        if target != self.target {
+            self.target = target;
+            self.rate = (target - self.factor).abs() / GROW_TIME;
         }
-        // Closed by the game, or closing from a menu button.
-        if state == PipState::Closed || (last == PipState::Open && state == PipState::Changing) {
-            self.end();
-            return false;
-        }
-        self.time += dt;
-        if !in_zone {
-            self.armed = true;
-            self.hold = 0.0;
-        } else if self.armed {
-            self.hold += dt;
-        }
-        if self.armed && self.hold >= CLOSE_HOLD && self.time >= MIN_OPEN && can_close {
-            self.end();
-            return true;
-        }
-        false
-    }
-
-    fn end(&mut self) {
-        self.floating = false;
-        self.since_close = 0.0;
-    }
-
-    /// The gaze may not open the Pip-Boy yet.
-    pub fn blocks_open(&self) -> bool {
-        self.since_close < REOPEN_DELAY
+        let step = self.rate * dt.max(0.0);
+        self.factor = if self.factor < target { (self.factor + step).min(target) } else { (self.factor - step).max(target) };
+        self.factor
     }
 }
 
@@ -211,7 +177,8 @@ impl Float {
 #[derive(Resource, Default)]
 pub struct VrPipBoy {
     pub gaze: Gaze,
-    pub float: Float,
+    /// The device's size this frame ([`place_device`]).
+    pub growth: Growth,
     /// Press the game's Pip-Boy button this frame (vr/input.rs `feed_gamepad`): to open it, or
     /// as the back button to close it.
     pub press: bool,
@@ -219,10 +186,6 @@ pub struct VrPipBoy {
     pub right_at_wrist: bool,
     /// The tap of the button under way (seconds left held) and the wait before another.
     tap: (f32, f32),
-    /// The arms' root as it came up (its turn and size are kept while floating).
-    pub pinned: Option<Transform>,
-    /// Where the screen floats (stage, metres), fixed as the Pip-Boy opened.
-    pub float_at: Option<Vec3>,
     grip_was: bool,
     said: [bool; 4],
 }
@@ -237,7 +200,7 @@ fn state_of(phase: nvf_play::pipboy::Phase) -> PipState {
     }
 }
 
-/// Before the pad is fed: the gaze, the float, and the light (module notes).
+/// Before the pad is fed: the gaze, the size, and the light (module notes).
 #[allow(clippy::too_many_arguments)]
 pub fn wrist(
     mut wrist: ResMut<VrPipBoy>,
@@ -249,6 +212,7 @@ pub fn wrist(
     vats: Option<Res<nvf_play::vats_mode::VatsMode>>,
     mut light: Option<ResMut<nvf_play::flashlight::Flashlight>>,
     time: Res<Time<Real>>,
+    comfort: Res<super::comfort::VrComfort>,
 ) {
     let w = &mut *wrist;
     let dt = time.delta_secs();
@@ -265,14 +229,17 @@ pub fn wrist(
         _ => false,
     };
     let gripped = vr.grip_l > 0.6;
-    let can_open = playing && !gripped && !w.right_at_wrist && !w.float.blocks_open();
-    let can_close = pip.open() && !w.float.floating;
+    let can_open = playing && !gripped && !w.right_at_wrist;
+    let can_close = pip.open();
     let request = w.gaze.update(head, screen, pip_state, can_open, can_close, dt);
-    let float_close = w.float.update(pip_state, left.is_some(), w.gaze.looking, pip.open(), dt);
+    // It grows while it opens and is open, and goes back once the player looks away and it
+    // closes (Reborn's `grown`).
+    let grown = pip_state == PipState::Open || (pip_state == PipState::Changing && w.gaze.looking);
+    w.growth.update(grown, comfort.pipboy_scale, dt);
     // The game's Pip-Boy button is a tap: the game opens the Pip-Boy when it is let go, and
     // held a second it is the light's (nvf_play `flashlight`). A request repeats until the
     // game's state changes, a tap at most every 0.6 s.
-    let wants = matches!(request, Request::Open | Request::Close) || float_close;
+    let wants = matches!(request, Request::Open | Request::Close);
     w.tap.0 -= dt;
     w.tap.1 -= dt;
     if wants && w.tap.1 <= 0.0 {
@@ -290,12 +257,6 @@ pub fn wrist(
         Request::Close => say(1, &mut w.said, "the left forearm is looked at no more: the Pip-Boy closes"),
         Request::None => {}
     }
-    if float_close {
-        say(2, &mut w.said, "the left wrist came back up: the floating Pip-Boy closes");
-    }
-    if !w.float.floating {
-        w.pinned = None;
-    }
     // The light: the right grip pressed at the left wrist while playing.
     let grip = vr.grip_r > 0.6;
     if grip && !w.grip_was && w.right_at_wrist && playing {
@@ -307,87 +268,128 @@ pub fn wrist(
     w.grip_was = grip;
 }
 
-/// While the Pip-Boy floats: the arms' root stays where it was when the Pip-Boy began to come
-/// up, and the view's pitch is level then (module notes). After the body placed the arms
-/// (player_body.rs), before the transforms propagate.
-pub fn hold_floating(
-    mut wrist: ResMut<VrPipBoy>,
-    body: Option<Res<crate::player_body::PlayerBody>>,
-    mut player: Option<ResMut<nvf_play::player::Player>>,
-    mut transforms: Query<&mut Transform>,
-    (globals, parents, screens): (Query<&GlobalTransform>, Query<&ChildOf>, Query<(&crate::pipboy_arm::PipBoyPart, &GlobalTransform, Option<&bevy::camera::primitives::Aabb>)>),
-    vr: Res<VrState>,
-    comfort: Res<super::comfort::VrComfort>,
-) {
-    if !wrist.float.floating {
-        wrist.pinned = None;
-        wrist.float_at = None;
-        return;
-    }
-    let Some(root) = body.as_ref().and_then(|b| b.first_person_root()) else { return };
-    let (Some(pinned), Some(at)) = (wrist.pinned, wrist.float_at) else {
-        // The first frame: the pitch levelled (the player looked down at the wrist), the arms'
-        // root as the body placed it, and the place ahead of the eyes (stage) fixed.
-        if let Ok(t) = transforms.get(root) {
-            if let Some(p) = player.as_deref_mut() {
-                p.pitch = 0.0;
-            }
-            wrist.pinned = Some(*t);
-            wrist.float_at = Some(float_target(&vr.head));
-            let bones = body.as_ref().and_then(|b| b.first_person_bones(FOREARM));
-            info!("VR: the Pip-Boy floats in front of the face{}", if bones.is_none() { " (no forearm bones in the arms: the angle is not applied)" } else { "" });
-        }
-        return;
-    };
-    // The screen's middle and the root, as drawn last frame (both a frame late alike).
-    let Ok(root_now) = globals.get(root) else { return };
-    let root_at = root_now.translation();
-    let Some(screen) = screens
-        .iter()
-        .filter(|(p, ..)| **p == crate::pipboy_arm::PipBoyPart::Screen)
-        .map(|(_, g, aabb)| aabb.map_or(g.translation(), |b| g.transform_point(Vec3::from(b.center))))
-        .min_by(|a, b| a.distance_squared(root_at).total_cmp(&b.distance_squared(root_at)))
-    else {
-        return;
-    };
-    let target = vr.to_world(&Transform::from_translation(at)).translation;
-    let want = root_for_screen(target, screen, root_at);
-    let parent = parents.get(root).ok().and_then(|c| globals.get(c.parent()).ok()).map_or(bevy::math::Affine3A::IDENTITY, |g| g.affine());
-    let Ok(mut t) = transforms.get_mut(root) else { return };
-    // The game's raised pose, turned as it came up and grown by the VR tab's size about the
-    // screen; moved so the screen's middle is where it floats.
-    // Turned about the forearm by the VR tab's angle (Reborn's `vrPlaceAboutAxis` about the
-    // elbow-to-wrist line): the axis is the same before and after the turn, so last frame's
-    // bones give it; the screen is put back on its spot below.
-    let parent_turn = parent.to_scale_rotation_translation().1;
-    let axis = body.as_ref().and_then(|b| b.first_person_bones(FOREARM)).and_then(|[elbow, hand]| root_now.affine().transform_vector3(hand - elbow).try_normalize());
-    let turn = axis.filter(|_| comfort.pipboy_angle != 0.0).map_or(Quat::IDENTITY, |a| Quat::from_axis_angle(a, comfort.pipboy_angle.to_radians()));
-    t.rotation = parent_turn.inverse() * turn * parent_turn * pinned.rotation;
-    t.scale = pinned.scale * comfort.pipboy_scale;
-    t.translation = parent.inverse().transform_point3(want);
+/// The Pip-Boy device's nodes: the children of the arms' bones that hold its parts, their
+/// parent bone, and their own placement and the one last written (Reborn's
+/// `m_pipBoyOwnPlacement`, `m_pipBoyWrittenPlacement`): a node the game placed anew is taken
+/// at its new placement.
+#[derive(Default)]
+pub struct Device {
+    nodes: Vec<(Entity, Entity, Transform, Transform)>,
+    looked: u32,
+    told: bool,
 }
 
-/// The bones the Pip-Boy angle turns about: the forearm's line from the elbow to the wrist
-/// [observed: vr_weapon_hand.cpp, `nodes.forearm` to `nodes.hand`].
+/// After the hands are placed (vr/free_hands.rs), before the transforms propagate: the
+/// device turned about the forearm by the VR tab's angle and grown by [`Growth`] (module
+/// notes). Last frame's world poses give the forearm's line and the screen in the parent
+/// bone's frame, where neither moves.
+#[allow(clippy::type_complexity)]
+pub fn place_device(
+    wrist: Res<VrPipBoy>,
+    body: Option<Res<crate::player_body::PlayerBody>>,
+    comfort: Res<super::comfort::VrComfort>,
+    mut transforms: Query<&mut Transform>,
+    (globals, parents, shapes, screens): (
+        Query<&GlobalTransform>,
+        Query<&ChildOf>,
+        Query<(Entity, &crate::player_body::FirstPersonShape)>,
+        Query<(Entity, &crate::pipboy_arm::PipBoyPart, Option<&bevy::camera::primitives::Aabb>)>,
+    ),
+    mut device: Local<Device>,
+) {
+    let Some(body) = body else { return };
+    let (Some((elbow_e, ..)), Some((wrist_e, ..))) = (body.first_person_bone(FOREARM[0]), body.first_person_bone(FOREARM[1])) else {
+        device.nodes.clear();
+        return;
+    };
+    // The nodes, looked for again while there are none, or now and then (a Pip-Boy put on).
+    device.looked += 1;
+    if device.nodes.is_empty() || device.looked >= 120 || device.nodes.iter().any(|(n, p, ..)| parents.get(*n).map(|c| c.parent()) != Ok(*p)) {
+        device.looked = 0;
+        let Some(bones) = body.first_person_bone_names() else { return };
+        let mut found: Vec<(Entity, Entity)> = Vec::new();
+        for (e, shape) in &shapes {
+            if !shape.pipboy {
+                continue;
+            }
+            let mut at = e;
+            for _ in 0..32 {
+                let Ok(up) = parents.get(at).map(|c| c.parent()) else { break };
+                if bones.contains_key(&up) {
+                    if !found.iter().any(|(n, _)| *n == at) {
+                        found.push((at, up));
+                    }
+                    break;
+                }
+                at = up;
+            }
+        }
+        let old = std::mem::take(&mut device.nodes);
+        for (n, p) in found {
+            let Ok(t) = transforms.get(n) else { continue };
+            let kept = old.iter().find(|(o, ..)| *o == n).filter(|(.., written)| written == &*t).map(|(_, _, own, _)| *own);
+            let own = kept.unwrap_or(*t);
+            device.nodes.push((n, p, own, *t));
+        }
+        if !device.told && !device.nodes.is_empty() {
+            device.told = true;
+            info!("VR: the Pip-Boy device: {} node(s) on the arm's bones; size x{:.2} while open, turned {:.0} degrees about the forearm", device.nodes.len(), comfort.pipboy_scale.max(1.0), comfort.pipboy_angle);
+        }
+    }
+    let factor = wrist.growth.factor;
+    let radians = comfort.pipboy_angle.to_radians();
+    // The screen's middle in the world, last frame.
+    let screen_world = screens
+        .iter()
+        .find(|(_, p, _)| **p == crate::pipboy_arm::PipBoyPart::Screen)
+        .and_then(|(e, _, aabb)| globals.get(e).ok().map(|g| aabb.map_or(g.translation(), |b| g.transform_point(Vec3::from(b.center)))));
+    let (Ok(elbow_g), Ok(wrist_g)) = (globals.get(elbow_e), globals.get(wrist_e)) else { return };
+    for i in 0..device.nodes.len() {
+        let (n, p, own, written) = device.nodes[i];
+        let Ok(t) = transforms.get(n) else { continue };
+        // Placed anew by the game (a model attached again): that is its own placement now.
+        let own = if *t != written { *t } else { own };
+        let want = if factor == 1.0 && radians == 0.0 {
+            own
+        } else {
+            let (Ok(parent_g), Ok(node_g)) = (globals.get(p), globals.get(n)) else { continue };
+            let to_parent = parent_g.affine().inverse();
+            let elbow = to_parent.transform_point3(elbow_g.translation());
+            let wrist_at = to_parent.transform_point3(wrist_g.translation());
+            // The screen in the parent's frame at the node's own placement.
+            let screen = screen_world.map_or(own.translation, |w| own.compute_affine().transform_point3(node_g.affine().inverse().transform_point3(w)));
+            place_about_axis(own, closest_on_line(elbow, wrist_at, screen), wrist_at - elbow, radians, factor)
+        };
+        if let Ok(mut t) = transforms.get_mut(n) {
+            if *t != want {
+                *t = want;
+            }
+        }
+        device.nodes[i] = (n, p, own, want);
+    }
+}
+
+/// The bones of the forearm's line: from the elbow to the wrist [observed:
+/// vr_weapon_hand.cpp, `nodes.forearm` to `nodes.hand`].
 const FOREARM: [&str; 2] = ["Bip01 L Forearm", "Bip01 L Hand"];
 
-/// Where the open Pip-Boy's screen floats from the eyes, metres ahead along the heading and
-/// below [observed: vr_pipboy_float.h `VrPipBoyFloatConfig`, distance 0.45, height -0.10].
-pub const FLOAT_AHEAD: f32 = 0.45;
-pub const FLOAT_BELOW: f32 = 0.10;
-
-/// The point (stage) the screen floats at for the head as the Pip-Boy opens: along the
-/// head's heading, so a look down at the wrist does not put it at the feet [observed:
-/// vr_pipboy_float.h `vrPipBoyFloatTarget`].
-pub fn float_target(head: &Transform) -> Vec3 {
-    let (yaw, _, _) = head.rotation.to_euler(EulerRot::YXZ);
-    head.translation + Quat::from_rotation_y(yaw) * Vec3::new(0.0, -FLOAT_BELOW, -FLOAT_AHEAD)
+/// The point of the line through `a` and `b` nearest `point` (`a` when they are one point)
+/// (Reborn's `vrClosestPointOnLine`).
+pub fn closest_on_line(a: Vec3, b: Vec3, point: Vec3) -> Vec3 {
+    let d = b - a;
+    let l = d.length_squared();
+    if l <= 1e-12 {
+        return a;
+    }
+    a + d * ((point - a).dot(d) / l)
 }
 
-/// Where the arms' root goes so the screen, `screen` while the root is at `root`, lands on
-/// `target` (all in one space).
-pub fn root_for_screen(target: Vec3, screen: Vec3, root: Vec3) -> Vec3 {
-    target - (screen - root)
+/// A node turned about the line through `pivot` along `axis` (its parent's frame) by
+/// `radians`, right-handed, then grown away from the pivot by `factor` (Reborn's
+/// `vrPlaceAboutAxis`): a point x of the node goes to pivot + factor * Q * (R * s * x + t - pivot).
+pub fn place_about_axis(node: Transform, pivot: Vec3, axis: Vec3, radians: f32, factor: f32) -> Transform {
+    let turn = axis.try_normalize().map_or(Quat::IDENTITY, |a| Quat::from_axis_angle(a, radians));
+    Transform { rotation: turn * node.rotation, translation: pivot + turn * (node.translation - pivot) * factor, scale: node.scale * factor }
 }
 
 #[cfg(test)]
@@ -395,14 +397,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_screen_floats_ahead_along_the_heading_and_the_root_follows_it() {
-        // A head at 1.7 m looking down 60° while turned 90° left: the screen 0.45 m along the
-        // heading (-X), 0.10 m below the eyes, not at the feet.
-        let head = Transform::from_xyz(0.0, 1.7, 0.0).with_rotation(Quat::from_euler(EulerRot::YXZ, std::f32::consts::FRAC_PI_2, -1.0, 0.0));
-        let at = float_target(&head);
-        assert!((at - Vec3::new(-0.45, 1.6, 0.0)).length() < 1e-5, "{at}");
-        // The root moves by what puts the screen there.
-        assert_eq!(root_for_screen(Vec3::new(5.0, 0.0, 0.0), Vec3::new(2.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 1.0)), Vec3::new(4.0, 0.0, 1.0));
+    fn the_device_turns_about_the_forearm_and_grows_away_from_the_pivot() {
+        // A forearm along +X; a node 1 above it at x 2: a quarter turn takes it to +Z (right
+        // hand about +X), grown twice from the pivot (2, 0, 0).
+        let pivot = closest_on_line(Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0), Vec3::new(2.0, 1.0, 0.0));
+        assert_eq!(pivot, Vec3::new(2.0, 0.0, 0.0));
+        let node = Transform::from_xyz(2.0, 1.0, 0.0);
+        let t = place_about_axis(node, pivot, Vec3::X * 3.0, std::f32::consts::FRAC_PI_2, 2.0);
+        assert!((t.translation - Vec3::new(2.0, 0.0, 2.0)).length() < 1e-5, "{}", t.translation);
+        assert!((t.scale - Vec3::splat(2.0)).length() < 1e-6);
+        assert!((t.rotation * Vec3::Y - Vec3::Z).length() < 1e-5);
+        // No turn and no growth: as it was.
+        assert_eq!(place_about_axis(node, pivot, Vec3::X, 0.0, 1.0), node);
+    }
+
+    #[test]
+    fn the_pip_boy_grows_while_open_over_a_quarter_second_and_shrinks_back() {
+        let mut g = Growth::default();
+        assert!((g.update(true, 2.0, 0.125) - 1.5).abs() < 1e-6);
+        assert_eq!(g.update(true, 2.0, 0.2), 2.0);
+        assert!((g.update(false, 2.0, 0.125) - 1.5).abs() < 1e-6);
+        assert_eq!(g.update(false, 2.0, 1.0), 1.0);
+        // A size under the game's is the game's.
+        assert_eq!(g.update(true, 0.5, 1.0), 1.0);
     }
 
     fn head_at(p: Vec3, looking: Vec3) -> Transform {
@@ -451,43 +468,10 @@ mod tests {
         g.update(Some(&head), None, PipState::Closed, true, false, 0.1);
         let opened = (0..10).any(|_| g.update(Some(&head), screen, PipState::Closed, true, false, 0.1) == Request::Open);
         assert!(opened);
-        // Open and not floating: looking away 0.6 s closes it.
+        // Open: looking away 0.6 s closes it.
         let mut g = Gaze::default();
         let closes: Vec<_> = (0..7).map(|_| g.update(Some(&head), None, PipState::Open, true, true, 0.1)).collect();
         assert_eq!(closes.last(), Some(&Request::Close));
         assert!(closes[..5].iter().all(|r| *r == Request::None));
-    }
-
-    #[test]
-    fn the_floating_pip_boy_closes_when_the_wrist_comes_back_up() {
-        let mut f = Float::default();
-        assert!(!f.update(PipState::Changing, true, true, true, 0.1));
-        assert!(f.floating);
-        // Still at the wrist as it opens: not armed until the wrist left.
-        for _ in 0..20 {
-            assert!(!f.update(PipState::Open, true, true, true, 0.1));
-        }
-        assert!(!f.update(PipState::Open, true, false, true, 0.1), "the wrist went down");
-        assert!(!f.update(PipState::Open, true, true, true, 0.1));
-        assert!(!f.update(PipState::Open, true, true, true, 0.1));
-        assert!(f.update(PipState::Open, true, true, true, 0.11), "back up 0.3 s: closes");
-        assert!(!f.floating && f.blocks_open());
-        for _ in 0..11 {
-            f.update(PipState::Closed, true, false, false, 0.1);
-        }
-        assert!(!f.blocks_open());
-        // Closed by a button: no longer floats.
-        let mut f = Float::default();
-        f.update(PipState::Changing, true, false, true, 0.1);
-        f.update(PipState::Open, true, false, true, 0.1);
-        assert!(!f.update(PipState::Changing, true, false, true, 0.1));
-        assert!(!f.floating);
-        // Not before a second.
-        let mut f = Float::default();
-        f.update(PipState::Changing, true, false, true, 0.1);
-        f.update(PipState::Open, true, false, true, 0.1);
-        for _ in 0..5 {
-            assert!(!f.update(PipState::Open, true, true, true, 0.1));
-        }
     }
 }

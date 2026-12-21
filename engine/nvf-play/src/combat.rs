@@ -4576,7 +4576,7 @@ pub(crate) fn fire(
     sfx: Option<Res<Sfx>>,
     mut sounds: MessageWriter<PlaySound>,
     mut casings: MessageWriter<CasingFx>,
-    mut loops: MessageWriter<LoopSound>,
+    (mut loops, mut hand_reload): (MessageWriter<LoopSound>, Option<ResMut<crate::HandReload>>),
     (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks, location, ws, kill_cam, hand_aim): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::Location>>, Option<Res<crate::world_sounds::WorldSounds>>, Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::HandAim>>),
 ) {
     // VR: the weapon's line from the tracked hand, when the hand aims (crate::HandAim).
@@ -4587,6 +4587,9 @@ pub(crate) fn fire(
     let keep_chosen = tweaks.as_deref().is_some_and(|t| t.keep_chosen_ammo);
     let dt = time.delta_secs();
     let c = &mut *c;
+    if let Some(h) = hand_reload.as_deref_mut() {
+        h.weapon = None;
+    }
     c.time += dt;
     // The view's kick of the last shots, with soft recoil, comes in over a moment.
     let soft = inertia.as_deref().is_some_and(|i| i.soft_recoil());
@@ -4689,6 +4692,65 @@ pub(crate) fn fire(
     let god = god_mode();
     // Before the weapon's readiness: a holstered gun, the HUD and VATS mode see the same count.
     cycle.magazine = magazine_in_hand(cycle.magazine, player_count(&sim, c.ammo), cycle.no_ammo, cycle.regen.is_some(), god);
+    // VR: what the hands did to the weapon (`crate::HandReload`, FNVVR Reborn's manual reload).
+    let by_hand = hand_reload.as_deref().is_some_and(|h| h.by_hand == Some(id)) && !cycle.no_ammo && cycle.regen.is_none() && !c.self_ammo;
+    cycle.hand_reload = by_hand;
+    if let Some(h) = hand_reload.as_deref_mut() {
+        let name = w.edid.as_deref().unwrap_or("?");
+        h.jam_started = false;
+        h.refused = false;
+        h.clicked = false;
+        h.game_filled = false;
+        let (empty_to, fill, add_round, clear_jam, select) = (h.empty_to.take(), std::mem::take(&mut h.fill), std::mem::take(&mut h.add_round), std::mem::take(&mut h.clear_jam), h.select_ammo.take());
+        if by_hand {
+            if let Some(a) = select.filter(|a| Some(*a) != c.ammo && player_count(&sim, Some(*a)) > 0) {
+                c.ammo = Some(a);
+                if keep_chosen {
+                    c.chosen_ammo.insert(id, a);
+                }
+                info!("combat: the hand loads {}", c.forms.ammo.get(&a).and_then(|a| a.edid.clone()).unwrap_or_default());
+            }
+            if let Some(n) = empty_to {
+                let was = cycle.magazine;
+                cycle.magazine = cycle.magazine.min(n);
+                info!("combat: {name}'s magazine emptied by the hand ({was} -> {}), the rounds stay in the inventory", cycle.magazine);
+            }
+            let total = player_count(&sim, c.ammo);
+            if fill {
+                let was = cycle.magazine;
+                cycle.magazine = cycle.clip_size.min(total);
+                if cycle.magazine > was {
+                    stats.reloads += 1;
+                    c.fresh_reload = true;
+                } else {
+                    h.refused = true;
+                }
+                info!("combat: {name} filled by the hand: magazine {was} -> {}", cycle.magazine);
+            }
+            if add_round {
+                if cycle.magazine < cycle.clip_size && total > cycle.magazine {
+                    cycle.magazine += 1;
+                    c.fresh_reload = true;
+                    info!("combat: a round in by the hand, magazine {}", cycle.magazine);
+                } else {
+                    h.refused = true;
+                }
+            }
+            if clear_jam && cycle.jammed() {
+                cycle.phase = Phase::Ready;
+                info!("combat: {name}'s jam cleared by the hand");
+            }
+        }
+        h.weapon = Some(id);
+        h.looping = cycle.timing.rounds.is_some();
+        h.ammo = c.ammo;
+        h.clip_size = cycle.clip_size;
+        h.ammo_types.clear();
+        for a in c.forms.ammo_choices(&w) {
+            let label = c.forms.ammo.get(&a).and_then(|s| s.name.clone().or_else(|| s.edid.clone())).unwrap_or_default();
+            h.ammo_types.push((a, label, player_count(&sim, Some(a))));
+        }
+    }
     if !anim.ready {
         if vats_shot.is_some() {
             info!("combat: the VATS mode shot could not leave (the weapon is not out)");
@@ -4805,7 +4867,8 @@ pub(crate) fn fire(
     }
     // The player's tweak: no reload until the magazine is empty [design: docs/design/tweaks.md].
     let empty_only = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.reload_only_when_empty);
-    let reload = (reload && !(empty_only && cycle.magazine > 0)) || vats_reload;
+    // A weapon reloaded by the hands is not reloaded by the control (VATS mode's reload stays).
+    let reload = (reload && !by_hand && !(empty_only && cycle.magazine > 0)) || vats_reload;
     if c.self_ammo && control.trigger {
         if !c.grenade_held {
             (c.grenade_hold, c.grenade_held) = (0.0, true);
@@ -4850,7 +4913,33 @@ pub(crate) fn fire(
         anim.wind_ups += 1;
         info!("combat: {} thrown by the hand: it leaves now", w.edid.as_deref().unwrap_or("?"));
     }
-    let events = cycle.step(&c.tuning, Input { trigger: control.trigger && !broken_in_hand(&sim, id), reload: reload && !god, dt: own_dt, carried });
+    let mut trigger = control.trigger && !broken_in_hand(&sim, id);
+    // VR: a weapon whose action or lock is open, with nothing chambered, or jammed for the
+    // hands, does not fire: a pull clicks (FNVVR Reborn's manual reload).
+    let mut hand_click = false;
+    if let Some(h) = hand_reload.as_deref_mut() {
+        let held = by_hand && (h.hold_fire || (h.hold_jam && cycle.jammed()));
+        if held {
+            hand_click = trigger && !h.trigger_was;
+            h.trigger_was = trigger;
+            trigger = false;
+        } else {
+            h.trigger_was = trigger;
+        }
+    }
+    let mut events = cycle.step(&c.tuning, Input { trigger, reload: reload && !god, dt: own_dt, carried });
+    if hand_click {
+        events.push(Event::DryFire);
+        if let Some(h) = hand_reload.as_deref_mut() {
+            h.clicked = true;
+        }
+    }
+    if let Some(h) = hand_reload.as_deref_mut() {
+        h.game_filled = events.iter().any(|e| matches!(e, Event::Reloaded { .. } | Event::RoundLoaded));
+        if h.game_filled && by_hand {
+            info!("combat: the game filled {}'s magazine itself (VATS mode, an ammo swap)", w.edid.as_deref().unwrap_or("?"));
+        }
+    }
     // VATS mode's throw that wound up leaves now, at its point; one that no longer winds
     // up (the weapon went) is forgotten. Either way the mode goes on.
     let fired_now = events.iter().any(|e| matches!(e, Event::Fired { .. }));
@@ -5115,6 +5204,13 @@ pub(crate) fn fire(
                         cycle.timing.fire_delay
                     );
                 }
+                // VR: a mine placed by the hand leaves no faster than the hand moved.
+                if let Some(max) = hand_throw.and(hand_aim.as_deref().and_then(|h| h.throw_max)) {
+                    for p in shots.iter_mut().filter(|p| p.speed > max) {
+                        let m = (max / p.speed).max(1e-3);
+                        p.speed_up(m);
+                    }
+                }
                 if (throw_mult - 1.0).abs() > 1e-4 {
                     shots.iter_mut().for_each(|p| p.speed_up(throw_mult));
                     if c.throw_logged != Some((id, throw_mult.to_bits())) {
@@ -5226,6 +5322,18 @@ pub(crate) fn fire(
                     if wear_weapon(&c.forms, &mut sim, &mut stats, hud.as_deref_mut(), None, script.as_deref_mut(), FormId::PLAYER_REF, id, points, None).is_some_and(|w| w.broke) {
                         break;
                     }
+                    // VR: a weapon reloaded by the hands stays jammed until they rack it or
+                    // change its magazine; no jam clip plays (FNVVR Reborn's manual reload).
+                    let hold_jam = by_hand && hand_reload.as_deref().is_some_and(|h| h.hold_jam);
+                    if jams && hold_jam {
+                        cycle.jam(f32::INFINITY);
+                        stats.jams += 1;
+                        if let Some(h) = hand_reload.as_deref_mut() {
+                            h.jam_started = true;
+                        }
+                        info!("combat: {} jammed at {}% condition: held for the hands to clear", w.edid.as_deref().unwrap_or("?"), condition::percent(item_condition(&sim, FormId::PLAYER_REF, id)));
+                        break;
+                    }
                     if jams {
                         let at_reload_pace = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.jam_at_reload_pace);
                         let secs = jam_duration(anim.timing.jam_len, w.jam_time, c.tuning.jam_fallback, anim.reload_rate, at_reload_pace);
@@ -5272,6 +5380,12 @@ pub(crate) fn fire(
             Event::Regenerated => {}
             Event::Cleared => info!("combat: the jam is cleared"),
         }
+    }
+    // VR: what the weapon holds now, for the hands (`crate::HandReload`).
+    if let Some(h) = hand_reload.as_deref_mut() {
+        h.clip = cycle.magazine;
+        h.held = player_count(&sim, c.ammo);
+        h.jammed = cycle.jammed();
     }
     // Also apply ForceWeaponJamAnim / ForceJamAnim if a handler invoked during Event::Fired
     // (e.g. OnFire, SetOnFireWeaponEventHandler, ShowOff:OnFireWeapon) requested a jam.
@@ -6422,27 +6536,41 @@ fn melee(
     // VATS mode's swing due now: one tap of Use (vats-mode.md §16.2).
     let vats_tap = vats.as_deref_mut().is_some_and(|v| v.take_swing());
     let was_held = std::mem::take(&mut anim.attack_held);
-    let Some(id) = c.weapon.filter(|_| c.melee) else {
+    // VR: a bare fist (the left one whatever the right holds, the right one with the weapon
+    // holstered) strikes as the unarmed attack, the Fists (FNVVR Reborn's `VrBareHand`):
+    // only its touches, no swing of the weapon in hand.
+    let bare: Vec<crate::hand_melee::BladeSweep> = hand.as_deref().map_or_else(Vec::new, |h| h.bare.iter().flatten().copied().collect());
+    let armed = c.weapon.filter(|_| c.melee);
+    let bare_only = armed.is_none() || !anim.ready;
+    let Some(id) = armed.filter(|_| anim.ready).or_else(|| c.fists.filter(|_| !bare.is_empty())) else {
+        if armed.is_some() {
+            c.swings.reset();
+            anim.swing = None;
+        }
         melee_loop_sound(&mut c.melee_loop, None, &mut loops);
         return;
     };
-    if !anim.ready {
+    if bare_only && armed.is_some() {
         c.swings.reset();
         anim.swing = None;
-        melee_loop_sound(&mut c.melee_loop, None, &mut loops);
-        return;
     }
-    let mut w = c.player_stats(id).expect("weapon present");
+    let Some(mut w) = c.player_stats(id) else { return };
     // VR: the hands' blades (`hand_melee`): what they touch takes the blows. An automatic
     // weapon keeps the trigger (nvforever vr/hands.rs reads `melee_auto`).
-    let blades: Vec<crate::hand_melee::BladeSweep> = hand.as_deref().map_or_else(Vec::new, |h| h.blades.iter().flatten().copied().collect());
+    let blades: Vec<crate::hand_melee::BladeSweep> = if bare_only {
+        bare
+    } else {
+        // With a melee weapon in hand its blade strikes; a free fist's touches are left out
+        // [design: they would take the weapon's blow].
+        hand.as_deref().map_or_else(Vec::new, |h| h.blades.iter().flatten().copied().collect())
+    };
     if let Some(h) = hand.as_deref_mut().filter(|h| h.melee_auto != w.automatic) {
         h.melee_auto = w.automatic;
     }
     // VR: the hand's charged swing (nvforever vr/hands.rs) is a power attack if the player has
     // its action points, which it spends ([`hand_power_cost`]); short of them, a plain swing
     // and a word on the HUD (FNVVR Reborn's `VrPowerAttackRules`). God mode pays nothing.
-    let power_swing = hand.as_deref().is_some_and(|h| h.power_swing) && control.trigger;
+    let power_swing = !bare_only && hand.as_deref().is_some_and(|h| h.power_swing) && control.trigger;
     let new_power = power_swing && !*power_was;
     *power_was = power_swing;
     let mut hand_power = false;
@@ -6467,6 +6595,9 @@ fn melee(
     script_weapon_on_hit(game_ref, id, &mut w);
     // The clip the body timed for the swing playing; a new swing runs on the weapon's
     // own timing until the body has read its clip (the next frame).
+    let mut strike = None;
+    // A bare fist's touches alone: the weapon in hand (a gun) keeps its own timing.
+    if !bare_only {
     // The Modify Attack Speed perks (Slayer, Melee Hacker …) speed the swing as the
     // weapon's own multipliers do; the body plays the swing clip at the same rate.
     let (atk, by) = player_weapon_perk(script.as_deref_mut(), &mut sim, fnv_game::perks::MODIFY_ATTACK_SPEED, id, 1.0);
@@ -6496,7 +6627,6 @@ fn melee(
     let instant_power = (blocking && tweaks.as_ref().is_some_and(|t| t.power_attack_if_blocking)) || hand_power;
     let own_dt = dt * vats.as_deref().map_or(1.0, |v| v.player_rate());
     let input = MeleeInput { trigger: (control.trigger || vats_tap) && !broken_in_hand(&sim, id), dt: own_dt, forward, right, first: &first, rolls: [c.swing_rng.next_f32(), c.swing_rng.next_f32()], power_override: w.power_attack_override.as_deref(), blocking, instant_power, automatic: w.automatic.then(|| automatic_blow_interval(&w)) };
-    let mut strike = None;
     for e in c.swings.tick(input, &c.tuning, SwingTiming::of(None, None, None, speed, fallback)) {
         match e {
             MeleeEvent::Started { stem, power, chained } => {
@@ -6563,6 +6693,7 @@ fn melee(
             MeleeEvent::Strike { power } => strike = Some(power),
             MeleeEvent::Ended => {}
         }
+    }
     }
     // VR: the blade's touches are the blows (`hand_melee`, FNVVR Reborn's `VrMeleeSwing`):
     // the game's own strike lands nowhere; a touch strikes at once, a power blow during a

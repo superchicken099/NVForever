@@ -1909,6 +1909,11 @@ struct Motion {
     /// The attack, reload, reload round and spin-up counts last acted on (`WeaponAnim`).
     attacks_seen: u32,
     reloads_seen: u32,
+    /// The weapon's reload clip and its round-by-round opening clip in the rig in view, as
+    /// read this frame (VR's hands read the weapon parts' motion from them, vr/magazine.rs).
+    reload_clips: (Option<Arc<Clip>>, Option<Arc<Clip>>),
+    /// The weapon's attack clip (VR's arming of a grenade or mine plays its sounds).
+    attack_clip: Option<Arc<Clip>>,
     reload_rounds_seen: u32,
     jams_seen: u32,
     spin_ups_seen: u32,
@@ -2025,6 +2030,8 @@ impl Default for Motion {
             bed_eye_pulled: false,
             attacks_seen: 0,
             reloads_seen: 0,
+            reload_clips: (None, None),
+            attack_clip: None,
             reload_rounds_seen: 0,
             jams_seen: 0,
             spin_ups_seen: 0,
@@ -2198,6 +2205,17 @@ impl PlayerBody {
         Some(HeldRig { root: rig.root, lens: rig.lens, posed_root, weapon: rig.weapon_node_at(posed_root, &[])?, muzzle: rig.muzzle_at(posed_root), support, prefix: self.motion.prefix })
     }
 
+    /// VR's hands (vr/magazine.rs): the weapon's reload clip and, for one loaded round by
+    /// round, its opening clip, in the rig in view.
+    pub fn reload_clips(&self) -> (Option<Arc<Clip>>, Option<Arc<Clip>>) {
+        self.motion.reload_clips.clone()
+    }
+
+    /// VR's arming of a grenade or mine (vr/throw_arm.rs): the weapon's attack clip.
+    pub fn attack_clip(&self) -> Option<Arc<Clip>> {
+        self.motion.attack_clip.clone()
+    }
+
     /// The equipped weapon's animation prefix, drawn or not ("h2h" with none; VR's holsters,
     /// vr/hands.rs).
     pub fn weapon_prefix(&self) -> &'static str {
@@ -2232,6 +2250,32 @@ impl PlayerBody {
     pub fn first_person_node(&self, name: &str) -> Option<Entity> {
         let rig = self.body.as_ref()?.first.as_ref()?;
         rig.animator.skel.by_name.get(name).and_then(|&b| rig.animator.nodes.get(b).copied())
+    }
+
+    /// VR's hands (vr/free_hands.rs): the first-person rig's root, the lens nodes above it
+    /// and where [`pose_rig`] placed the root this frame (game space), with or without a
+    /// weapon in the hand.
+    pub fn first_person_placed(&self) -> Option<(Entity, Option<[Entity; 2]>, Transform, Option<Entity>)> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        Some((rig.root, rig.lens, rig.posed_root?, rig.weapon_model))
+    }
+
+    /// VR's hands (vr/free_hands.rs): a first-person bone `name`'s entity, its pose in the
+    /// rig root's frame as animated this frame, and its parent's (the root's frame).
+    pub fn first_person_bone(&self, name: &str) -> Option<(Entity, Affine3A, Affine3A)> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        let a = &rig.animator;
+        let &b = a.skel.by_name.get(name)?;
+        let parent = a.skel.parents.get(b).copied().flatten().map_or(Affine3A::IDENTITY, |p| a.model_space(p));
+        Some((*a.nodes.get(b)?, a.model_space(b), parent))
+    }
+
+    /// The first-person arms' bones by entity: their names (VR's sleeve cut,
+    /// vr/free_hands.rs; the bone entities carry no `Name`).
+    pub fn first_person_bone_names(&self) -> Option<std::collections::HashMap<Entity, String>> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        let a = &rig.animator;
+        Some(a.skel.by_name.iter().filter_map(|(n, &b)| Some((*a.nodes.get(b)?, n.clone()))).collect())
     }
 
     /// The real arms rig available for hidden draws [design: pipboy_arm.rs].
@@ -3549,6 +3593,24 @@ fn biped_part_slots(actors: &fnv_actor::ActorForms, part: &fnv_actor::resolve::P
     }
 }
 
+/// The draw and holster clips play at once (VR, vr/weapon_drawn.rs: the weapon is held in
+/// the hand, the clips only delay the first shot) [observed: the user's FNVVR fork,
+/// vr_weapon_drawn.h].
+pub static INSTANT_EQUIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How much faster than their own rate the clips play then: over in a frame.
+const INSTANT_EQUIP_RATE: f32 = 1000.0;
+
+/// The Pip-Boy's biped slot (as `nvf_play::pipboy` `PIPBOY_SLOT`).
+const PIPBOY_SLOT: u32 = 1 << 6;
+
+/// A shape of the first-person arms: the CPU copy of its mesh (the drawn one keeps no CPU
+/// data) and whether it is the Pip-Boy's.
+#[derive(Component, Clone)]
+pub struct FirstPersonShape {
+    pub cpu: Arc<Mesh>,
+    pub pipboy: bool,
+}
+
 /// Render visibility of a player mesh under the script's slot mask. The ordinary
 /// visibility remains writable by the NIF mirror and the Pip-Boy lights while masked.
 #[derive(Component)]
@@ -3808,6 +3870,12 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         // player's.
         for e in &spawned.drawn {
             commands.entity(*e).insert((RenderLayers::layer(ARMS_LAYER), crate::pipboy_ready::PipBoyShape));
+        }
+        // The shapes' CPU copies, for VR's sleeve cut (vr/free_hands.rs `gather_arms`).
+        // The Pip-Boy: its slot, or a part with the Pip-Boy's own shapes (pipboy_arm.rs).
+        let pipboy: Vec<bool> = uses.iter().enumerate().map(|(p, u)| slots.get(p).is_some_and(|s| s & PIPBOY_SLOT != 0) || u.part.shapes.iter().any(|s| s.name.as_deref().and_then(crate::pipboy_arm::part).is_some())).collect();
+        for ((&e, &p), &s) in spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of) {
+            commands.entity(e).insert(FirstPersonShape { cpu: uses[p].part.shapes[s].cpu.clone(), pipboy: pipboy[p] });
         }
         for ((&e, &p), &s) in spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of) {
             let shape = &uses[p].part.shapes[s];
@@ -6037,7 +6105,8 @@ fn drive_body(
     // times the player's Agility (the original's), or with Weapon Handling the weapon's
     // weight and the attributes by its class (`nvf_play::inertia::MovementInertia::equip_rate`).
     let equip_pace = inertia.as_deref().map_or(1.0, |i| i.equip_rate());
-    let eq = if anim.equip_rate > 0.0 { anim.equip_rate } else { 1.0 } * equip_pace;
+    let instant = if INSTANT_EQUIP.load(std::sync::atomic::Ordering::Relaxed) { INSTANT_EQUIP_RATE } else { 1.0 };
+    let eq = if anim.equip_rate > 0.0 { anim.equip_rate } else { 1.0 } * equip_pace * instant;
     // With movement inertia the clip is played along its curve (`equip_curve`, `Frame::equip_at`):
     // the weapon changes hands when the curve reaches the clip's own moment for it.
     let warped = inertia.as_deref().is_some_and(|i| i.smooth_hands());
@@ -6105,6 +6174,8 @@ fn drive_body(
         attack_clip.as_ref().and_then(|c| c.keys.attach),
     );
     anim.timing.jam_len = jam_len;
+    m.reload_clips = (reload_clip.as_ref().map(|c| c.clip.clone()), reload_open.as_ref().map(|c| c.clip.clone()));
+    m.attack_clip = attack_clip.as_ref().map(|c| c.clip.clone());
     anim.ejects_on_key = attack_clip.as_ref().is_some_and(|c| c.keys.eject.is_some());
     anim.timed = Some(attack.to_string());
     anim.ready = m.hands.phase == WeaponPhase::Drawn && m.hands.in_hand;
