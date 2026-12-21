@@ -1,7 +1,9 @@
 # VR mode (`--vr`)
 
-NVForever in a VR headset through OpenXR, porting the behaviour of the FNVVR Reborn mod
-(a D3D9/DXVK mod for the original game) as the engine's own features. Only Reborn's design
+NVForever in a VR headset through OpenXR, porting the behaviour of the
+[FNVVR Reborn](https://github.com/df4l/FNVVR) mod by df4l (a D3D9/DXVK mod for the original
+game) as the engine's own features. The port has df4l's approval; the credit and Reborn's
+licence notice are in [LEGAL.md](../../LEGAL.md#fnvvr-reborn-ported-with-permission). Only Reborn's design
 and behaviour are carried over; its hooks into the original executable have no meaning here.
 
 Code: `engine/nvforever/src/vr/`.

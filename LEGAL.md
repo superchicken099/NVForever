@@ -180,6 +180,34 @@ public files (its scripts, menus, plugin and meshes), described first in plain l
 of the mods is shipped: the player installs the mods from Nexus Mods, and the game plays
 with their records, models and sounds. The credit is in those notes.
 
+## FNVVR Reborn, ported with permission
+
+NVForever's VR mode (`--vr`, [docs/design/vr.md](docs/design/vr.md)) ports the features of
+**[FNVVR Reborn](https://github.com/df4l/FNVVR)** by **[df4l](https://github.com/df4l)**, a VR
+mod for the original game built into a fork of DXVK. Reborn's design, gestures, settings and
+tuning (its distances, angles, delays and the like) are df4l's work. They are what make the
+VR mode play the way it does. df4l approved this port: the owner of this fork asked them and
+reported their approval on 2026-12-21.
+
+**How.** The VR code in `engine/nvforever/src/vr/` is a rewrite in Rust, written from
+Reborn's public source and documentation as NVForever's own systems. Reborn's hooks into the
+original executable have no meaning in NVForever and were not carried over. This is an
+altered version and is not FNVVR Reborn. Report its bugs here, not to Reborn.
+
+**Licence.** FNVVR Reborn is distributed under the zlib/libpng licence (the licence of DXVK,
+which it forks). That licence allows this use, including inside a GPL program, on three
+conditions: the origin is not misrepresented, altered versions are plainly marked as such,
+and its notice stays in every source distribution. The notice is kept unchanged, with
+Reborn's copyright holders (Philip Rebohle, Joshua Ashton, Robin Kertels and Jeffrey
+Ellison), in
+[engine/nvforever/src/vr/LICENSE-FNVVR-Reborn.txt](engine/nvforever/src/vr/LICENSE-FNVVR-Reborn.txt).
+The VR mode as a whole is part of NVForever and is distributed under NVForever's licence
+(below).
+
+Reborn credits the original FNVVR, the mod it ports and rewrites, and its own contributors
+and testers. See the Credits section of
+[Reborn's README](https://github.com/df4l/FNVVR#credits).
+
 ## Licence
 
 NVForever is free software, licensed under the **GNU General Public License, version 3 or

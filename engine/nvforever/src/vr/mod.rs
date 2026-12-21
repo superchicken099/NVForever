@@ -1,6 +1,11 @@
 //! VR mode (`--vr`): the game in an OpenXR headset, the port of FNVVR Reborn's features
 //! as NVForever's own (docs/design/vr.md).
 //!
+//! FNVVR Reborn is by df4l (<https://github.com/df4l/FNVVR>) and is ported here with their
+//! approval. This code is an altered version, rewritten in Rust; it is not FNVVR Reborn.
+//! Reborn's zlib licence notice is kept in `LICENSE-FNVVR-Reborn.txt` beside this file, and
+//! LEGAL.md has the details.
+//!
 //! Stage 1, built here:
 //! - OpenXR on the renderer's own Vulkan device ([`xr`]), the frame paced by the runtime, both
 //!   eyes drawn by cameras that copy the world camera's settings every frame ([`stereo`]) into
