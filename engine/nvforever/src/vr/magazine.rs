@@ -191,6 +191,8 @@ pub struct VrReload {
     cues: Vec<(Cue, Vec3)>,
     looped: Option<(f32, f32)>,
     no_ammo: bool,
+    /// The name of the ammunition there is none of, for that message.
+    wanted: Option<String>,
     trigger_was: bool,
     a_was: bool,
     x_was: bool,
@@ -198,6 +200,13 @@ pub struct VrReload {
     /// The left hand holds ammunition of a weapon that takes several types: its name and the
     /// rounds held, and whether another type is held (the label above the hand, hand_hud.rs).
     pub label: Option<(String, u32, bool)>,
+}
+
+impl VrReload {
+    /// Where the model's own magazine part sits (Bevy space), when it has one.
+    pub fn well(&self) -> Option<Vec3> {
+        self.geometry.map(|g| g.well)
+    }
 }
 
 /// Before the pad is fed (PreUpdate): the left hand's reload gestures (vr/reload.rs).
@@ -288,6 +297,9 @@ pub fn reload_hands(
     r.cues.extend(ev.cues);
     r.looped = ev.looped;
     r.no_ammo |= ev.no_ammo;
+    if ev.no_ammo {
+        r.wanted = game.ammo.and_then(|a| game.ammo_types.iter().find(|t| t.0 == a)).map(|t| t.1.clone()).filter(|n| !n.is_empty());
+    }
     r.glow = if on { reload::parts_to_work(&r.manual.situation()) } else { reload::Parts::default() };
     r.label = None;
     if r.manual.holds_ammo() && game.ammo_types.len() >= 2 {
@@ -653,11 +665,21 @@ pub fn weapon_parts(
     }
     if std::mem::take(&mut r.no_ammo) {
         play(NO_AMMO_SOUND, state.to_world(&state.head).translation);
+        // The game's own words where the data has the setting; most installs leave it to
+        // the program's default, so the pouch said nothing [observed: rig 2026-12-21].
         let text = sim.as_deref().and_then(|s| match s.forms.settings.get("svatsmessagenoammo") {
             Some(fnv_sim::settings::Setting::Str(t)) if !t.trim().is_empty() => Some(t.trim().to_string()),
             _ => None,
         });
-        if let (Some(c), Some(text)) = (corner.as_deref_mut(), text) {
+        let text = text.unwrap_or_else(|| "You are out of ammunition.".to_string());
+        // With the ammunition's name, so a hand that finds the pouch empty says of what
+        // [owner 2026-12-21: "i cannot grab a new ammo magazine"].
+        let text = match r.wanted.take() {
+            Some(n) => format!("{text} ({n})"),
+            None => text,
+        };
+        if let Some(c) = corner.as_deref_mut() {
+            info!("VR: the pouch is empty: {text:?}");
             c.push(nvf_play::script_events::Note { text, icon: Some(SAD_ICON.into()), seconds: Some(reload::NO_AMMO_TIME), source: nvf_play::script_events::Note::setting_source("sVATSMessageNoAmmo"), ..default() });
         }
     }

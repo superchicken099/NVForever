@@ -860,7 +860,7 @@ fn grab_cursor(
     hud: Option<Res<crate::script_hud::ScriptHud>>,
     look: Option<Res<crate::dialogue::FreeLook>>,
     over_lock: Option<Res<crate::lockpick::PointerOverLock>>,
-    (free_cam, live_tool): (Option<Res<crate::free_cam::FreeCam>>, Option<Res<crate::live_tool::LiveTool>>),
+    (free_cam, live_tool, headset): (Option<Res<crate::free_cam::FreeCam>>, Option<Res<crate::live_tool::LiveTool>>, Option<Res<HeadsetView>>),
     (intro, view, creator, panel, talk, tweaks, vats, photo): (
         Option<Res<crate::intro::Intro>>,
         Option<Res<ViewDriven>>,
@@ -929,7 +929,11 @@ fn grab_cursor(
         info!("pointer: {}{why}", if wanted { "shown" } else { "hidden" });
         *wanted_before = Some((wanted, film));
     }
-    let grab = playing && !driven && !boxed && window.focused && !hud_cursor && !targeting && !glanced && !codemod_modal;
+    // In a headset the view is the head and the controllers play: the desktop's mouse is never
+    // taken (held in the window or hidden over it) [design, owner 2026-12-21: "F:NV Forever in
+    // VR grabs the mouse which should not be the case"].
+    let vr = headset.is_some();
+    let grab = playing && !driven && !boxed && window.focused && !hud_cursor && !targeting && !glanced && !codemod_modal && !vr;
     // Windows cannot lock the cursor in place; confining it still gives raw motion.
     // NativeActivity has no desktop pointer-lock API. Touch supplies look deltas
     // directly; repeatedly requesting a lock makes winit retry/log every frame.
@@ -947,7 +951,7 @@ fn grab_cursor(
     // So does its other tweak over a conversation's choices.
     let message_box = tweaks.as_ref().is_some_and(|t| t.no_pointer_in_message_box) && panel.is_some_and(|p| p.view.is_some()) && window.focused && !driven;
     let message_box = message_box || (tweaks.as_ref().is_some_and(|t| t.no_pointer_in_dialogue) && talk.is_some_and(|t| t.view.is_some()) && window.focused && !driven);
-    let visible = (cfg!(target_os = "android") || (!grab && (wanted || driven || !window.focused || hud_cursor) && !over_lock.is_some_and(|o| o.0))) && !message_box;
+    let visible = vr || ((cfg!(target_os = "android") || (!grab && (wanted || driven || !window.focused || hud_cursor) && !over_lock.is_some_and(|o| o.0))) && !message_box);
     if !cfg!(target_os = "android") && (cursor.grab_mode != mode || cursor.visible != visible) {
         cursor.grab_mode = mode;
         cursor.visible = visible;

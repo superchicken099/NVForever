@@ -33,6 +33,7 @@ impl Plugin for VrInputPlugin {
             .init_resource::<nvf_play::HandReload>()
             .init_resource::<super::magazine::VrReload>()
             .init_resource::<RightHandHolds>()
+            .init_resource::<VrAimPoint>()
             .add_systems(PreUpdate, (super::body::crouch, super::pipboy::wrist, super::throw_arm::arm_throw, super::hands::hands, super::magazine::reload_hands, feed_gamepad, hide_real_pads).chain().before(InputSystems))
             .add_systems(
                 PreUpdate,
@@ -51,7 +52,8 @@ impl Plugin for VrInputPlugin {
                     .after(super::stereo::HeadPlaced)
                     .after(crate::nif_mirror::MirrorSystems)
                     .before(bevy::transform::TransformSystems::Propagate),
-            );
+            )
+            .add_systems(PostUpdate, super::highlights::highlights.after(hold_weapon).before(bevy::transform::TransformSystems::Propagate));
     }
 }
 
@@ -427,6 +429,15 @@ fn feed_gamepad(
     }
     let y = y_press.step(vr.y, time.elapsed_secs(), menus);
     let mut buttons = pad_buttons(&vr, menus, y);
+    // Choosing V.A.T.S. targets, the right stick's click is not the pad's Grab (RS): the
+    // click that opened V.A.T.S. is still held as the buttons turn to the menus' layout,
+    // and read as a new Grab it ended Mark and Fire at once ("vats mode: off (... Grab
+    // pressed)") [observed: rig 2026-12-21].
+    if choosing {
+        if let Some(b) = buttons.iter_mut().find(|(b, _)| *b == GamepadButton::RightThumb) {
+            b.1 = 0.0;
+        }
+    }
     // The laser's trigger is the mouse's button (vr/laser.rs), not the pad's.
     if laser.on_panel || laser.on_pipboy {
         if let Some(b) = buttons.iter_mut().find(|(b, _)| *b == GamepadButton::RightTrigger2) {
@@ -463,10 +474,6 @@ fn feed_gamepad(
         }
         if b.0 == GamepadButton::LeftTrigger2 && !menus && hands.hold_block {
             b.1 = 1.0;
-        } else if b.0 == GamepadButton::LeftTrigger2 && !menus && reload.left_trigger_taken {
-            // The manual reload's trigger aims down no sights [observed: rig 2026-12-16,
-            // each pull at the well and the pouch raised the iron sights].
-            b.1 = 0.0;
         }
     }
     // The prompt at the left hand: its X activates (Reborn's `VrActionFilter`), decided when
@@ -593,7 +600,10 @@ fn pad_buttons(vr: &VrInput, menus: bool, y: YOut) -> [(GamepadButton, f32); 16]
         (GamepadButton::DPadLeft, bf(dpad[2])),
         (GamepadButton::DPadRight, bf(dpad[3])),
         (GamepadButton::RightTrigger2, vr.trigger_r),
-        (GamepadButton::LeftTrigger2, vr.trigger_l),
+        // In play the left trigger is the hands' alone (the magazine, vr/magazine.rs):
+        // sent on, it was the game's Block and aim, whose arm animation twisted the right
+        // hand on the weapon [owner 2026-12-21]. A melee block is the hand before the face.
+        (GamepadButton::LeftTrigger2, if menus { vr.trigger_l } else { 0.0 }),
         (GamepadButton::RightTrigger, bf(rb)),
         (GamepadButton::LeftTrigger, bf(lb)),
         (GamepadButton::South, bf(vr.a)),
@@ -764,11 +774,11 @@ fn place_hands(
     pointing: Res<super::laser::VrLaser>,
     free: Res<super::free_hands::FreeHands>,
     mut marks: Query<(&HandMark, &mut Transform, &mut Visibility), Without<Laser>>,
-    mut lasers: Query<(&mut Transform, &mut Visibility), (With<Laser>, Without<HandMark>)>,
+    mut lasers: Query<(&mut Transform, &mut Visibility, &MeshMaterial3d<StandardMaterial>), (With<Laser>, Without<HandMark>)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut made: Local<bool>,
-    (time, mut free_for, wheel, wrist, hands_state): (Res<Time<Real>>, Local<[f32; 2]>, Option<Res<nvf_play::weapon_wheel::HandWheel>>, Res<super::pipboy::VrPipBoy>, Res<super::hands::VrHands>),
+    (time, mut free_for, wheel, wrist, hands_state, mut point, mut phys, combat): (Res<Time<Real>>, Local<[f32; 2]>, Option<Res<nvf_play::weapon_wheel::HandWheel>>, Res<super::pipboy::VrPipBoy>, Res<super::hands::VrHands>, ResMut<VrAimPoint>, Option<ResMut<nvf_play::phys::PhysState>>, Option<Res<nvf_play::combat::Combat>>),
 ) {
     let upm = super::UNITS_PER_METER;
     if !*made {
@@ -781,7 +791,7 @@ fn place_hands(
             commands.spawn((Name::new("VR hand"), HandMark(i), Mesh3d(hand_mesh.clone()), MeshMaterial3d(hand_mat.clone()), Transform::default(), Visibility::Hidden, layer.clone(), bevy::light::NotShadowCaster));
         }
         let laser_mesh = meshes.add(Cuboid::new(0.003 * upm, 0.003 * upm, LASER_M * upm));
-        let laser_mat = materials.add(StandardMaterial { base_color: Color::srgba(1.0, 0.15, 0.1, 0.6), emissive: LinearRgba::rgb(4.0, 0.4, 0.2), unlit: true, alpha_mode: AlphaMode::Add, ..default() });
+        let laser_mat = materials.add(StandardMaterial { base_color: nvf_play::interface::amber(255.0).with_alpha(0.75), unlit: true, alpha_mode: AlphaMode::Blend, ..default() });
         commands.spawn((Name::new("VR laser"), Laser, Mesh3d(laser_mesh), MeshMaterial3d(laser_mat), Transform::default(), Visibility::Hidden, layer, bevy::light::NotShadowCaster));
         return;
     }
@@ -873,12 +883,33 @@ fn place_hands(
         let d = nvf_play::space::to_game(dir);
         (origin, d)
     });
-    // The weapon's line while playing; in a menu the laser up to the panel or the Pip-Boy
-    // (vr/laser.rs), as long as it reaches.
-    let aims = pointing.on_panel || pointing.on_pipboy;
-    let shown = right.filter(|_| weapon_out).or_else(|| hand_r.filter(|_| state.tracking && aims).map(|h| world_of(&h)));
+    // What the gun's line meets, for the reticle.
+    let gun = combat.is_some_and(|c| c.crosshair_cone.is_some());
+    point.0 = aim.line.filter(|_| gun && playing).map(|(origin, dir)| {
+        let far = super::hand_hud::RETICLE_FAR * upm;
+        let hit = phys.as_deref_mut().and_then(|p| {
+            let mut filter = p.player.as_ref().map_or_else(fnv_phys::Filter::default, |c| fnv_phys::Filter::excluding(c.key()));
+            filter.exclude_layers.insert(fnv_phys::layers::TRIGGER);
+            filter.exclude.extend(p.world.held_key());
+            p.world.queries_for_ray(origin, dir, far, &filter).ray(origin, dir, far, &filter).map(|h| h.distance)
+        });
+        let d = hit.unwrap_or(far);
+        [origin[0] + dir[0] * d, origin[1] + dir[1] * d, origin[2] + dir[2] * d]
+    });
+    // The laser only in menus (vr/laser.rs), up to the panel or the Pip-Boy, as long as it
+    // reaches: none during play [owner 2026-12-21].
+    let shown = hand_r.filter(|_| state.tracking && pointing.menus).map(|h| world_of(&h));
+    // The interface's colour, as the game's settings have it now.
+    let amber = nvf_play::interface::amber(255.0).with_alpha(0.75);
+    for (_, _, m) in &lasers {
+        if materials.get(&m.0).is_some_and(|have| have.base_color != amber) {
+            if let Some(mut have) = materials.get_mut(&m.0) {
+                have.base_color = amber;
+            }
+        }
+    }
     let reach = pointing.hit.map_or(LASER_M, |(_, d)| d.min(LASER_M));
-    for (mut t, mut v) in &mut lasers {
+    for (mut t, mut v, _) in &mut lasers {
         match shown {
             Some(h) => {
                 let dir = h.rotation * Vec3::NEG_Z;
@@ -891,6 +922,11 @@ fn place_hands(
         }
     }
 }
+
+/// Where the gun in the hand points this frame (game space): what it would hit, or far out;
+/// the headset's reticle hangs there (vr/hand_hud.rs). None without a gun.
+#[derive(Resource, Default)]
+pub struct VrAimPoint(pub Option<[f32; 3]>);
 
 /// The right controller's aim pose in the world (Bevy space) while a weapon is out and the
 /// player plays, for [`hold_weapon`].
@@ -913,6 +949,9 @@ pub struct TwoHands {
     /// Where the weapon takes its magazine (Bevy space), for the manual reload
     /// (vr/hands.rs): a gun in the hand this frame.
     pub well: Option<Vec3>,
+    /// The left hand's place on a long gun (Bevy space), for its highlight
+    /// (vr/highlights.rs).
+    pub support: Option<Vec3>,
     /// The weapon's animation prefix while it is in the hand.
     pub prefix: &'static str,
     /// Why the grip held took no weapon has been said, until the grip is let go.
@@ -954,6 +993,7 @@ fn hold_weapon(
     pip: Option<Res<nvf_play::pipboy::PipBoy>>,
 ) {
     held.1.well = None;
+    held.1.support = None;
     // While the Pip-Boy is up the arms hold it, not the gun: both are free hands at their
     // controllers (vr/free_hands.rs), the Pip-Boy on the left wrist [observed: rig 2026-12-16,
     // the rig moved to the right hand by the gun's hold carried the Pip-Boy off to the side].
@@ -1057,6 +1097,7 @@ fn hold_weapon(
         None => None,
     };
     held.1.well = well.map(|w| to_game.inverse() * w);
+    held.1.support = rig.support.map(|s| to_game.inverse() * moved.transform_point(s));
     held.1.prefix = rig.prefix;
     if !*said {
         *said = true;

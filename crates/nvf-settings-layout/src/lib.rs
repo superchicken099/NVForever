@@ -1146,7 +1146,7 @@ pub const SECTIONS: &[Section] = &[
     section(VR_TAB, Some("Turning"), &["vr-turning", "vr-smooth-turn-speed", "vr-snap-turn-angle"]),
     section(VR_TAB, Some("Interface"), &["vr-interface-distance", "vr-interface-size"]),
     section(VR_TAB, Some("Body"), &["vr-sneak", "vr-roomscale"]),
-    section(VR_TAB, Some("Hands"), &["vr-hand-hud", "vr-manual-reload", "vr-pipboy-size"]),
+    section(VR_TAB, Some("Hands"), &["vr-hand-hud", "vr-reticle", "vr-highlight", "vr-manual-reload", "vr-pipboy-size"]),
     section("Code Mods", Some("Asset budget"), &[
         "codemod-asset-budget",
         "codemod-gltf-max-texture-dim",
@@ -1414,7 +1414,7 @@ pub const SIMPLE: &[&str] = &[
     // VR: all of its rows.
     "vr-turning", "vr-smooth-turn-speed", "vr-snap-turn-angle", "vr-interface-distance", "vr-interface-size",
     "vr-sneak", "vr-roomscale",
-    "vr-hand-hud", "vr-manual-reload", "vr-pipboy-size",
+    "vr-hand-hud", "vr-reticle", "vr-highlight", "vr-manual-reload", "vr-pipboy-size",
 ];
 
 /// Whether row `key` (a registered row's key, or a Controls row's table name with its

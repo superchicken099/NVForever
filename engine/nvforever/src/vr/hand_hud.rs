@@ -163,8 +163,60 @@ pub fn prompt_hand(hands: [Option<&Transform>; 2], target: Option<Vec3>, was: us
 /// fork, vr_head_hud.h `vrComputeHeadHudLayout`; vr_stereo_renderer.h `hudMessagesOffset`
 /// 0.25 m over `hudWidth` 1.5 m].
 pub const MESSAGES_SHIFT: f32 = 0.25 / 1.5;
-/// Interface units (of 960 high) left above the middle for the crosshair under the moved half.
-const CROSSHAIR_CLEAR: f32 = 48.0;
+/// Half the side of the square in the panel's middle that is the crosshair's, interface
+/// units (of 960 high): it is cut out of the head panel and hung where the gun points
+/// [owner 2026-12-21: "move the reticle so that it follows where my gun points"].
+const CROSSHAIR_CLEAR: f32 = 96.0;
+/// How far out the reticle hangs when the gun's line meets nothing, metres.
+pub const RETICLE_FAR: f32 = 30.0;
+
+/// The middle of the panel's image that is the crosshair's, pixels [x, y, width, height]:
+/// a square, stopping above the prompt under it.
+pub fn crosshair_square(image: UVec2, prompt: Option<Rect>) -> [i32; 4] {
+    let (w, h) = (image.x as i32, image.y as i32);
+    let half = (CROSSHAIR_CLEAR * image.y.max(1) as f32 / 960.0) as i32;
+    let (cx, cy) = (w / 2, h / 2);
+    let below = prompt.map_or(cy + half, |p| (p.min.y as i32).clamp(cy, cy + half));
+    [cx - half, cy - half, half * 2, below - (cy - half)]
+}
+
+/// The parts of `crop` outside `hole`: above, left, right and below it.
+pub fn around(crop: [i32; 4], hole: [i32; 4]) -> Vec<[i32; 4]> {
+    let [x, y, w, h] = crop;
+    let (left, top) = (hole[0].max(x), hole[1].max(y));
+    let (right, bottom) = ((hole[0] + hole[2]).min(x + w), (hole[1] + hole[3]).min(y + h));
+    if right <= left || bottom <= top {
+        return vec![crop];
+    }
+    [[x, y, w, top - y], [x, top, left - x, bottom - top], [right, top, x + w - right, bottom - top], [x, bottom, w, y + h - bottom]]
+        .into_iter()
+        .filter(|p| p[2] > 0 && p[3] > 0)
+        .collect()
+}
+
+/// The whole panel but the crosshair's square (the HUD not split over the hand).
+pub fn without_crosshair(head_panel: (&Transform, Vec2), image: UVec2, hole: [i32; 4]) -> Vec<PanelQuad> {
+    around([0, 0, image.x as i32, image.y as i32], hole)
+        .into_iter()
+        .map(|crop| {
+            let (pose, size) = panel_part(head_panel.0, head_panel.1, image, crop);
+            PanelQuad { pose: posef(&pose), size, crop: Some(crop) }
+        })
+        .collect()
+}
+
+/// The crosshair's square hung at `at` (stage space), facing the head, as large to the eye as
+/// on the panel `distance` metres ahead.
+pub fn reticle(at: Vec3, head: &Transform, (panel_size, distance): (Vec2, f32), image: UVec2, square: [i32; 4]) -> PanelQuad {
+    let to_head = head.translation - at;
+    let far = to_head.length();
+    let rot = if far > 1e-3 { Transform::default().looking_to(-to_head, Vec3::Y).rotation } else { Quat::IDENTITY };
+    let size = Vec2::new(square[2] as f32 / image.x.max(1) as f32 * panel_size.x, square[3] as f32 / image.y.max(1) as f32 * panel_size.y) * (far / distance.max(0.1));
+    // The square's middle is the crosshair's; cut short under it, the quad sits that much higher.
+    let cut = (square[2] - square[3]) as f32 / square[3].max(1) as f32 * 0.5;
+    let t = Transform::from_translation(at + rot * Vec3::Y * (size.y * cut)).with_rotation(rot);
+    PanelQuad { pose: posef(&t), size, crop: Some(square) }
+}
 
 /// The quads of a frame while playing with the HUD on the hand. `head_panel`: the panel in
 /// front of the head (pose, metres); `image`: its image's size (pixels); `right`: the right
@@ -195,7 +247,7 @@ pub fn quads(
         None => vec![(0, cut)],
     };
     let (w, h) = (image.x as i32, image.y as i32);
-    // Above the crosshair in the middle, which stays whole and in place [design].
+    // Above the crosshair's square in the middle [design].
     let split = ((h as f32 / 2.0 - CROSSHAIR_CLEAR * unit) as i32).clamp(0, cut);
     let shift = ((MESSAGES_SHIFT * w as f32).round() as i32).clamp(0, w / 2);
     for (a, b) in rows.into_iter().filter(|(a, b)| b > a) {
@@ -210,9 +262,10 @@ pub fn quads(
         }
         let low = a.max(split);
         if b > low {
-            let crop = [0, low, w, b - low];
-            let (pose, size) = panel_part(head_panel.0, head_panel.1, image, crop);
-            out.push(PanelQuad { pose: posef(&pose), size, crop: Some(crop) });
+            for crop in around([0, low, w, b - low], crosshair_square(image, places.prompt)) {
+                let (pose, size) = panel_part(head_panel.0, head_panel.1, image, crop);
+                out.push(PanelQuad { pose: posef(&pose), size, crop: Some(crop) });
+            }
         }
     }
     // The wheel where the hand opened it, facing the head.
@@ -313,6 +366,25 @@ mod tests {
         let away = Transform::from_translation(Vec3::new(0.0, 1.3, -0.3)).looking_to(Vec3::new(0.0, 1.0, 1.0), Vec3::Y);
         assert!(g.update(Some(&head), Some(&away), 0.3));
         assert!(!g.update(Some(&head), Some(&away), 0.11));
+    }
+
+    #[test]
+    fn the_crosshair_is_cut_from_the_panel_and_hung_where_the_gun_points() {
+        let image = UVec2::new(1600, 960);
+        let square = crosshair_square(image, None);
+        assert_eq!(square, [704, 384, 192, 192]);
+        // It stops above the prompt under it.
+        assert_eq!(crosshair_square(image, Some(Rect::new(700.0, 500.0, 900.0, 560.0))), [704, 384, 192, 116]);
+        // The rest of the panel, without overlap or gap.
+        let parts = around([0, 0, 1600, 960], square);
+        assert_eq!(parts.iter().map(|p| p[2] * p[3]).sum::<i32>(), 1600 * 960 - 192 * 192);
+        assert!(parts.iter().all(|p| around(*p, square) == [*p]));
+        assert_eq!(around([0, 0, 100, 100], square), [[0, 0, 100, 100]]);
+        // As large to the eye far off as on the panel, and facing the head.
+        let head = Transform::from_translation(Vec3::new(0.0, 1.6, 0.0));
+        let q = reticle(Vec3::new(0.0, 1.6, -16.0), &head, (Vec2::new(1.6, 0.96), 1.6), image, square);
+        assert!((q.size - Vec2::splat(1.92)).length() < 1e-4, "{}", q.size);
+        assert!((q.pose.position.z + 16.0).abs() < 1e-4 && (q.pose.position.y - 1.6).abs() < 1e-4);
     }
 
     #[test]

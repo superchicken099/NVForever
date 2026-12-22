@@ -153,7 +153,7 @@ Donations buy nothing extra; you still need your own copy of the game.
 
 ## Credits
 
-The VR mode (`--vr`) is a port of **[FNVVR Reborn](https://github.com/df4l/FNVVR)** by
+The VR mode (`-vr` or `--vr` on the command line; without it, the flat game) is a port of **[FNVVR Reborn](https://github.com/df4l/FNVVR)** by
 **[df4l](https://github.com/df4l)**, made with their approval. Reborn's design, gestures and
 tuning are df4l's work, rewritten here in Rust as NVForever's own features. This is an
 altered version, not Reborn itself, so report its bugs here. See

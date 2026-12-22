@@ -2330,6 +2330,14 @@ impl Combat {
         self.forms.chain(self.weapon?, self.ammo)?.projectile
     }
 
+    /// The weapon in hand and its attack's AP before the perks (`fnv_combat::vats::shot_ap_cost`):
+    /// what bullet time drains (`crate::vats_mode::bullet_time`). The Fists count.
+    pub fn attack_ap(&self) -> Option<(FormId, f32)> {
+        let id = self.weapon?;
+        let w = self.player_stats(id)?;
+        Some((id, fnv_combat::vats::shot_ap_cost(&w, &self.rules.ap_attack)))
+    }
+
     /// The weapon in hand as VATS mode needs it (docs/design/vats-mode.md §3, §7, §16), or
     /// why it cannot enter: a gun with a firing cycle that fires a projectile, not
     /// reloading or jammed, a round loaded; a melee or unarmed weapon (the Fists too); a

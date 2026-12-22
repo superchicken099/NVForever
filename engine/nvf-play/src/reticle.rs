@@ -582,6 +582,11 @@ pub fn under_bar(t: &Targeted, bar_form_id: u32) -> bool {
     t.form_id == bar_form_id
 }
 
+/// The crosshair's style while this exists and holds one, over the player's own, which is
+/// left as saved (nvforever vr/hand_hud.rs: the headset's "Dot" reticle).
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct CrosshairOverride(pub Option<CrosshairStyle>);
+
 /// Whether the crosshair's arrows part with the weapon's spread (module notes).
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct DynamicCrosshair(pub bool);
@@ -841,7 +846,7 @@ fn draw(
     (combat, hostile, bar, camera, time, dynamic, control): (Option<Res<crate::combat::Combat>>, Option<Res<crate::hud_target::AimHostile>>, Option<Res<crate::hud_target::HudTarget>>, Query<&Projection, With<crate::PlayerCamera>>, Res<Time>, Option<Res<DynamicCrosshair>>, Option<Res<crate::control::PlayerControl>>),
     (mut spread, mut tile_logged): (Local<f32>, Local<Option<bool>>),
     mut logged: Local<(bool, i32, bool, Option<String>, Option<bool>, Option<String>, Option<CrosshairStyle>, Option<bool>)>,
-    (locks, bindings, creator, sights, scope, driven, kill_cam, tweaks, vats): (
+    (locks, bindings, creator, sights, scope, driven, kill_cam, tweaks, vats, forced): (
         Option<Res<ControlLocks>>,
         Option<Res<crate::bindings::Bindings>>,
         Option<Res<crate::creator::CreatorMenu>>,
@@ -851,6 +856,7 @@ fn draw(
         Option<Res<crate::kill_cam::KillCam>>,
         Option<Res<crate::tweaks::TweakSettings>>,
         Option<Res<crate::vats_mode::VatsMode>>,
+        Option<Res<CrosshairOverride>>,
     ),
     data: Option<Res<GameData>>,
     mut images: ResMut<Assets<Image>>,
@@ -936,8 +942,12 @@ fn draw(
     let reloading = tweaks.as_ref().is_some_and(|t| t.hide_crosshair_reloading) && combat.as_deref().is_some_and(crate::combat::Combat::player_reloading);
     // The player's tweak keeps it down the iron sights (a scope still hides it) [design: docs/design/tweaks.md].
     let keep = tweaks.as_ref().is_some_and(|t| t.crosshair_when_aiming);
-    let look = chosen.as_deref().copied().unwrap_or_default();
-    let style = style.map_or_else(CrosshairStyle::default, |s| *s);
+    let mut look = chosen.as_deref().copied().unwrap_or_default();
+    let forced = forced.and_then(|f| f.0);
+    if forced.is_some() {
+        look.shotgun_style = 0;
+    }
+    let style = forced.unwrap_or_else(|| style.map_or_else(CrosshairStyle::default, |s| *s));
     let dynamic = dynamic.is_none_or(|d| d.0);
     let third = control.as_ref().is_some_and(|c| c.third_person_view());
     let situation = look::Situation {
@@ -950,6 +960,12 @@ fn draw(
         keep_down_sights: keep,
     };
     let plain = look::shown(dynamic, style, &look, situation);
+    // The headset's dot is the big one: the player's sizes are about a pixel of a panel
+    // seen there [observed: rig 2026-12-21].
+    let plain = match forced {
+        Some(CrosshairStyle::Dot) if plain != look::Shown::Hidden => look::Shown::dot(look::BIG_DOT),
+        _ => plain,
+    };
     // Hidden down the sights or by a scope: the crosshair and its prompt go, as before.
     let sights = (plain == look::Shown::Hidden && ((situation.sights && !keep) || scoped)) || reloading;
     if sights != logged.2 {

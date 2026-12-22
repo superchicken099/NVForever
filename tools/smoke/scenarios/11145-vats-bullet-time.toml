@@ -1,0 +1,20 @@
+[[scenario]]
+name = "vats-bullet-time"
+source = "owner 2026-12-21: a third V.A.T.S. style, Bullet Time (docs/design/vats-mode.md §22)"
+note = "Bullet Time style, two dogs fighting the player, the 10mm pistol (0000434F) with 60 rounds, no god mode so the AP drain shows (the player's Health raised to 5000 instead). V before the weapon is out is refused; V turns it on (the clock at 0.40), two shots, V turns it off (the clock jumps back to 1); V again runs it until the AP are gone. Written 2026-12-21"
+areas = ["vats", "combat"]
+paths = ["engine/nvf-play/src/vats_mode/bullet_time.rs", "engine/nvf-play/src/vats_mode.rs", "engine/nvf-play/src/script.rs", "engine/nvf-play/src/vats_classic.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "3:combat:0x000F573F:player,3:combat:0x0013E5BB:player,3.2:set_av:0x000F573F:Health:2000,3.2:set_av:0x0013E5BB:Health:2000,3.3:set_av:0x00000014:Health:5000", NVF_PLAY_TEST_EQUIP = "0000434F", NVF_PLAY_TEST_GIVE = "00004241:60", NVF_PLAY_TEST_CONTROL = "4:weapon,8.4:aimactor,9.4:aimactor", NVF_PLAY_TEST_KEYS = "2.5:v,8:v,8.5:mouse-left,9.5:mouse-left,11:v,12:v", NVF_PLAY_TEST_VATS_STYLE = "bullet-time" }
+args = ["--cell", "Goodsprings", "--pos=-45600,65000,7000", "--play", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "000F573F,0013E5BB"]
+run_seconds = 30
+order = [[
+  { re = 'bullet time: refused: the weapon is away', label = "V with the weapon away is refused" },
+  { re = 'bullet time: on \([0-9.]+ AP a second, [0-9]+ AP; the world at 0\.40, the player at 0\.65\)', label = "V turns bullet time on" },
+  { re = 'bullet time: off \(the key again; [0-9.]+ AP taken\)', label = "V again turns it off" },
+  { re = 'time multiplier: the clock jumps 0\.40 -> 1\.00', label = "the clock back at full speed" },
+  { re = 'bullet time: on \(', label = "on again" },
+  { re = 'bullet time: off \(out of Action Points; [0-9.]+ AP taken\)', label = "it ends when the AP run out" },
+]]
+expect = [
+  { text = "vats mode: on", count = 0, label = "V.A.T.S. never starts in the Bullet Time style" },
+]

@@ -1303,3 +1303,36 @@ ends it where it is, its explosion going off there as the player's (`Combat::sho
 With Mines Too, an armed mine lying in the world is marked as a placed object (§20) and
 the shot sets it off as any destructible. The classic style's target list still holds
 actors only.
+
+## 22. Bullet Time (a third style, 2026-12-21)
+
+The settings page's "V.A.T.S. style" has a third choice, Bullet Time (`vats-style=Bullet
+Time`), in the flat game and in VR alike [design, owner 2026-12-21: "a switch to toggle
+between standard VATS and bullet time ... available in 2D and VR"]. With it the V.A.T.S.
+key (V; a controller's VATS button; in VR the right stick's click) does not start V.A.T.S.:
+it turns slow motion on and off while the player aims and fires as usual
+(`engine/nvf-play/src/vats_mode/bullet_time.rs`, `vats_mode::bullet_frame`).
+
+- **Speeds:** the world at 0.40 of real time; the player (movement, attacks, reloads) at
+  0.65, through the same player time scale Turbo uses (`script::PlayerTimeScale`).
+- **AP:** it starts only with a weapon out and at least one drain's AP; every real second it
+  takes half the weapon's attack AP after the Action Point Cost perks; short of that it
+  takes what is left and ends. AP do not regenerate while it runs [hypothesis].
+- **Ends:** the key again, the weapon put away, a menu, a conversation or a script's menu,
+  death, a script disabling fighting, Turbo.
+- **Sounds:** `UIVATSEnter`, `UIVATSExit`, `UIVATSInsufficientAP` (`UIVATSEnterFail`
+  without a weapon out).
+- **Log:** `bullet time: on (…)`, `bullet time: off (…)`, `bullet time: refused: …`.
+
+The model is the mod "VATS Alternative - Bullet Time" 2.6 (Nexus 62278) in its key toggle
+mode, with the owner's own tuning of it in their earlier build (fTimeFactor 40,
+fTimeFactorPlayer 65, fAPMult 50) [observed: the mod's INI and scripts]. Not taken: its
+perk rewrites, its aim trigger mode, its optional V.A.T.S. bonuses and screen filter.
+
+**VR (2026-12-21).** In a headset, Mark and Fire's marks and its preview of a target's body
+parts are picked along the weapon's line from the tracked hand (`HandAim::line`,
+`VatsMode::aim_ray`), not the view's centre, which is the head's [design, owner 2026-12-21:
+"make Mark and Fire in VR mark where the gun points"]. The right stick's click that opens
+V.A.T.S. is not the pad's Grab while targets are chosen (nvforever `vr/input.rs`): held over
+into the menus' layout it read as a new Grab and closed Mark and Fire at once [observed: rig
+2026-12-21].

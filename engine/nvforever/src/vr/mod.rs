@@ -40,11 +40,13 @@ pub mod hands;
 pub mod input;
 pub mod fingers;
 pub mod free_hands;
-pub mod laser;
+pub mod highlights;
+mod laser;
 pub mod limb_hold;
 pub mod manhandle;
 pub mod magazine;
 pub mod pipboy;
+pub mod preview;
 pub mod reload;
 pub mod pipboy_touch;
 pub mod render;
@@ -277,6 +279,7 @@ impl Plugin for VrPlugin {
             .init_resource::<nvf_play::vanity::IdleVanityOff>()
             .init_resource::<nvf_play::player::HeadsetView>()
             .init_resource::<nvf_play::hud::HudPlaces>()
+            .init_resource::<nvf_play::reticle::CrosshairOverride>()
             .init_resource::<nvf_play::hud::HeadHudMeters>()
             .init_resource::<nvf_play::HandPointer>()
             .init_resource::<nvf_play::head_follow::HeadFollow>()
@@ -302,8 +305,11 @@ impl Plugin for VrPlugin {
             .add_systems(PostUpdate, binoculars::binoculars.after(stereo::HeadPlaced).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(First, (poll_events, wait_frame).chain().run_if(resource_exists::<XrSession>))
             .add_systems(Last, schedule_end.run_if(resource_exists::<XrSession>))
-            .add_plugins((input::VrInputPlugin, stereo::StereoPlugin));
+            .add_plugins((input::VrInputPlugin, stereo::StereoPlugin))
+            // The desktop window's preview of the left eye (preview.rs).
+            .add_plugins(bevy::render::extract_component::ExtractComponentPlugin::<preview::VrPreview>::default());
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app.add_systems(bevy::core_pipeline::Core2d, preview::preview_blit.after(bevy::core_pipeline::upscaling::upscaling));
             render_app.add_systems(
                 Render,
                 (

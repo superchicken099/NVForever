@@ -27,10 +27,14 @@ pub enum VatsStyle {
     Classic,
     /// NVForever's own slow-time mark and fire (docs/design/vats-mode.md).
     DeadEye,
+    /// Not V.A.T.S.: the key turns slow motion on and off while the player aims and fires
+    /// (`crate::vats_mode::bullet_time`, vats-mode.md §22) [design, owner 2026-12-21: "a
+    /// switch to toggle between standard VATS and bullet time ... available in 2D and VR"].
+    BulletTime,
 }
 
 impl VatsStyle {
-    pub const ALL: [VatsStyle; 2] = [VatsStyle::Classic, VatsStyle::DeadEye];
+    pub const ALL: [VatsStyle; 3] = [VatsStyle::Classic, VatsStyle::DeadEye, VatsStyle::BulletTime];
 
     /// The style's name on the settings page and in NVForever.ini [design: NVForever's own
     /// words. The slow-time style's is not the name of the mechanic it is modelled on,
@@ -40,6 +44,8 @@ impl VatsStyle {
         match self {
             VatsStyle::Classic => "Classic",
             VatsStyle::DeadEye => "Mark and Fire",
+            // The owner's word for it, and the reference mod's (bullet_time.rs).
+            VatsStyle::BulletTime => "Bullet Time",
         }
     }
 
@@ -50,6 +56,7 @@ impl VatsStyle {
         match n.as_str() {
             "classic" => Some(VatsStyle::Classic),
             "markandfire" | "deadeye" => Some(VatsStyle::DeadEye),
+            "bullettime" => Some(VatsStyle::BulletTime),
             _ => None,
         }
     }
@@ -310,7 +317,7 @@ pub fn register(app: &mut App) {
             // (0000017D) and `HelpVATS2`, whose names are "V.A.T.S." and "V.A.T.S. --
             // Advanced" (`fnvtool esm inventory`); #1740, LEGAL.md]; "style" is ours.
             label: "V.A.T.S. style",
-            note: "What the V.A.T.S. key starts. Classic: the world stops and you pick body parts to hit. Mark and Fire: time runs very slowly while you mark targets.",
+            note: "What the V.A.T.S. key starts. Classic: the world stops and you pick body parts to hit. Mark and Fire: time runs very slowly while you mark targets. Bullet Time: slow motion on and off, using AP.",
             switches: "",
             get: |_| false,
             set: |_, _| {},

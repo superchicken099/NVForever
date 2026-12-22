@@ -141,6 +141,8 @@ pub fn spawn_eyes(commands: &mut Commands, shared: &XrShared, size: UVec2) {
         ));
         world.insert_resource(InterfacePanel { size: isize });
         info!("VR: eye cameras and the interface panel made");
+        // The desktop window shows the left eye (preview.rs).
+        super::preview::spawn(world);
         // The interface lays out and reads its pointer by the window's size; the panel keeps
         // the window's first size, so the window keeps it too, whatever the OS does to it
         // [observed: rig 2026-12-16, the window made full screen at 3440x1440 and then
@@ -631,7 +633,7 @@ fn place_panel(
     panel: Option<Res<InterfacePanel>>,
     comfort: Res<super::comfort::VrComfort>,
     mut info: ResMut<super::XrFrameInfo>,
-    (vr, places, mut hud, hands, mut head_meters): (Res<super::input::VrInput>, Option<Res<nvf_play::hud::HudPlaces>>, ResMut<super::hand_hud::HandHud>, Res<super::hands::VrHands>, Option<ResMut<nvf_play::hud::HeadHudMeters>>),
+    (vr, places, mut hud, hands, mut head_meters, aim_point, forced): (Res<super::input::VrInput>, Option<Res<nvf_play::hud::HudPlaces>>, ResMut<super::hand_hud::HandHud>, Res<super::hands::VrHands>, Option<ResMut<nvf_play::hud::HeadHudMeters>>, Res<super::input::VrAimPoint>, Option<ResMut<nvf_play::reticle::CrosshairOverride>>),
     (play, paused, vats, pip, console): (
         Option<Res<State<nvf_play::PlayState>>>,
         Option<Res<nvf_play::pause::Paused>>,
@@ -676,7 +678,17 @@ fn place_panel(
     } else {
         let turned = (state.yaw_base - placed.yaw).abs() > 1e-3;
         let moved = speaker != placed.speaker || (speaker.is_some() && (turned || (placed.towards.is_none() && face.is_some())));
-        if placed.at.is_none() || placed.size != panel.size || placed.width != width || moved {
+        // A panel left out of view comes to the head: the headset was lying on a desk, or
+        // the player sat elsewhere, when the menu appeared [owner 2026-12-21: "i cannot see
+        // the main menu in VR"]. Not a conversation's, which belongs to its speaker.
+        let lost = speaker.is_none() && placed.at.is_some_and(|(p, _)| out_of_view(&state.head, Vec3::new(p.position.x, p.position.y, p.position.z), placed.head));
+        placed.lost_for = if lost { placed.lost_for + time.delta_secs() } else { 0.0 };
+        let fetch = placed.lost_for >= LOST_SECONDS;
+        if fetch {
+            info!("VR: the menu's panel was out of view: it comes to where you look now");
+        }
+        if placed.at.is_none() || placed.size != panel.size || placed.width != width || moved || fetch {
+            (placed.head, placed.lost_for) = (state.head.translation, 0.0);
             let level = level_head(&state.head);
             let pose = match face {
                 Some(f) => panel_pose_towards(&level, f, comfort.panel_distance, MAX_SPEAKER_PITCH),
@@ -702,7 +714,14 @@ fn place_panel(
             m.on = comfort.hand_hud;
         }
     }
-    match places.filter(|_| playing && comfort.hand_hud) {
+    if let Some(mut f) = forced {
+        let want = (comfort.reticle == super::comfort::Reticle::Dot).then_some(nvf_play::reticle::CrosshairStyle::Dot);
+        if f.0 != want {
+            f.0 = want;
+        }
+    }
+    let split = places.as_ref().filter(|_| playing && comfort.hand_hud);
+    match split {
         Some(places) => {
             let head_panel = Transform::from_translation(Vec3::new(pose.position.x, pose.position.y, pose.position.z))
                 .with_rotation(Quat::from_xyzw(pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w));
@@ -712,8 +731,21 @@ fn place_panel(
         }
         None => {
             hud.prompt_left = false;
-            info.quads.push(super::render::PanelQuad { pose, size, crop: None });
+            if playing {
+                let head_panel = Transform::from_translation(Vec3::new(pose.position.x, pose.position.y, pose.position.z))
+                    .with_rotation(Quat::from_xyzw(pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w));
+                let square = super::hand_hud::crosshair_square(panel.size, places.as_ref().and_then(|p| p.prompt));
+                info.quads = super::hand_hud::without_crosshair((&head_panel, size), panel.size, square);
+            } else {
+                info.quads.push(super::render::PanelQuad { pose, size, crop: None });
+            }
         }
+    }
+    // The crosshair, hung where the gun points (vr/hand_hud.rs).
+    if let Some(at) = aim_point.0.filter(|_| playing && comfort.reticle != super::comfort::Reticle::Off) {
+        let square = super::hand_hud::crosshair_square(panel.size, places.as_ref().and_then(|p| p.prompt));
+        let at = state.to_stage(nvf_play::space::to_bevy(at));
+        info.quads.push(super::hand_hud::reticle(at, &state.head, (size, comfort.panel_distance), panel.size, square));
     }
     if nvf_play::activate::prompt_at_left() != hud.prompt_left {
         nvf_play::activate::set_prompt_at_left(hud.prompt_left);
@@ -724,10 +756,27 @@ fn place_panel(
 /// `MaxSpeakerPanelPitch`, 45°).
 const MAX_SPEAKER_PITCH: f32 = std::f32::consts::FRAC_PI_4;
 
+/// How far from the middle of the view a menu's panel may be, and how far the head may go
+/// from where it was placed, before it counts as lost; and for how long.
+const LOST_ANGLE: f32 = 70.0;
+const LOST_DISTANCE: f32 = 0.5;
+const LOST_SECONDS: f32 = 1.5;
+
+/// Whether a panel at `at`, placed for a head at `placed`, is out of the player's sight or
+/// left behind (stage space, metres).
+fn out_of_view(head: &Transform, at: Vec3, placed: Vec3) -> bool {
+    let to = (at - head.translation).normalize_or_zero();
+    let ahead = head.rotation * Vec3::NEG_Z;
+    ahead.angle_between(to) > LOST_ANGLE.to_radians() || head.translation.distance(placed) > LOST_DISTANCE
+}
+
 /// Where the menu panel stands in the room while a menu is open (`place_panel`).
 #[derive(Default)]
 pub struct PlacedPanel {
     at: Option<(xr::Posef, Vec2)>,
+    /// Where the head was when it was placed, and how long it has been out of view.
+    head: Vec3,
+    lost_for: f32,
     /// The conversation's speaker it was placed for, and whether towards their face.
     speaker: Option<u32>,
     towards: Option<()>,
@@ -772,7 +821,7 @@ fn panel_pose(head: &Transform, size: UVec2, distance: f32, width: f32) -> (xr::
 
 /// Cameras that would draw onto the monitor without being the world's (the interface, menus)
 /// draw into the interface image instead.
-fn retarget_interface(panel: Option<Res<InterfacePanel>>, mut cams: Query<(&mut RenderTarget, &mut Camera), (Without<VrEye>, Without<FlyCam>, Without<VrHudCamera>)>) {
+fn retarget_interface(panel: Option<Res<InterfacePanel>>, mut cams: Query<(&mut RenderTarget, &mut Camera), (Without<VrEye>, Without<FlyCam>, Without<VrHudCamera>, Without<super::preview::VrPreview>)>) {
     if panel.is_none() {
         return;
     }
@@ -800,6 +849,18 @@ fn panel_order(order: isize) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_left_behind_or_out_of_sight_is_lost() {
+        let head = Transform::from_translation(Vec3::new(0.0, 1.6, 0.0));
+        let panel = Vec3::new(0.0, 1.6, -1.6);
+        assert!(!out_of_view(&head, panel, head.translation));
+        // Glancing aside is not losing it; turning away is.
+        assert!(!out_of_view(&head.with_rotation(Quat::from_rotation_y(0.8)), panel, head.translation));
+        assert!(out_of_view(&head.with_rotation(Quat::from_rotation_y(2.0)), panel, head.translation));
+        // Placed while the headset lay on the desk, then worn.
+        assert!(out_of_view(&head, panel, Vec3::new(0.0, 0.8, 0.0)));
+    }
 
     #[test]
     fn a_scene_stands_around_the_head_as_it_was_on_its_camera() {

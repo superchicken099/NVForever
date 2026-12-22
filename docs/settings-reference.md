@@ -183,10 +183,13 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 ### `vats-style`: V.A.T.S. style
 
 - On the page: What the V.A.T.S. key starts. Classic: the world stops and you pick body
-  parts to hit. Mark and Fire: time runs very slowly while you mark targets.
+  parts to hit. Mark and Fire: time runs very slowly while you mark targets. Bullet Time:
+  slow motion on and off, using AP.
 - In full: What the V.A.T.S. key starts. Classic: the world stops, you pick a target and its
   body parts from their chances to hit, then the queued attacks play. Mark and Fire: time
-  runs very slowly while you mark targets under the crosshair.
+  runs very slowly while you mark targets under the crosshair. Bullet Time: not V.A.T.S.;
+  the key turns slow motion on and off (the world at 40 %, you at 65 %), draining half the
+  weapon's attack AP every second (docs/design/vats-mode.md §22).
 - Registered in `engine/nvf-play/src/vats_classic.rs`
 
 ### `vats-slowdown`: V.A.T.S. time slowdown
@@ -1909,6 +1912,29 @@ the Graphics tab's upscaler rows.
 - Registered in `engine/nvforever/src/vr/comfort.rs`
 
 ## VR › Hands
+
+### `vr-reticle`: Gun reticle
+
+- On the page: The mark where your gun points. Reticle: your crosshair. Dot: a small dot.
+  Off: none.
+- In full: Reticle by default. While you hold a gun, the crosshair hangs in the world where
+  the gun points, on what it would hit (30 m out into open sky), at the size it has on the
+  panel; nothing is drawn in the middle of your view. Dot shows a dot there instead,
+  whatever your Crosshair style, which is kept as it is for flat play. Off shows no mark.
+  Melee weapons and bare hands have none.
+- Registered in `engine/nvforever/src/vr/comfort.rs`
+
+### `vr-highlight`: Highlight hand spots
+
+- On the page: Amber shapes where your hands work: the holster and ammo pouch, or All, with
+  the magazine and the gun's grip too.
+- In full: Off by default. See-through shapes in the interface's colour, brighter while the
+  hand is where a press would take it. Pouch and holster: the holster for your weapon (right
+  hip, or over the right shoulder) and the ammunition pouch behind your left shoulder. They
+  turn with your head, so the two behind you show only looking down past your shoulders.
+  All adds a ball on the magazine in the weapon and one where the left hand takes a long
+  gun.
+- Registered in `engine/nvforever/src/vr/comfort.rs`
 
 ### `vr-hand-hud`: HUD on the hand
 

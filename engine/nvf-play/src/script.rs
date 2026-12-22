@@ -2448,7 +2448,9 @@ fn time_multiplier(
     let mod_active = mod_time.as_deref().filter(|m| !m.is_empty());
     let mod_world = mod_active.map_or(1.0, |m| m.effective_world_scale());
     let mod_player_comp = mod_active.map_or(1.0, |m| m.player_compensation());
-    let exempt = 1.0 / turbo.max(0.01) * kill_cam.as_deref().and_then(|k| k.player_scale()).unwrap_or(1.0) * mod_player_comp;
+    // Bullet time keeps the player faster than the world it slows (`vats_mode::bullet_time`).
+    let bullet = vats.as_deref().map_or(1.0, |v| v.player_scale());
+    let exempt = 1.0 / turbo.max(0.01) * kill_cam.as_deref().and_then(|k| k.player_scale()).unwrap_or(1.0) * mod_player_comp * bullet;
     if (player_scale.0 - exempt).abs() > 1e-6 {
         player_scale.0 = exempt;
     }

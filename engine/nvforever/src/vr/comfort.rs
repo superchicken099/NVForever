@@ -60,6 +60,53 @@ pub struct VrComfort {
     pub live_casino: bool,
     pub live_caravan: bool,
     pub live_vigor: bool,
+    /// The gun's reticle in the headset (vr/hand_hud.rs).
+    pub reticle: Reticle,
+    /// Amber shapes over the places the hands work (vr/highlights.rs).
+    pub highlight: Highlights,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Highlights {
+    #[default]
+    Off,
+    /// The holster and the ammunition pouch.
+    Holsters,
+    /// Those, the magazine in the weapon and the left hand's grip.
+    All,
+}
+
+const HIGHLIGHT_NAMES: [&str; 3] = ["Off", "Pouch and holster", "All"];
+
+fn highlight_chosen(w: &World) -> String {
+    HIGHLIGHT_NAMES[comfort(w).highlight as usize].to_string()
+}
+
+fn take_highlight(w: &mut World, name: &str) -> bool {
+    let Some(i) = HIGHLIGHT_NAMES.iter().position(|n| n.eq_ignore_ascii_case(name.trim())) else { return false };
+    with_comfort(w, |c| c.highlight = [Highlights::Off, Highlights::Holsters, Highlights::All][i]);
+    true
+}
+
+/// The reticle hung where the gun points: the crosshair as the player set it, a dot, or none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reticle {
+    #[default]
+    Full,
+    Dot,
+    Off,
+}
+
+const RETICLE_NAMES: [&str; 3] = ["Reticle", "Dot", "Off"];
+
+fn reticle_chosen(w: &World) -> String {
+    RETICLE_NAMES[comfort(w).reticle as usize].to_string()
+}
+
+fn take_reticle(w: &mut World, name: &str) -> bool {
+    let Some(r) = RETICLE_NAMES.iter().position(|n| n.eq_ignore_ascii_case(name.trim())) else { return false };
+    with_comfort(w, |c| c.reticle = [Reticle::Full, Reticle::Dot, Reticle::Off][r]);
+    true
 }
 
 impl Default for VrComfort {
@@ -93,6 +140,8 @@ impl Default for VrComfort {
             live_casino: true,
             live_caravan: true,
             live_vigor: true,
+            reticle: Reticle::Full,
+            highlight: Highlights::Off,
         }
     }
 }
@@ -270,6 +319,34 @@ pub fn register(app: &mut App) {
             set: |w, on| with_comfort(w, |c| c.hand_hud = on),
             slider: None,
         },
+    );
+    add_choice_list(
+        app,
+        Setting {
+            key: "vr-reticle",
+            group: GROUP_VR,
+            label: "Gun reticle",
+            note: "The mark where your gun points. Reticle: your crosshair. Dot: a small dot. Off: none.",
+            switches: "",
+            get: |_| false,
+            set: |_, _| {},
+            slider: None,
+        },
+        ChoiceList { names: |_| RETICLE_NAMES.iter().map(|s| s.to_string()).collect(), chosen: reticle_chosen, pick: take_reticle, save: reticle_chosen, load: take_reticle, ask_keep: false },
+    );
+    add_choice_list(
+        app,
+        Setting {
+            key: "vr-highlight",
+            group: GROUP_VR,
+            label: "Highlight hand spots",
+            note: "Amber shapes where your hands work: the holster and ammo pouch, or All, with the magazine and the gun's grip too.",
+            switches: "",
+            get: |_| false,
+            set: |_, _| {},
+            slider: None,
+        },
+        ChoiceList { names: |_| HIGHLIGHT_NAMES.iter().map(|s| s.to_string()).collect(), chosen: highlight_chosen, pick: take_highlight, save: highlight_chosen, load: take_highlight, ask_keep: false },
     );
     add_setting(
         app,

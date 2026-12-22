@@ -7,7 +7,10 @@
 //!   Pip-Boy was open the player must look away before the gaze opens it again.
 //! - Open, it stays on the wrist: the game's left arm, its Pip-Boy with it, is drawn at the
 //!   left controller as when the Pip-Boy is down (vr/free_hands.rs), and looking away from
-//!   it for 0.6 s closes it, as do the controllers' back and Pip-Boy buttons.
+//!   it for 0.6 s closes it, as do the controllers' back and Pip-Boy buttons. One opened by
+//!   the button stays until it has been looked at once: the look-away rule closed it 0.6 s
+//!   after it opened, before the player saw it [owner 2026-12-21: "when i press select it
+//!   seems like the game menu opens but i never see it"].
 //! - The VR tab's Pip-Boy size grows the device while it is open, over 0.25 s, and shrinks it
 //!   back once it closes; its angle turns the device about the forearm's line (elbow to
 //!   wrist) through the point nearest the screen, a positive angle taking the screen on the
@@ -103,6 +106,8 @@ pub struct Gaze {
     armed: bool,
     look: f32,
     away: f32,
+    /// Looked at since it opened: only then does looking away close it.
+    seen: bool,
 }
 
 impl Gaze {
@@ -121,6 +126,7 @@ impl Gaze {
         }
         match state {
             PipState::Closed => {
+                self.seen = false;
                 if !self.looking {
                     self.armed = true;
                 }
@@ -131,7 +137,8 @@ impl Gaze {
             }
             PipState::Open => {
                 self.armed = false;
-                if !self.looking && can_close && self.away >= CLOSE_DELAY {
+                self.seen |= self.looking;
+                if self.seen && !self.looking && can_close && self.away >= CLOSE_DELAY {
                     return Request::Close;
                 }
                 Request::None
@@ -468,8 +475,12 @@ mod tests {
         g.update(Some(&head), None, PipState::Closed, true, false, 0.1);
         let opened = (0..10).any(|_| g.update(Some(&head), screen, PipState::Closed, true, false, 0.1) == Request::Open);
         assert!(opened);
-        // Open: looking away 0.6 s closes it.
+        // Opened by the button and never looked at: it stays up.
         let mut g = Gaze::default();
+        assert!((0..30).all(|_| g.update(Some(&head), None, PipState::Open, true, true, 0.1) == Request::None));
+        // Open and looked at once: looking away 0.6 s closes it.
+        let mut g = Gaze::default();
+        g.update(Some(&head), screen, PipState::Open, true, true, 0.1);
         let closes: Vec<_> = (0..7).map(|_| g.update(Some(&head), None, PipState::Open, true, true, 0.1)).collect();
         assert_eq!(closes.last(), Some(&Request::Close));
         assert!(closes[..5].iter().all(|r| *r == Request::None));

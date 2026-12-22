@@ -258,7 +258,10 @@ fn warm_up(params: WarmUp) {
     let covered = loading.starting() && !loading.world_held() && !state.start_done && root.is_some();
     // [design: #1803] Teardown removes the hidden rig from retained phases. Verify
     // the first real submission too, even when its pipelines were warmed at start.
-    let cold = !state.raise_released && root.is_some() && pip.phase == Phase::Raising && pip.frame == Frame::Device && (!pip.warmed || !state.first_open_done);
+    // Not in a headset (`instant`): the check watches the main view's camera, which draws
+    // nothing there, so every raise held the whole cap, the arm at the raise clip's first
+    // frame [observed: rig 2026-12-21, 3 s with nothing to warm].
+    let cold = !state.raise_released && !pip.instant && root.is_some() && pip.phase == Phase::Raising && pip.frame == Frame::Device && (!pip.warmed || !state.first_open_done);
     if state.teardown || screen.is_none() || (!covered && !cold) {
         return;
     }

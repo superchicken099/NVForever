@@ -21,7 +21,8 @@
 //!   button, a slide on a map drags it and a double tap's slide zooms it.
 //! - The press goes into the game's mouse buttons after the input device is chosen
 //!   (nvf_play `pad::device::automatic`), so the trigger keeps the device the controller.
-//! - The laser is drawn while it points at the panel or the Pip-Boy (vr/input.rs).
+//! - The laser is drawn only while a menu is open, in the interface's colour; during play
+//!   the right hand shows no line [owner 2026-12-21] (vr/input.rs).
 
 use bevy::input::mouse::{MouseButton, MouseScrollUnit, MouseWheel};
 use bevy::input::touch::TouchPhase;
@@ -54,6 +55,8 @@ pub struct VrLaser {
     pub on_panel: bool,
     /// Points the Pip-Boy's pointer on the arm.
     pub on_pipboy: bool,
+    /// A menu is open (the panel's, or the Pip-Boy on the arm): the laser is drawn.
+    pub menus: bool,
     /// Where on the panel (metres from its centre, x right, y up), for the laser's length.
     pub hit: Option<(Vec2, f32)>,
     at: Option<Vec2>,
@@ -117,6 +120,8 @@ pub fn point(
     let choosing = vats.is_some_and(|v| v.phase == nvf_play::vats_mode::Phase::Marking);
     let on_arm = pip.as_ref().is_some_and(|p| p.open() && p.frame == nvf_play::pipboy::Frame::Device);
     let menus = !playing || choosing;
+    let loading = play.as_ref().is_some_and(|s| *s.get() == nvf_play::PlayState::Loading);
+    l.menus = (!playing && !loading) || on_arm;
     let right = vr.hand_r.filter(|_| state.tracking);
     // The Pip-Boy on the arm: the ray in the world, from just behind the index fingertip
     // (vr/hand_hud.rs `FINGERTIP`) along the hand; the finger's distance to the glass is

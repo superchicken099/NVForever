@@ -90,6 +90,7 @@ use crate::sim::SimState;
 use crate::vats_classic::{self as classic, Candidate, ClassicTarget, VatsSlowdown, VatsStyle};
 use crate::{space, PlaySet, PlayState, PlayerCamera};
 
+pub mod bullet_time;
 pub mod touch;
 
 /// The clock's speed while marking [design: the owner's "very, very slow"].
@@ -415,6 +416,11 @@ pub struct VatsStats {
 #[derive(Resource, Default)]
 pub struct VatsMode {
     pub phase: Phase,
+    /// The Bullet Time style's slow motion (bullet_time.rs, §22): on while the phase is Off.
+    pub bullet: bullet_time::BulletTime,
+    /// VR: the weapon's line from the tracked hand this frame (`crate::HandAim::line`), which
+    /// marking picks along in place of the view's crosshair ([`VatsMode::aim_ray`]).
+    hand_line: Option<([f32; 3], [f32; 3])>,
     queue: MarkQueue,
     spots: Vec<Spot>,
     run: Option<Run>,
@@ -1013,13 +1019,11 @@ impl VatsMode {
     /// How much faster than the world's clock the player's own attack runs now (the
     /// playing camera shot's Player time multiplier): the marks' pace here and the weapon's
     /// cycle in `crate::combat` go by it, as the player's body does
-    /// (`crate::script::PlayerTimeScale`).
+    /// (`crate::script::PlayerTimeScale`). In bullet time the weapon's cycle (attacks,
+    /// reloads) runs at the player's own speed too (bullet_time.rs).
     pub fn player_rate(&self) -> f32 {
-        if self.player_rate > 0.0 {
-            self.player_rate
-        } else {
-            1.0
-        }
+        let shot = if self.player_rate > 0.0 { self.player_rate } else { 1.0 };
+        shot * self.bullet.player_scale()
     }
 
     /// Mark `i`'s shot as the scripts see it; uses the landed or pre-rolled hit result,
@@ -1262,6 +1266,9 @@ impl VatsMode {
 
     /// The clock's speed the mode asks for (`script::time_multiplier` multiplies it in).
     pub fn time_scale(&self) -> f32 {
+        if self.bullet.on {
+            return self.bullet.time_scale();
+        }
         match (self.phase, self.entered_at) {
             // The classic style stops (or slows) the world at once (vats-classic.md §2).
             (Phase::Marking, _) if self.style == VatsStyle::Classic => self.classic.scale,
@@ -1277,6 +1284,21 @@ impl VatsMode {
     /// player took, 17 s in a player's report, and read as broken sound; at
     /// [`FIRE_SCALE`] they stay drawn out and lower, the owner's "like the base game",
     /// and can still be made out].
+    /// The line a mark and the preview pick along: in VR the weapon's, from the tracked hand
+    /// [design, owner 2026-12-21: "make Mark and Fire in VR mark where the gun points";
+    /// the view's centre was the head's, and a target low in front could not be marked];
+    /// else the crosshair's.
+    fn aim_ray(&self, control: &PlayerControl, player: &Player) -> ([f32; 3], [f32; 3]) {
+        self.hand_line.unwrap_or_else(|| Crosshair::ray(control.crosshair.as_ref(), player.eye(), player.look_dir()))
+    }
+
+    /// How much faster than the world's clock the player runs: bullet time's player
+    /// speed (bullet_time.rs; `script::time_multiplier` multiplies it into
+    /// `PlayerTimeScale`), else 1.
+    pub fn player_scale(&self) -> f32 {
+        self.bullet.player_scale()
+    }
+
     pub fn sound_scale(&self) -> f32 {
         let clock = self.time_scale();
         if self.phase == Phase::Marking {
@@ -1787,7 +1809,8 @@ fn read_keys(
     // Classic VATS checks for a target in `update` before drawing a holstered weapon
     // (`vats.draw_weapon`); Dead Eye draws at once.
     let requested_draw = std::mem::take(&mut vats.draw_weapon);
-    let draw_now = requested_draw || (vats.keys.toggle && style.as_deref().copied().unwrap_or_default() != VatsStyle::Classic);
+    // Bullet time draws nothing: it needs the weapon out already (bullet_time.rs).
+    let draw_now = requested_draw || (vats.keys.toggle && style.as_deref().copied().unwrap_or_default() == VatsStyle::DeadEye);
     if vats.phase == Phase::Off && playing && draw_now && !control.weapon_out && !locks.fighting {
         control.weapon_out = true;
         vats.drew_weapon = true;
@@ -1874,13 +1897,14 @@ fn update(
     mut script: Option<ResMut<ScriptState>>,
     mut phys: ResMut<PhysState>,
     mut player: ResMut<Player>,
-    (control, stance, headset): (Res<PlayerControl>, Option<Res<crate::stance::StanceMotion>>, Option<Res<crate::player::HeadsetView>>),
+    (control, stance, headset, hand_aim): (Res<PlayerControl>, Option<Res<crate::stance::StanceMotion>>, Option<Res<crate::player::HeadsetView>>, Option<Res<crate::HandAim>>),
     locks: Res<ControlLocks>,
     mut hud: ResMut<HudMessage>,
     mut sounds: Sounds,
     mut touch: touch::Consumer,
 ) {
     let ClassicIn { style, slowdown, kill_cam, cameras } = settings;
+    vats.hand_line = hand_aim.as_deref().and_then(|h| h.line);
     let frustum = cameras.single().ok().and_then(|(c, t)| EntryFrustum::from_camera(c, t));
     let v = &mut *vats;
     let was_firing = v.phase == Phase::Firing;
@@ -1966,11 +1990,18 @@ fn update(
                     info!("vats mode: AP regeneration {what} at {now:.1} of {max:.0} AP ({damage:.1} spent)");
                 }
             }
-            if let Some(m) = regenerate(script.as_deref_mut(), &mut sim, combat.rules.ap_restore_rate, regen_seconds(sprinting, logic_held, time.delta_secs())) {
+            // Nor in bullet time, which drains them (bullet_time.rs).
+            if let Some(m) = regenerate(script.as_deref_mut(), &mut sim, combat.rules.ap_restore_rate, regen_seconds(sprinting || v.bullet.on, logic_held, time.delta_secs())) {
                 if v.regen_mult != Some(m) && (v.regen_mult.is_some() || m != 1.0) {
                     info!("vats mode: AP regenerates at {m:.2} x (the Action Point Regen perks)");
                 }
                 v.regen_mult = Some(m);
+            }
+            // The Bullet Time style: the key turns slow motion on and off and V.A.T.S. never
+            // starts (bullet_time.rs, §22).
+            if *style == VatsStyle::BulletTime || v.bullet.on {
+                bullet_frame(v, &combat, script.as_deref_mut(), &mut sim, real.delta_secs(), (playing, dead, held), (&control, &locks), keys.toggle, &mut hud, &mut sounds);
+                keys.toggle = false;
             }
             if keys.toggle {
                 (v.style, v.classic.scale) = (*style, classic::clock_scale(slowdown.0));
@@ -2254,6 +2285,101 @@ fn regenerate(script: Option<&mut ScriptState>, sim: &mut SimState, rate: f32, d
         fnv_game::functions::restore_actor_value_damage(g, FormId::PLAYER_REF, ACTION_POINTS, damage - left);
         Some(mult)
     })
+}
+
+/// A frame of the Bullet Time style (bullet_time.rs): the key (`toggle`) turns it on with a
+/// weapon out and the AP for a drain, or off; while on it drains the AP and ends on what
+/// ends V.A.T.S. mode (a menu, a conversation, death, fighting disabled, the weapon away)
+/// and on Turbo.
+#[allow(clippy::too_many_arguments)]
+fn bullet_frame(
+    v: &mut VatsMode,
+    combat: &Combat,
+    mut script: Option<&mut ScriptState>,
+    sim: &mut SimState,
+    real_dt: f32,
+    (playing, dead, held): (bool, bool, bool),
+    (control, locks): (&PlayerControl, &ControlLocks),
+    toggle: bool,
+    hud: &mut HudMessage,
+    sounds: &mut Sounds,
+) {
+    use bullet_time::{drain_cost, BulletTime, Drain};
+    let turbo = script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| rt.game.turbo_time_scale() < 1.0);
+    let quit = if !playing {
+        Some("a menu opened")
+    } else if dead {
+        Some("the player died")
+    } else if held {
+        Some("a conversation or a script's menu began")
+    } else if locks.fighting {
+        Some("a script disabled fighting")
+    } else if !control.weapon_out {
+        Some("the weapon is away")
+    } else if turbo {
+        Some("Turbo runs")
+    } else {
+        None
+    };
+    // One drain's AP: half the weapon's attack AP after the Action Point Cost perks.
+    let cost = combat.attack_ap().map(|(id, ap)| drain_cost(crate::combat::player_weapon_perk(script.as_deref_mut(), sim, fnv_game::perks::ACTION_POINT_COST, id, ap).0));
+    let ap = ap_to_mark(script.as_deref_mut(), sim);
+    if v.bullet.on {
+        if let Some(why) = quit.or(toggle.then_some("the key again")) {
+            v.bullet.stop();
+            sounds.play(v, "UIVATSExit");
+            info!("bullet time: off ({why}; {:.1} AP taken)", v.bullet.taken);
+            return;
+        }
+        let Some(c) = cost else { return };
+        let take = match v.bullet.tick(real_dt, c, ap) {
+            Drain::None => return,
+            Drain::Take(n) => n,
+            Drain::Out(n) => {
+                v.bullet.stop();
+                sounds.play(v, "UIVATSExit");
+                info!("bullet time: off (out of Action Points; {:.1} AP taken)", v.bullet.taken);
+                n
+            }
+        };
+        if take > 0.0 && !crate::combat::god_mode() {
+            if let Some(rt) = script.and_then(|s| s.rt.as_mut()) {
+                crate::script::with_world(rt, sim, |rt| fnv_game::functions::add_actor_value_damage(&mut rt.game, FormId::PLAYER_REF, ACTION_POINTS, f64::from(take)));
+            }
+        }
+        return;
+    }
+    if !toggle {
+        return;
+    }
+    match (quit, cost) {
+        (Some(why), _) => {
+            info!("bullet time: refused: {why}");
+            if !control.weapon_out {
+                hud.show(fnv_util::words::tr("Draw a weapon first.").to_string());
+            }
+            sounds.play(v, "UIVATSEnterFail");
+        }
+        (None, None) => {
+            info!("bullet time: refused: no weapon in hand");
+            sounds.play(v, "UIVATSEnterFail");
+        }
+        (None, Some(c)) if !BulletTime::can_start(c, ap) => {
+            info!("bullet time: refused: {ap:.1} AP, {c:.1} needed");
+            hud.show(Refusal::ActionPoints.message().to_string());
+            sounds.play(v, "UIVATSInsufficientAP");
+        }
+        (None, Some(c)) => {
+            v.bullet.start();
+            sounds.play(v, "UIVATSEnter");
+            let ap_text = if ap.is_finite() { format!("{ap:.0}") } else { "unlimited".to_string() };
+            info!(
+                "bullet time: on ({c:.1} AP a second, {ap_text} AP; the world at {:.2}, the player at {:.2})",
+                bullet_time::WORLD_SCALE,
+                bullet_time::PLAYER_SCALE
+            );
+        }
+    }
 }
 
 /// Validated VATS entry state shared by [`try_enter`] and Classic's pre-draw check.
@@ -3560,7 +3686,7 @@ fn preview(
     control: &PlayerControl,
     chosen: Option<(ClassicTarget, usize)>,
 ) {
-    let (from, dir) = Crosshair::ray(control.crosshair.as_ref(), player.eye(), player.look_dir());
+    let (from, dir) = v.aim_ray(control, player);
     let reach = v.weapon.as_ref().map_or(REACH, |w| w.reach);
     // An explicit target comes from Classic selection or a validated body touch.
     // The touch consumer resolves the actual part after this preview is built;
@@ -3768,7 +3894,7 @@ fn mark(
     hud: &mut HudMessage,
     sounds: &mut Sounds,
 ) {
-    let (from, dir) = Crosshair::ray(control.crosshair.as_ref(), player.eye(), player.look_dir());
+    let (from, dir) = v.aim_ray(control, player);
     let reach = v.weapon.as_ref().map_or(REACH, |w| w.reach);
     // Through what the character passes and the actors' walking capsules (their hit
     // volumes are their bodies), as the shots go.
@@ -5025,6 +5151,23 @@ impl Plugin for VatsModePlugin {
 
 #[cfg(test)]
 mod tests {
+    /// In VR a mark and the preview pick along the weapon's line from the hand; without a
+    /// tracked hand, along the view's crosshair as before.
+    #[test]
+    fn vr_marks_along_the_weapon_and_flat_along_the_view() {
+        use super::*;
+        let player = Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+        let control = PlayerControl::default();
+        let mut v = VatsMode::default();
+        let view = v.aim_ray(&control, &player);
+        assert_eq!(view, (player.eye(), player.look_dir()));
+        let gun = ([10.0, 20.0, 90.0], [0.0, 0.6, -0.8]);
+        v.hand_line = Some(gun);
+        assert_eq!(v.aim_ray(&control, &player), gun);
+        v.hand_line = None;
+        assert_eq!(v.aim_ray(&control, &player), view);
+    }
+
     #[test]
     fn a_projectile_near_the_crosshair_line_is_marked_by_the_tweaks() {
         use crate::combat::VatsProjectile;

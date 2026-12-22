@@ -667,6 +667,8 @@ mod shared_table_tests {
         ("vr-sneak", "VR"),
         ("vr-roomscale", "VR"),
         ("vr-hand-hud", "VR"),
+        ("vr-reticle", "VR"),
+        ("vr-highlight", "VR"),
         ("vr-manual-reload", "VR"),
         ("vr-pipboy-size", "VR"),
     ];

@@ -374,7 +374,7 @@ pub fn list_choices() -> HashMap<&'static str, &'static [&'static str]> {
         // fnv-game difficulty.rs `CHOICES` (the five levels, then Custom, 2026-11-22).
         ("difficulty", &["Very Easy", "Easy", "Normal", "Hard", "Very Hard", "Custom"][..]),
         ("kill-camera", &["Last enemy", "Every kill", "Off"][..]),
-        ("vats-style", &["Classic", "Mark and Fire"][..]),
+        ("vats-style", &["Classic", "Mark and Fire", "Bullet Time"][..]),
         ("split-layout", &["Top and bottom", "Side by side"][..]),
         // nvf-play control.rs `SneakTurn::name` (360 while sneaking, #6536).
         ("detached-camera-sneak", &["Full", "Not with the weapon out", "Off"][..]),

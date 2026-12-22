@@ -53,7 +53,7 @@ pub const SIZES: [&str; 3] = ["Small", "Medium", "Large"];
 const BAR_LONG: [f32; 3] = [8.0, 14.0, 20.0];
 const DOT_SIDE: [f32; 3] = [2.0, 3.0, 5.0];
 /// The aiming and scope rows' "Big dot" across.
-const BIG_DOT: f32 = 8.0;
+pub(super) const BIG_DOT: f32 = 8.0;
 /// Thickness: a bar's width and the Cross and dot style's dot across [Medium is the 2 units
 /// of #5369].
 pub const THICKNESSES: [&str; 3] = ["Thin", "Medium", "Thick"];
@@ -268,7 +268,7 @@ impl Shown {
         }
     }
 
-    fn dot(side: f32) -> Shown {
+    pub(super) fn dot(side: f32) -> Shown {
         Shown::Drawn { bars: false, dot: Some(side), ring: false, spread: false }
     }
 
