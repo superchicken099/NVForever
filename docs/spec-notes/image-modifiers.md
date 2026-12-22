@@ -338,8 +338,8 @@ the point's distance `z` from the eye along the view, in game units:
   original's shots, where the far background is strongly blurred and a wall close behind
   the speaker a little: observed, dialogue-play.md §8.5]. Whether the original's is a
   depth of field at all is a [hypothesis].
-- PipBackgroundFX and PauseBackgroundFX are not used: the Pip-Boy keeps its blur from
-  `fBlurRadiusPipboy` (§5) and the pause menu covers the screen [design].
+- PipBackgroundFX and PauseBackgroundFX are not used: nothing is blurred while the
+  Pip-Boy is up (pipboy.md) and the pause menu covers the screen [design].
 - Camera shots' modifiers (VATS kill cameras, CAMS MNAM) are not played here.
 
 ### 8.5 On the picture [hypothesis, every constant]

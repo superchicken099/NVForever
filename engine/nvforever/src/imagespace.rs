@@ -77,7 +77,6 @@ pub struct ImageSpaceGrade {
     pub time: f32,
     /// The blur leaves alone what is nearer than this depth (the scene depth's value,
     /// larger nearer) and does not take it into the blur of what is behind: 0 for none.
-    /// The Pip-Boy keeps itself sharp over the blurred world so.
     pub sharp: f32,
     /// VATS mode: the swipe's edge (a share of the screen width, graded to its left), the
     /// band on the edge, the wash over the screen, the grade's strength (all 0: none).
@@ -354,7 +353,7 @@ impl Plugin for ImageSpacePlugin {
             // A modifier's sounds: before sfx plays them.
             .add_systems(Update, update_grade.after(crate::sky::update_sky).before(nvf_play::sfx::SfxSet))
             .add_systems(PostUpdate, update_motion.after(bevy::transform::TransformSystems::Propagate).after(bevy::camera::CameraUpdateSystems))
-            .add_systems(PostUpdate, tile_menu_blur)
+            .add_systems(PostUpdate, (tile_menu_blur, pipboy_clears_blur).chain())
             .add_systems(PostUpdate, readable_scene_depth);
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
@@ -634,16 +633,36 @@ const TILE_MENU_BLUR: f32 = 3.0;
 /// bluring of the box behind the whole menu is way too strong" at 3].
 const PAUSE_MENU_BLUR: f32 = 1.0;
 
-/// The blur of the world behind the Pip-Boy, in the same units [documented:
-/// `Fallout_default.ini` `[Pipboy] fBlurRadiusPipboy=3.5`; hypothesis: the same units as
-/// a modifier's blur radius; its `fBlurIntensityPipboy=0.25` is not used, what it scales
-/// is not known]. Eased in and out with the Pip-Boy's clip.
-const PIPBOY_BLUR: f32 = 3.5;
+/// Takes every blur off a graded view: the screen's own, the depth of field, the motion
+/// blur, the radial blur and the double vision. Nothing is blurred while the Pip-Boy is up
+/// ([`pipboy_clears_blur`]).
+fn clear_blurs(grade: &mut ImageSpaceGrade) {
+    grade.blur = 0.0;
+    grade.dof.x = 0.0;
+    grade.motion.x = 0.0;
+    grade.radial.x = 0.0;
+    grade.radial2.w = 0.0;
+}
 
-/// While the Pip-Boy shows, what is nearer to the eye than this (game units) is the
-/// player's own arms and is not blurred [engineering choice: the Pip-Boy is about 11 in
-/// front of the eye; the nearest world the player can stand against is further].
-const PIPBOY_SHARP: f32 = 40.0;
+/// Whether the Pip-Boy is up, or on its way up or down. The live one (the glance) leaves the
+/// screen as it is.
+fn pipboy_in_view(pip: &nvf_play::pipboy::PipBoy) -> bool {
+    pip.phase != nvf_play::pipboy::Phase::Down && !pip.live
+}
+
+/// No blur of any kind while the Pip-Boy is up, whatever asked for it (a modifier, a menu
+/// over it, the engine's depth of field) [design: the fork owner 2026-12-22, a blur over the
+/// Pip-Boy made it unusable]. The original blurs the world behind it
+/// (`fBlurRadiusPipboy=3.5`); here that blur shared the Pip-Boy's own picture and relied on
+/// a depth test to spare it, so it is gone rather than tuned. After [`tile_menu_blur`].
+fn pipboy_clears_blur(pip: Option<Res<nvf_play::pipboy::PipBoy>>, mut grades: Query<&mut ImageSpaceGrade, Without<LensGrade>>) {
+    if !pip.is_some_and(|p| pipboy_in_view(&p)) {
+        return;
+    }
+    for mut grade in &mut grades {
+        clear_blurs(&mut grade);
+    }
+}
 
 /// A fade colour and amount (`ScreenEffect::fade`) with black laid over it to `f` (0 …
 /// 1): the share of the screen covered grows to `f` of what was left, and the colour
@@ -761,8 +780,7 @@ pub(crate) fn update_grade(
     new_game: Option<Res<nvf_play::script::NewGame>>,
     wait: Option<Res<nvf_play::wait::WaitMenu>>,
     sleep: Option<Res<nvf_play::wait::SleepFade>>,
-    (pip, projections, death, vats): (
-        Option<Res<nvf_play::pipboy::PipBoy>>,
+    (projections, death, vats): (
         Query<(&Projection, &GlobalTransform), With<nvf_play::PlayerCamera>>,
         Option<Res<crate::death_cam::DeathCam>>,
         Option<Res<nvf_play::vats_mode::VatsMode>>,
@@ -820,7 +838,6 @@ pub(crate) fn update_grade(
         }
         mods.shown = forms.clone();
     }
-    // The world behind the Pip-Boy is blurred, the Pip-Boy is not.
     let camera = projections.single().ok();
     let near = camera.and_then(|(p, _)| match p {
         Projection::Perspective(p) => Some(p.near),
@@ -861,12 +878,6 @@ pub(crate) fn update_grade(
         info!("motion blur: {text}");
         mods.motion_shown = text;
     }
-    // The live Pip-Boy (the glance) keeps the world sharp [design, #5023].
-    let pipboy = pip.filter(|p| p.on_arm() && !p.live).map_or(0.0, |p| crate::player_body::pipboy_ease(p.clip_time));
-    let (pip_blur, sharp) = match near {
-        Some(n) if pipboy > 0.0 => (PIPBOY_BLUR * pipboy, n / PIPBOY_SHARP),
-        _ => (0.0, 0.0),
-    };
     let preset_vals = tone_presets.as_deref().map_or_else(crate::tone_presets::SceneVisualValues::default, |t| t.effective_values(in_studio));
     let base = sky.cinematic();
     let c_hdr = graded(&base, &effect);
@@ -897,9 +908,9 @@ pub(crate) fn update_grade(
         // The world behind the wait menu is blurred (docs/spec-notes/wait-menu.md §2).
         // The dying player's view blurs (`death_cam.rs`), and the world behind the weapon
         // wheel (docs/design/weapon-wheel.md §5).
-        blur: effect.blur_radius.max(if wait.is_some_and(|w| w.is_open()) { WAIT_MENU_BLUR } else { 0.0 }).max(pip_blur).max(death.map_or(0.0, |d| d.blur())).max(wheel.map_or(0.0, |w| w.blur())),
+        blur: effect.blur_radius.max(if wait.is_some_and(|w| w.is_open()) { WAIT_MENU_BLUR } else { 0.0 }).max(death.map_or(0.0, |d| d.blur())).max(wheel.map_or(0.0, |w| w.blur())),
         time: now,
-        sharp,
+        sharp: 0.0,
         vats: Vec4::from_array(vats_look),
         // The mode's own amber, whatever the HUD's colour [design: the fork owner
         // 2026-11-10, after trying it with a white HUD: "revert ... back to the previous
@@ -1005,13 +1016,12 @@ fn tile_menu_blur_text(now: TileMenuBlur) -> String {
 }
 
 /// The world blurred behind a menu drawn from its tiles: the strongest of this and what
-/// `update_grade` worked out this frame (the modifiers, the wait menu, the Pip-Boy, death, the
+/// `update_grade` worked out this frame (the modifiers, the wait menu, death, the
 /// weapon wheel), so closing the menu leaves theirs as they were [design]. After `Update`, so
 /// the drawing's decision of this frame (`nvf_play::tiles::draw`) reaches this frame's picture
 /// whatever the order of `update_grade` and the drawing; `update_grade` writes every grade
 /// afresh each frame, so nothing stays when the menu goes. A 3D scope's lens has its own
-/// grade, which holds only the lens's modifiers, and `sharp`, what the Pip-Boy keeps sharp, is
-/// left alone. With nothing drawn from tiles no grade is touched.
+/// grade, which holds only the lens's modifiers. With nothing drawn from tiles no grade is touched.
 fn tile_menu_blur(
     drawing: Option<Res<TileMenuBlur>>,
     mut last: Local<TileMenuBlur>,
@@ -1259,7 +1269,7 @@ pub(crate) fn blur_pass(
 mod tests {
     use super::{
         apply_preset_tint, black_over, black_text, bokeh_text, dof_text, effective_grade_base, engine_dof, graded, motion_blur, motion_frames, split_tone_uniforms,
-        tile_menu_blur, tile_menu_blur_text, DofSettings, Hdr, ImageSpaceGrade, LensGrade, ScreenEffect, TileMenuBlur, MOTION_EXPOSURE, PIPBOY_BLUR, TALK_DOF_DISTANCE,
+        tile_menu_blur, tile_menu_blur_text, DofSettings, Hdr, ImageSpaceGrade, LensGrade, ScreenEffect, TileMenuBlur, MOTION_EXPOSURE, TALK_DOF_DISTANCE,
         TALK_DOF_RANGE, TALK_DOF_STRENGTH, WAIT_MENU_BLUR,
     };
     use bevy::prelude::*;
@@ -1313,8 +1323,8 @@ mod tests {
         for (case, own, want) in [
             ("nothing else", 0.0, 3.0),
             ("the wait menu", WAIT_MENU_BLUR, 3.0),
-            ("the Pip-Boy, coming up", PIPBOY_BLUR * crate::player_body::pipboy_ease(0.05), 3.0),
-            ("the Pip-Boy, up", PIPBOY_BLUR, 3.5),
+            ("a modifier's, weaker than a menu's", 0.5, 3.0),
+            ("a modifier's, stronger", 3.5, 3.5),
             ("death, at once", crate::death_cam::blur_at(0.0), 3.0),
             ("death, at its strongest", crate::death_cam::blur_at(crate::death_cam::BLUR_IN), 4.0),
         ] {
@@ -1364,14 +1374,41 @@ mod tests {
         assert_eq!(app.world().resource::<Changes>().0, 0, "set once, not touched every frame");
     }
 
-    /// The Pip-Boy's near depth stays sharp under the menu's blur, and a scope's lens keeps its
-    /// own grade.
+    /// A scope's lens keeps its own grade under a menu's blur.
     #[test]
-    fn a_tile_menus_blur_keeps_the_pipboys_sharp_depth_and_leaves_a_scope_lens() {
+    fn a_tile_menus_blur_leaves_a_scope_lens() {
         let (mut app, main, lens) = grades_app();
-        assert_eq!(frame(&mut app, main, (PIPBOY_BLUR, 0.25), true), (3.5, 0.25));
-        assert_eq!(frame(&mut app, main, (0.0, 0.25), true), (3.0, 0.25));
+        assert_eq!(frame(&mut app, main, (0.0, 0.0), true), (3.0, 0.0));
         assert_eq!(app.world().get::<ImageSpaceGrade>(lens).unwrap().blur, 0.0);
+    }
+
+    /// While the Pip-Boy is up nothing blurs the screen: not a modifier, a menu over it, the
+    /// pause menu, the depth of field, the motion, radial or double-vision blur. Down, or the
+    /// live one (the glance), everything is left as it was.
+    #[test]
+    fn nothing_blurs_the_screen_while_the_pipboy_is_up() {
+        use nvf_play::pipboy::{Phase, PipBoy};
+        for (phase, live, clear) in [
+            (Phase::Down, false, false),
+            (Phase::Raising, false, true),
+            (Phase::Up, false, true),
+            (Phase::Lowering, false, true),
+            (Phase::Up, true, false),
+        ] {
+            let mut app = App::new();
+            let mut pip = PipBoy::default();
+            (pip.phase, pip.live) = (phase, live);
+            app.insert_resource(pip)
+                .insert_resource(TileMenuBlur { tutorial: true, ..Default::default() })
+                .add_systems(PostUpdate, (tile_menu_blur, super::pipboy_clears_blur).chain());
+            let grade = ImageSpaceGrade { blur: 2.0, dof: Vec4::splat(1.0), motion: Vec4::splat(1.0), radial: Vec4::splat(1.0), radial2: Vec4::splat(1.0), ..ImageSpaceGrade::default() };
+            let main = app.world_mut().spawn(grade).id();
+            app.update();
+            let g = app.world().get::<ImageSpaceGrade>(main).unwrap();
+            let got = (g.blur, g.dof.x, g.motion.x, g.radial.x, g.radial2.w);
+            let want = if clear { (0.0, 0.0, 0.0, 0.0, 0.0) } else { (3.0, 1.0, 1.0, 1.0, 1.0) };
+            assert_eq!(got, want, "{phase:?}, live {live}");
+        }
     }
 
     /// With nothing drawn from tiles, or no tile drawing at all (the resource absent), the

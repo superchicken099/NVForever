@@ -177,10 +177,11 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
     holds [hypothesis]; the first reading is taken at once. Logged "pipboy: needle settled at …",
     "pipboy: tab knob settled at …", "pipboy: scroll wheel settled at …".
 - **The view** is first person while it is up and goes back to what it was [hypothesis].
-- **The world behind** is blurred by `fBlurRadiusPipboy` (3.5) in the image space
-  modifiers' blur units [hypothesis: the same units], eased with the clip; what is
-  nearer than 40 units is the player's arms and is neither blurred nor blurred into the
-  world [design]. `fBlurIntensityPipboy` is not used (what it scales is not known).
+- **Nothing is blurred** while it is up [design: the fork owner 2026-12-22, a blur over the
+  Pip-Boy made it unusable]. The original blurs the world behind it by `fBlurRadiusPipboy`
+  (3.5) [documented: `Fallout_default.ini`]; NVForever does not, and while the Pip-Boy is up
+  also drops every other screen blur (imagespace.rs `pipboy_clears_blur`). Neither that key
+  nor `fBlurIntensityPipboy` is used.
 
 ## 3. The screen
 
