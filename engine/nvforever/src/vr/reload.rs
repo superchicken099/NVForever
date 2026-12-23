@@ -135,7 +135,9 @@ pub struct Pouch {
 
 impl Default for Pouch {
     fn default() -> Self {
-        Pouch { behind: 0.05, right: 0.05, below: 0.35, reach: 0.6 }
+        // Reborn's 0.05 behind, 0.05 right, 0.35 below, 0.6 away, each a little wider
+        // [design: the fork owner 2026-12-22, the pouch was often missed].
+        Pouch { behind: -0.03, right: 0.08, below: 0.40, reach: 0.65 }
     }
 }
 
@@ -219,7 +221,8 @@ pub struct MagazineReach {
 
 impl Default for MagazineReach {
     fn default() -> Self {
-        MagazineReach { eject: 0.12, below: 0.15, depth: 0.03, slack: 0.02, capture: 0.06, approach: 0.10, leave: 0.06, armed: 0.01, rearm: 0.02, pouch: Pouch::default() }
+        // The eject and its reach below are Reborn's 0.12 and 0.15 widened the same way.
+        MagazineReach { eject: 0.16, below: 0.18, depth: 0.03, slack: 0.02, capture: 0.06, approach: 0.10, leave: 0.06, armed: 0.01, rearm: 0.02, pouch: Pouch::default() }
     }
 }
 

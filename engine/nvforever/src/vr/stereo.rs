@@ -642,7 +642,7 @@ fn place_panel(
         Option<Res<nvf_play::console::Console>>,
     ),
     time: Res<Time<Real>>,
-    (script, face, mut placed, target_point): (Option<Res<nvf_play::script::ScriptState>>, Option<Res<nvf_play::dialogue_look::SpeakerFace>>, Local<PlacedPanel>, Option<Res<nvf_play::activate::TargetPoint>>),
+    (script, face, mut placed, target_point, laser): (Option<Res<nvf_play::script::ScriptState>>, Option<Res<nvf_play::dialogue_look::SpeakerFace>>, Local<PlacedPanel>, Option<Res<nvf_play::activate::TargetPoint>>, Res<super::laser::VrLaser>),
 ) {
     // Behind a loading screen the frame holds the panel alone (render.rs `XrFrameInfo::world_hidden`).
     let loading = play.as_ref().is_some_and(|s| *s.get() == nvf_play::PlayState::Loading);
@@ -659,7 +659,7 @@ fn place_panel(
     let playing = play.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing)
         && !paused.is_some_and(|p| p.0)
         && !vats.is_some_and(|v| v.phase == nvf_play::vats_mode::Phase::Marking)
-        && !pip.is_some_and(|p| p.phase != nvf_play::pipboy::Phase::Down)
+        && !pip.as_ref().is_some_and(|p| p.phase != nvf_play::pipboy::Phase::Down)
         && !console.is_some_and(|c| c.open);
     // While playing, the HUD's panel follows the head (Reborn's head-anchored HUD panel). A
     // menu, a conversation, the main menu or a loading screen is placed in the room once,
@@ -737,9 +737,22 @@ fn place_panel(
                 let square = super::hand_hud::crosshair_square(panel.size, places.as_ref().and_then(|p| p.prompt));
                 info.quads = super::hand_hud::without_crosshair((&head_panel, size), panel.size, square);
             } else {
-                info.quads.push(super::render::PanelQuad { pose, size, crop: None });
+                info.quads.push(super::render::PanelQuad { pose, size, crop: None, solid: false });
             }
         }
+    }
+    // The menus' laser, over the panel as a layer of its own: a mesh in the eyes' picture lay
+    // behind the panel's layer [owner 2026-12-22]. None on the Pip-Boy [owner 2026-12-22].
+    if laser.beams != [None; 2] {
+        let (at, _) = pose_size;
+        let panel = Quat::from_xyzw(at.orientation.x, at.orientation.y, at.orientation.z, at.orientation.w);
+        for (origin, dir, hit) in laser.beams.into_iter().flatten() {
+            info.quads.extend(super::laser::quads(origin, dir, hit, state.head.translation, panel));
+        }
+        // The interface's colour, as the game's settings have it now.
+        let c = nvf_play::interface::amber(255.0).to_srgba();
+        let byte = |v: f32| (v * LASER_ALPHA * 255.0).round().clamp(0.0, 255.0) as u8;
+        info.laser_color = [byte(c.red), byte(c.green), byte(c.blue), byte(1.0)];
     }
     // The crosshair, hung where the gun points (vr/hand_hud.rs).
     if let Some(at) = aim_point.0.filter(|_| playing && comfort.reticle != super::comfort::Reticle::Off) {
@@ -751,6 +764,9 @@ fn place_panel(
         nvf_play::activate::set_prompt_at_left(hud.prompt_left);
     }
 }
+
+/// How opaque the menus' laser is.
+const LASER_ALPHA: f32 = 0.85;
 
 /// Steepest tilt of a conversation's panel towards the speaker's face (Reborn's
 /// `MaxSpeakerPanelPitch`, 45°).

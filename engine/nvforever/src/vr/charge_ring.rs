@@ -32,6 +32,7 @@ pub struct Ring {
     track: Option<Entity>,
     fill: Option<(Entity, Handle<Mesh>, Handle<StandardMaterial>)>,
     built: Option<(u32, bool)>,
+    was_charged: bool,
 }
 
 /// A flat ring sector in the XY plane (facing +Z), from the top (+Y) clockwise as seen from
@@ -106,6 +107,12 @@ pub fn charge_ring(
         ring.fill = Some((e, mesh, mat));
     }
     let shown = hands.charge_fill.zip(vr.frame(1).filter(|_| state.tracking));
+    // Reborn's pulse as the swing is charged.
+    let full = shown.is_some_and(|((_, charged), _)| charged);
+    if full && !ring.was_charged {
+        super::haptics::pulse(super::haptics::RIGHT, 0.3, 15);
+    }
+    ring.was_charged = full;
     let Ok((mut t, mut v)) = placed.get_mut(track) else { return };
     let Some(((fill, charged), hand)) = shown else {
         *v = Visibility::Hidden;

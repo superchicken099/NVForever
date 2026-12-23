@@ -29,11 +29,13 @@ use bevy::input::touch::TouchPhase;
 use bevy::prelude::*;
 use bevy::window::{CursorMoved, PrimaryWindow};
 
+use openxr as xr;
+
 use super::input::VrInput;
 use super::{UNITS_PER_METER, VrState};
 
-/// The trigger presses past this and lets go under the second.
-const PRESS: f32 = 0.6;
+/// The trigger presses past this and lets go under the second (Reborn's 55 % and 40 %).
+const PRESS: f32 = 0.55;
 const RELEASE: f32 = 0.4;
 
 /// The Pip-Boy touch's distances from the glass (metres), and how far behind the fingertip
@@ -41,6 +43,9 @@ const RELEASE: f32 = 0.4;
 const TOUCH: f32 = 0.008;
 const TOUCH_RELEASE: f32 = 0.015;
 const RAY_BACK: f32 = 0.05;
+/// How far the laser moves on the panel (a share of it) before it takes the pointer back
+/// from the stick and the buttons (Reborn's `MoveThreshold`).
+const MOVE_THRESHOLD: f32 = 0.03;
 
 /// Whether the finger touches the Pip-Boy's glass this frame: `distance` from it (metres,
 /// negative behind it), `touching` last frame.
@@ -51,6 +56,15 @@ pub fn finger_touches(distance: Option<f32>, touching: bool) -> bool {
 /// The laser this frame.
 #[derive(Resource, Default)]
 pub struct VrLaser {
+    /// Each hand's laser on the panel this frame (left, right), stage space: its origin,
+    /// direction and the distance to the panel where it meets it.
+    pub beams: [Option<(Vec3, Vec3, Option<f32>)>; 2],
+    /// The hand that has the pointer (0 left, 1 right); 1 until the left one clicks.
+    pub hand: Option<usize>,
+    /// The triggers were held last frame (left, right).
+    held: [bool; 2],
+    /// Where the pointer rested when the stick or the buttons took over.
+    rest: Option<Vec2>,
     /// Points at the interface panel in a menu.
     pub on_panel: bool,
     /// Points the Pip-Boy's pointer on the arm.
@@ -90,6 +104,31 @@ pub fn panel_hit(origin: Vec3, dir: Vec3, pose: &Transform, size: Vec2) -> Optio
     (local.x.abs() <= size.x * 0.5 && local.y.abs() <= size.y * 0.5).then(|| (Vec2::new(local.x, local.y), t))
 }
 
+/// The laser's width and its dot's side (metres), and its length with nothing to meet.
+const WIDTH: f32 = 0.004;
+const DOT: f32 = 0.014;
+const FREE_LENGTH: f32 = 1.5;
+
+/// The laser as quads (stage space, metres): a ribbon from `origin` along `dir` to where it
+/// meets the panel (`hit`, the distance) turned to face the `head`, and a dot on the panel
+/// there, lying as the panel (`panel`) does.
+pub fn quads(origin: Vec3, dir: Vec3, hit: Option<f32>, head: Vec3, panel: Quat) -> Vec<super::render::PanelQuad> {
+    let length = hit.unwrap_or(FREE_LENGTH);
+    let along = dir.normalize_or(Vec3::NEG_Z);
+    let mid = origin + along * (length * 0.5);
+    let towards = head - mid;
+    let normal = (towards - along * towards.dot(along)).normalize_or(Vec3::Y);
+    // A quad's own x along the ray, z towards the viewer.
+    let rot = Quat::from_mat3(&Mat3::from_cols(along, normal.cross(along), normal)).normalize();
+    let posef = |at: Vec3, q: Quat| xr::Posef { orientation: xr::Quaternionf { x: q.x, y: q.y, z: q.z, w: q.w }, position: xr::Vector3f { x: at.x, y: at.y, z: at.z } };
+    let quad = |at, q, size| super::render::PanelQuad { pose: posef(at, q), size, crop: None, solid: true };
+    let mut out = vec![quad(mid, rot, Vec2::new(length, WIDTH))];
+    if let Some(t) = hit {
+        out.push(quad(origin + along * t, panel, Vec2::splat(DOT)));
+    }
+    out
+}
+
 /// The window's point (logical pixels, from the top left) for a point on the panel.
 pub fn window_point(at: Vec2, size: Vec2, window: Vec2) -> Vec2 {
     Vec2::new((at.x / size.x + 0.5) * window.x, (0.5 - at.y / size.y) * window.y)
@@ -122,7 +161,6 @@ pub fn point(
     let menus = !playing || choosing;
     let loading = play.as_ref().is_some_and(|s| *s.get() == nvf_play::PlayState::Loading);
     l.menus = (!playing && !loading) || on_arm;
-    let right = vr.hand_r.filter(|_| state.tracking);
     // The Pip-Boy on the arm: the ray in the world, from just behind the index fingertip
     // (vr/hand_hud.rs `FINGERTIP`) along the hand; the finger's distance to the glass is
     // where the ray met it last frame, less the step back.
@@ -146,13 +184,48 @@ pub fn point(
         l.said_touch = true;
         info!("VR: the right index finger touches the Pip-Boy's screen");
     }
-    // A menu on the panel: the window's pointer.
+    // A menu on the panel: the window's pointer, from the laser of the hand that last
+    // pulled its trigger on it (Reborn's two lasers, `VrMenuPointer`).
     l.hit = None;
-    if let (false, true, Some(r), Some((pose, size))) = (on_arm, menus, right, info.panel) {
+    l.beams = [None; 2];
+    let mut active = l.hand.unwrap_or(1);
+    let squeezed = [vr.trigger_l, vr.trigger_r];
+    let now: [bool; 2] = std::array::from_fn(|i| if l.held[i] { squeezed[i] > RELEASE } else { squeezed[i] > PRESS });
+    let fresh: [bool; 2] = std::array::from_fn(|i| now[i] && !l.held[i]);
+    l.held = now;
+    let pip_up = pip.as_ref().is_some_and(|p| p.phase != nvf_play::pipboy::Phase::Down);
+    if let (false, true, false, Some((pose, size))) = (on_arm, menus, pip_up || loading, info.panel) {
         let pose = Transform::from_translation(Vec3::new(pose.position.x, pose.position.y, pose.position.z))
             .with_rotation(Quat::from_xyzw(pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w));
-        l.hit = panel_hit(r.translation, r.rotation * Vec3::NEG_Z, &pose, size);
-        if let (Some((at, _)), Ok((entity, mut window))) = (l.hit, windows.single_mut()) {
+        let mut hits = [None; 2];
+        for (i, h) in [vr.hand_l, vr.hand_r].into_iter().enumerate() {
+            let Some(h) = h.filter(|_| state.tracking) else { continue };
+            let dir = h.rotation * Vec3::NEG_Z;
+            hits[i] = panel_hit(h.translation, dir, &pose, size);
+            l.beams[i] = Some((h.translation, dir, hits[i].map(|(_, t)| t)));
+        }
+        for i in 0..2 {
+            if fresh[i] && hits[i].is_some() {
+                active = i;
+            }
+        }
+        if hits[active].is_none() && hits[1 - active].is_some() {
+            active = 1 - active;
+        }
+        l.hand = Some(active);
+        l.hit = hits[active];
+        // The stick or a button moving the menu's selection leaves the pointer where it is
+        // until the laser moves or clicks.
+        let pad = vr.move_stick.length() >= 0.5 || vr.a || vr.b || vr.x || vr.y || vr.dpad.iter().any(|d| *d);
+        if let Some((at, _)) = l.hit {
+            let uv = at / size;
+            if pad {
+                l.rest = Some(uv);
+            } else if l.rest.is_some_and(|r| r.distance(uv) >= MOVE_THRESHOLD) || fresh[active] {
+                l.rest = None;
+            }
+        }
+        if let (Some((at, _)), None, Ok((entity, mut window))) = (l.hit, l.rest, windows.single_mut()) {
             let logical = Vec2::new(window.width(), window.height());
             let p = window_point(at, size, logical);
             if !l.owned {
@@ -176,7 +249,7 @@ pub fn point(
                 window.set_cursor_position(None);
             }
         }
-        if !menus || right.is_none() {
+        if !menus || l.beams == [None; 2] {
             l.owned = false;
             bevy::winit::hardware_input::set_virtual_cursor(false);
         }
@@ -187,11 +260,19 @@ pub fn point(
     }
     // The trigger, or the finger on the Pip-Boy's glass: the mouse's left button, pressed
     // only while aiming.
-    l.trigger = if l.trigger { vr.trigger_r > RELEASE } else { vr.trigger_r > PRESS };
+    l.trigger = now[if l.on_pipboy { 1 } else { active }];
     let gesture = l.touch.update(super::pipboy_touch::TouchInput { touching: l.touching, at: on_glass, map: hand.map, dt: time.delta_secs() });
     if let Some(s) = gesture.said.filter(|s| !l.said_gestures.contains(s)) {
         l.said_gestures.push(s);
         info!("VR: Pip-Boy touch: {s}");
+    }
+    // Reborn's pulses in the pointing hand: a tap, a wheel notch, a long press.
+    if gesture.right {
+        super::haptics::pulse(super::haptics::RIGHT, 0.6, 15);
+    } else if gesture.wheel != 0 {
+        super::haptics::pulse(super::haptics::RIGHT, 0.15, 15);
+    } else if gesture.left && !l.pressed {
+        super::haptics::pulse(super::haptics::RIGHT, 0.35, 15);
     }
     let down = l.trigger || gesture.left;
     // A long press: the right button for a frame.
@@ -218,7 +299,7 @@ pub fn point(
     }
     if aims && !l.said {
         l.said = true;
-        info!("VR: the right controller's laser points at the {}", if l.on_pipboy { "Pip-Boy" } else { "interface" });
+        info!("VR: a controller's laser points at the {}", if l.on_pipboy { "Pip-Boy" } else { "interface" });
     }
 }
 
@@ -235,6 +316,19 @@ mod tests {
         assert!(!finger_touches(Some(0.02), true));
         assert!(finger_touches(Some(-0.03), true), "pressed into the glass, still touching");
         assert!(!finger_touches(None, true), "through the screen and past it: let go");
+    }
+
+    #[test]
+    fn the_laser_ends_on_the_panel_with_a_dot() {
+        let q = quads(Vec3::ZERO, Vec3::NEG_Z, Some(1.2), Vec3::new(0.0, 0.4, 0.2), Quat::IDENTITY);
+        assert_eq!(q.len(), 2);
+        assert!((q[0].size.x - 1.2).abs() < 1e-6 && (q[0].pose.position.z + 0.6).abs() < 1e-6, "half way");
+        let r = &q[0].pose.orientation;
+        let r = Quat::from_xyzw(r.x, r.y, r.z, r.w);
+        assert!((r * Vec3::X).abs_diff_eq(Vec3::NEG_Z, 1e-5), "along the ray");
+        assert!((r * Vec3::Z).y > 0.9, "facing the head above it");
+        assert!((q[1].pose.position.z + 1.2).abs() < 1e-6);
+        assert_eq!(quads(Vec3::ZERO, Vec3::NEG_Z, None, Vec3::Y, Quat::IDENTITY).len(), 1);
     }
 
     #[test]

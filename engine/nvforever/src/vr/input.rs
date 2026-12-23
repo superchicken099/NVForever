@@ -12,11 +12,11 @@
 //! held opens the pause menu (Start); right grip grabs (RS); left grip is Reborn's two-handed
 //! hold ([`TwoHands`]) and presses no pad button (the pad's LB is Toggle POV, which turned the
 //! view into third person [observed: rig 2026-12-16]); the menu (Touch) or View (Steam Frame)
-//! button opens the Pip-Boy (B), as does a look at the left forearm (vr/pipboy.rs); the Steam
+//! button opens the Pip-Boy (B; the Steam Frame's Menu button is Start), as does a look at the left forearm (vr/pipboy.rs); the Steam
 //! Frame's D-pad is the hotkeys' (held, the weapon wheel). The hands' gestures (vr/hands.rs,
 //! vr/pipboy.rs, vr/laser.rs) press or hold back some of these buttons ([`feed_gamepad`]).
 //! In menus: the pad's own buttons (A select, B back, X, Y, grips the tabs, sticks, the D-pad
-//! and the left stick as the D-pad), the menu or View button is Start.
+//! and the left stick as the D-pad), the menu button is Start and View is B.
 
 use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton, GamepadConnection, GamepadConnectionEvent, RawGamepadAxisChangedEvent, RawGamepadButtonChangedEvent, RawGamepadEvent};
 use bevy::input::InputSystems;
@@ -47,7 +47,7 @@ impl Plugin for VrInputPlugin {
             .add_systems(Update, follow_head.after(nvf_play::PlaySet::Input).before(nvf_play::PlaySet::Physics))
             .add_systems(
                 PostUpdate,
-                (place_hands, hold_weapon, super::free_hands::free_hands.in_set(FreeHandsPlaced), super::magazine::weapon_parts, super::pipboy::place_device)
+                (place_hands, hold_weapon, aim_point, super::free_hands::free_hands.in_set(FreeHandsPlaced), super::magazine::weapon_parts, super::pipboy::place_device)
                     .chain()
                     .after(super::stereo::HeadPlaced)
                     .after(crate::nif_mirror::MirrorSystems)
@@ -75,9 +75,18 @@ pub struct VrActions {
     b: xr::Action<bool>,
     x: xr::Action<bool>,
     y: xr::Action<bool>,
+    haptic: [xr::Action<xr::Haptic>; 2],
     click_l: xr::Action<bool>,
     click_r: xr::Action<bool>,
     menu: xr::Action<bool>,
+    /// The Steam Frame's View (left) button; Menu is its own, on the right (`start`).
+    view: xr::Action<bool>,
+    start: xr::Action<bool>,
+    /// What the fingers rest on: a thumb on a button, pad or stick, an index on a trigger.
+    thumb_touch: [xr::Action<bool>; 2],
+    index_touch: [xr::Action<bool>; 2],
+    /// The hands' joints (left, right), where the runtime tracks them.
+    trackers: Option<[xr::HandTracker; 2]>,
     /// The Steam Frame's left D-pad: up, down, left, right.
     dpad: [xr::Action<bool>; 4],
     aim_r: xr::Action<xr::Posef>,
@@ -109,9 +118,23 @@ impl VrActions {
         let b = set.create_action::<bool>("button_b", "B", &[]).map_err(e)?;
         let x = set.create_action::<bool>("button_x", "X", &[]).map_err(e)?;
         let y = set.create_action::<bool>("button_y", "Y", &[]).map_err(e)?;
+        let haptic = [
+            set.create_action::<xr::Haptic>("haptic_left", "Left vibration", &[]).map_err(e)?,
+            set.create_action::<xr::Haptic>("haptic_right", "Right vibration", &[]).map_err(e)?,
+        ];
         let click_l = set.create_action::<bool>("click_left", "Left stick click", &[]).map_err(e)?;
         let click_r = set.create_action::<bool>("click_right", "Right stick click", &[]).map_err(e)?;
         let menu = set.create_action::<bool>("menu", "Menu", &[]).map_err(e)?;
+        let view = set.create_action::<bool>("view", "View", &[]).map_err(e)?;
+        let start = set.create_action::<bool>("start", "Start", &[]).map_err(e)?;
+        let thumb_touch = [
+            set.create_action::<bool>("thumb_left", "Left thumb resting", &[]).map_err(e)?,
+            set.create_action::<bool>("thumb_right", "Right thumb resting", &[]).map_err(e)?,
+        ];
+        let index_touch = [
+            set.create_action::<bool>("index_left", "Left index resting", &[]).map_err(e)?,
+            set.create_action::<bool>("index_right", "Right index resting", &[]).map_err(e)?,
+        ];
         let dpad = [
             set.create_action::<bool>("dpad_up", "D-pad up", &[]).map_err(e)?,
             set.create_action::<bool>("dpad_down", "D-pad down", &[]).map_err(e)?,
@@ -124,7 +147,7 @@ impl VrActions {
         let palm_l = set.create_action::<xr::Posef>("grip_pose_left", "Left hand grip", &[]).map_err(e)?;
         let p = |s: &str| instance.string_to_path(s).map_err(|e| format!("{s}: {e}"));
         // Touch-style controllers (Quest, Steam Frame through SteamVR's remapping).
-        let touch = vec![
+        let mut touch = vec![
             xr::Binding::new(&move_stick, p("/user/hand/left/input/thumbstick")?),
             xr::Binding::new(&turn_stick, p("/user/hand/right/input/thumbstick")?),
             xr::Binding::new(&trigger_r, p("/user/hand/right/input/trigger/value")?),
@@ -142,7 +165,15 @@ impl VrActions {
             xr::Binding::new(&aim_l, p("/user/hand/left/input/aim/pose")?),
             xr::Binding::new(&palm_r, p("/user/hand/right/input/grip/pose")?),
             xr::Binding::new(&palm_l, p("/user/hand/left/input/grip/pose")?),
+            xr::Binding::new(&haptic[0], p("/user/hand/left/output/haptic")?),
+            xr::Binding::new(&haptic[1], p("/user/hand/right/output/haptic")?),
         ];
+        for (hand, side, faces) in [(0, "left", ["x", "y"]), (1, "right", ["a", "b"])] {
+            for part in ["thumbstick", "thumbrest", faces[0], faces[1]] {
+                touch.push(xr::Binding::new(&thumb_touch[hand], p(&format!("/user/hand/{side}/input/{part}/touch"))?));
+            }
+            touch.push(xr::Binding::new(&index_touch[hand], p(&format!("/user/hand/{side}/input/trigger/touch"))?));
+        }
         if let Err(err) = instance.suggest_interaction_profile_bindings(p("/interaction_profiles/oculus/touch_controller")?, &touch) {
             warn!("VR: Touch bindings: {err}");
         }
@@ -164,6 +195,8 @@ impl VrActions {
             xr::Binding::new(&aim_l, p("/user/hand/left/input/aim/pose")?),
             xr::Binding::new(&palm_r, p("/user/hand/right/input/grip/pose")?),
             xr::Binding::new(&palm_l, p("/user/hand/left/input/grip/pose")?),
+            xr::Binding::new(&haptic[0], p("/user/hand/left/output/haptic")?),
+            xr::Binding::new(&haptic[1], p("/user/hand/right/output/haptic")?),
         ];
         if let Err(err) = instance.suggest_interaction_profile_bindings(p("/interaction_profiles/valve/index_controller")?, &index) {
             warn!("VR: Index bindings: {err}");
@@ -193,7 +226,24 @@ impl VrActions {
             row!(y, "/user/hand/right/input/y/click"),
             row!(click_l, "/user/hand/left/input/thumbstick/click"),
             row!(click_r, "/user/hand/right/input/thumbstick/click"),
-            row!(menu, "/user/hand/left/input/view/click"),
+            row!(view, "/user/hand/left/input/view/click"),
+            row!(start, "/user/hand/right/input/menu/click"),
+            row!(index_touch[0], "/user/hand/left/input/trigger/touch"),
+            row!(index_touch[1], "/user/hand/right/input/trigger/touch"),
+            row!(thumb_touch[0], "/user/hand/left/input/thumbstick/touch"),
+            row!(thumb_touch[0], "/user/hand/left/input/dpad_up/touch"),
+            row!(thumb_touch[0], "/user/hand/left/input/dpad_down/touch"),
+            row!(thumb_touch[0], "/user/hand/left/input/dpad_left/touch"),
+            row!(thumb_touch[0], "/user/hand/left/input/dpad_right/touch"),
+            row!(thumb_touch[0], "/user/hand/left/input/view/touch"),
+            row!(thumb_touch[0], "/user/hand/left/input/thumbrest/touch"),
+            row!(thumb_touch[1], "/user/hand/right/input/thumbstick/touch"),
+            row!(thumb_touch[1], "/user/hand/right/input/a/touch"),
+            row!(thumb_touch[1], "/user/hand/right/input/b/touch"),
+            row!(thumb_touch[1], "/user/hand/right/input/x/touch"),
+            row!(thumb_touch[1], "/user/hand/right/input/y/touch"),
+            row!(thumb_touch[1], "/user/hand/right/input/menu/touch"),
+            row!(thumb_touch[1], "/user/hand/right/input/thumbrest/touch"),
             row!(dpad[0], "/user/hand/left/input/dpad_up/click"),
             row!(dpad[1], "/user/hand/left/input/dpad_down/click"),
             row!(dpad[2], "/user/hand/left/input/dpad_left/click"),
@@ -202,6 +252,8 @@ impl VrActions {
             row!(aim_l, "/user/hand/left/input/aim/pose"),
             row!(palm_r, "/user/hand/right/input/grip/pose"),
             row!(palm_l, "/user/hand/left/input/grip/pose"),
+            row!(haptic[0], "/user/hand/left/output/haptic"),
+            row!(haptic[1], "/user/hand/right/output/haptic"),
         ];
         // The extension's profile (`XR_VALVE_frame_controller_interaction`, xr.rs), then the
         // name SteamVR also lists.
@@ -236,6 +288,8 @@ impl VrActions {
             xr::Binding::new(&aim_l, p("/user/hand/left/input/aim/pose")?),
             xr::Binding::new(&palm_r, p("/user/hand/right/input/grip/pose")?),
             xr::Binding::new(&palm_l, p("/user/hand/left/input/grip/pose")?),
+            xr::Binding::new(&haptic[0], p("/user/hand/left/output/haptic")?),
+            xr::Binding::new(&haptic[1], p("/user/hand/right/output/haptic")?),
         ];
         if let Err(err) = instance.suggest_interaction_profile_bindings(p("/interaction_profiles/khr/simple_controller")?, &simple) {
             warn!("VR: simple controller bindings: {err}");
@@ -245,8 +299,23 @@ impl VrActions {
         let space_l = aim_l.create_space(session, xr::Path::NULL, xr::Posef::IDENTITY).map_err(e)?;
         let palm_space_r = palm_r.create_space(session, xr::Path::NULL, xr::Posef::IDENTITY).map_err(e)?;
         let palm_space_l = palm_l.create_space(session, xr::Path::NULL, xr::Posef::IDENTITY).map_err(e)?;
+        let trackers = instance.exts().ext_hand_tracking.is_some().then(|| {
+            let make = |hand| match instance.exts().ext_hand_tracking_data_source {
+                // A controller's sensed hand is as welcome as a bare one.
+                Some(_) => session.create_hand_tracker_with_data_sources(hand, &[xr::HandTrackingDataSourceEXT::UNOBSTRUCTED, xr::HandTrackingDataSourceEXT::CONTROLLER]),
+                None => session.create_hand_tracker(hand),
+            };
+            match (make(xr::Hand::LEFT), make(xr::Hand::RIGHT)) {
+                (Ok(l), Ok(r)) => Some([l, r]),
+                (l, r) => {
+                    warn!("VR: hand tracking: {:?} {:?}", l.err(), r.err());
+                    None
+                }
+            }
+        }).flatten();
+        info!("VR: hand tracking {}", if trackers.is_some() { "asked for (each finger by itself)" } else { "not offered (the fingers follow what they rest on)" });
         info!("VR: controller actions ready (Touch, Index and simple controller bindings suggested)");
-        Ok(Self { set, move_stick, turn_stick, trigger_r, trigger_l, grip_r, grip_l, a, b, x, y, click_l, click_r, menu, dpad, aim_r, aim_l, space_r, space_l, palm_r, palm_l, palm_space_r, palm_space_l })
+        Ok(Self { set, haptic, move_stick, turn_stick, trigger_r, trigger_l, grip_r, grip_l, a, b, x, y, click_l, click_r, menu, view, start, thumb_touch, index_touch, trackers, dpad, aim_r, aim_l, space_r, space_l, palm_r, palm_l, palm_space_r, palm_space_l })
     }
 }
 
@@ -266,6 +335,16 @@ pub struct VrInput {
     pub click_l: bool,
     pub click_r: bool,
     pub menu: bool,
+    pub view: bool,
+    pub start: bool,
+    /// The grips' squeeze as read (`grip_r` and `grip_l` are 1 while held, else 0).
+    pub squeeze_r: f32,
+    pub squeeze_l: f32,
+    pub thumb_touch: [bool; 2],
+    pub index_touch: [bool; 2],
+    /// Each finger's curl (0 open, 1 closed; thumb to little) from the tracked hand.
+    pub tracked: [Option<[f32; 5]>; 2],
+    tracked_said: bool,
     /// The Steam Frame's D-pad: up, down, left, right.
     pub dpad: [bool; 4],
     /// Aim poses (stage space, metres), when tracked.
@@ -288,6 +367,12 @@ impl VrInput {
             warn!("VR: xrSyncActions: {e}");
             return;
         }
+        for p in super::haptics::take() {
+            let shake = xr::HapticVibration::new().amplitude(p.1).duration(xr::Duration::from_nanos(i64::from(p.2) * 1_000_000)).frequency(xr::FREQUENCY_UNSPECIFIED);
+            if let Err(e) = a.haptic[p.0].apply_feedback(session, xr::Path::NULL, &shake) {
+                debug!("VR: xrApplyHapticFeedback: {e}");
+            }
+        }
         let v2 = |act: &xr::Action<xr::Vector2f>| act.state(session, xr::Path::NULL).map(|s| Vec2::new(s.current_state.x, s.current_state.y)).unwrap_or_default();
         let f = |act: &xr::Action<f32>| act.state(session, xr::Path::NULL).map(|s| s.current_state).unwrap_or_default();
         let b = |act: &xr::Action<bool>| act.state(session, xr::Path::NULL).map(|s| s.current_state).unwrap_or_default();
@@ -295,8 +380,10 @@ impl VrInput {
         self.turn_stick = v2(&a.turn_stick);
         self.trigger_r = f(&a.trigger_r);
         self.trigger_l = f(&a.trigger_l);
-        self.grip_r = f(&a.grip_r);
-        self.grip_l = f(&a.grip_l);
+        self.squeeze_r = f(&a.grip_r);
+        self.squeeze_l = f(&a.grip_l);
+        self.grip_r = latch_grip(self.grip_r, self.squeeze_r);
+        self.grip_l = latch_grip(self.grip_l, self.squeeze_l);
         self.a = b(&a.a);
         self.b = b(&a.b);
         self.x = b(&a.x);
@@ -304,6 +391,25 @@ impl VrInput {
         self.click_l = b(&a.click_l);
         self.click_r = b(&a.click_r);
         self.menu = b(&a.menu);
+        self.view = b(&a.view);
+        self.start = b(&a.start);
+        self.thumb_touch = [b(&a.thumb_touch[0]), b(&a.thumb_touch[1])];
+        self.index_touch = [b(&a.index_touch[0]), b(&a.index_touch[1])];
+        if let Some(t) = &a.trackers {
+            for (hand, tracker) in t.iter().enumerate() {
+                self.tracked[hand] = stage.locate_hand_joints(tracker, time).ok().flatten().and_then(|joints| {
+                    let at = |j: xr::HandJointEXT| {
+                        let l = &joints[j.into_raw() as usize];
+                        l.location_flags.contains(xr::SpaceLocationFlags::POSITION_VALID).then(|| Vec3::new(l.pose.position.x, l.pose.position.y, l.pose.position.z))
+                    };
+                    super::fingers::joint_curls(&|i| at(xr::HandJointEXT::from_raw(i as i32)))
+                });
+            }
+            if !self.tracked_said && self.tracked.iter().any(Option::is_some) {
+                self.tracked_said = true;
+                info!("VR: the hands are tracked: each finger follows its own");
+            }
+        }
         self.dpad = [b(&a.dpad[0]), b(&a.dpad[1]), b(&a.dpad[2]), b(&a.dpad[3])];
         if self.said.1 < INPUT_LINES {
             let now = self.held();
@@ -335,6 +441,11 @@ impl VrInput {
         Some(Transform { translation: palm.map_or(aim.translation, |p| p.translation), ..aim })
     }
 
+    /// The left thumb presses the D-pad or View.
+    pub fn x_left(&self) -> bool {
+        self.view || self.dpad.iter().any(|d| *d)
+    }
+
     /// The sticks pushed (past the dead zone) and the buttons held, as the log says them.
     fn held(&self) -> String {
         let mut out = Vec::new();
@@ -361,6 +472,8 @@ impl VrInput {
             (self.click_l, "left stick click"),
             (self.click_r, "right stick click"),
             (self.menu, "menu"),
+            (self.view, "view"),
+            (self.start, "start"),
             (self.dpad[0], "D-pad up"),
             (self.dpad[1], "D-pad down"),
             (self.dpad[2], "D-pad left"),
@@ -372,6 +485,13 @@ impl VrInput {
         }
         out.join(", ")
     }
+}
+
+/// A grip is held from 40 % of its squeeze until it is under 15 % (Reborn's binding
+/// thresholds [observed: bindings_frame_controller.json]): 1 while held, else 0.
+pub fn latch_grip(was: f32, squeeze: f32) -> f32 {
+    let held = if was > 0.5 { squeeze > 0.15 } else { squeeze >= 0.4 };
+    if held { 1.0 } else { 0.0 }
 }
 
 /// The virtual gamepad's entity and what it last told Bevy.
@@ -393,7 +513,7 @@ fn feed_gamepad(
     mut connections: MessageWriter<GamepadConnectionEvent>,
     time: Res<Time<Real>>,
     (comfort, body, wrist, laser, hands): (Res<super::comfort::VrComfort>, Res<super::body::VrBody>, Res<super::pipboy::VrPipBoy>, Res<super::laser::VrLaser>, Res<super::hands::VrHands>),
-    (reload, hand_hud, mut x_activates): (Res<super::magazine::VrReload>, Res<super::hand_hud::HandHud>, Local<Option<bool>>),
+    (reload, hand_hud, mut x_activates, right_holds): (Res<super::magazine::VrReload>, Res<super::hand_hud::HandHud>, Local<Option<bool>>, Res<RightHandHolds>),
     mut pad: Local<PadState>,
     mut y_press: Local<YPress>,
 ) {
@@ -440,7 +560,8 @@ fn feed_gamepad(
     }
     // The laser's trigger is the mouse's button (vr/laser.rs), not the pad's.
     if laser.on_panel || laser.on_pipboy {
-        if let Some(b) = buttons.iter_mut().find(|(b, _)| *b == GamepadButton::RightTrigger2) {
+        let taken = if laser.on_panel && laser.hand == Some(0) { GamepadButton::LeftTrigger2 } else { GamepadButton::RightTrigger2 };
+        if let Some(b) = buttons.iter_mut().find(|(b, _)| *b == taken) {
             b.1 = 0.0;
         }
     }
@@ -472,7 +593,7 @@ fn feed_gamepad(
         if b.0 == GamepadButton::RightTrigger2 && !menus && hands.trigger_held_back {
             b.1 = if hands.press_attack { 1.0 } else { 0.0 };
         }
-        if b.0 == GamepadButton::LeftTrigger2 && !menus && hands.hold_block {
+        if b.0 == GamepadButton::LeftTrigger2 && !menus && (hands.hold_block || right_holds.1.braced) {
             b.1 = 1.0;
         }
     }
@@ -586,13 +707,14 @@ fn pad_buttons(vr: &VrInput, menus: bool, y: YOut) -> [(GamepadButton, f32); 16]
     let grip_r = vr.grip_r > 0.6;
     let grip_l = vr.grip_l > 0.6;
     let (rb, lb, east, north, right_thumb, start, select) = if menus {
-        (grip_r, grip_l, vr.b, y.menu_y, vr.click_r, vr.menu, false)
+        // View leaves a menu as B does; Menu (and a Touch controller's menu button) is Start.
+        (grip_r, grip_l, vr.b || vr.view, y.menu_y, vr.click_r, vr.menu || vr.start, false)
     } else {
         // RB is V.A.T.S., Y Jump, B the Pip-Boy, Back Wait, Start the pause menu; LB (Toggle
         // POV) is left alone. The grips hold in the hands themselves (nvf_play `hand_grab`),
         // not by the game's Grab (RS) [observed: Reborn's vr_physics_grab.h, "a press of a
         // free hand's grip holds the object the hand touches"].
-        (vr.click_r, false, vr.menu, vr.b, false, y.pause, y.wait)
+        (vr.click_r, false, vr.menu || vr.view, vr.b, false, y.pause || vr.start, y.wait)
     };
     [
         (GamepadButton::DPadUp, bf(dpad[0])),
@@ -716,7 +838,7 @@ fn follow_head(
     play: Option<Res<State<nvf_play::PlayState>>>,
     comfort: Res<super::comfort::VrComfort>,
     time: Res<Time<Real>>,
-    (mut snapped, wheel): (Local<bool>, Option<Res<nvf_play::weapon_wheel::HandWheel>>),
+    (mut snapped, wheel, script): (Local<bool>, Option<Res<nvf_play::weapon_wheel::HandWheel>>, Option<Res<nvf_play::script::ScriptState>>),
 ) {
     let Some(mut player) = player else { return };
     if !state.tracking {
@@ -735,7 +857,10 @@ fn follow_head(
         state.yaw_base = -player.heading - hmd_yaw;
     }
     // The right stick held down holds the quick wheel open (vr/hands.rs): no turn.
-    if playing && !wheel.is_some_and(|w| w.held) {
+    // In a conversation the stick turns too, pushed more sideways than up or down (Reborn's
+    // `vrDialogueTurnStick`).
+    let talking = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.dialogue.is_some()) && vr.turn_stick.x.abs() > vr.turn_stick.y.abs();
+    if (playing && !wheel.is_some_and(|w| w.held)) || talking {
         // Snap or smooth, as the VR tab says (vr/comfort.rs).
         let (d, held) = super::comfort::turn(&comfort, vr.turn_stick.x, time.delta_secs(), *snapped);
         state.yaw_base -= d;
@@ -750,15 +875,9 @@ fn follow_head(
     state.written_heading = Some(player.heading);
 }
 
-/// The hands' marks and the weapon's laser.
+/// The hands' marks.
 #[derive(Component)]
 pub struct HandMark(pub usize);
-
-#[derive(Component)]
-pub struct Laser;
-
-/// Laser length (metres).
-const LASER_M: f32 = 3.0;
 
 /// The tracked hands in the world (Bevy space), each frame; the right hand's aim line becomes
 /// the weapon's (`nvf_play::HandAim`) while a weapon is out and the player plays.
@@ -771,14 +890,12 @@ fn place_hands(
     play: Option<Res<State<nvf_play::PlayState>>>,
     mut aim: ResMut<nvf_play::HandAim>,
     mut held: ResMut<RightHandHolds>,
-    pointing: Res<super::laser::VrLaser>,
     free: Res<super::free_hands::FreeHands>,
-    mut marks: Query<(&HandMark, &mut Transform, &mut Visibility), Without<Laser>>,
-    mut lasers: Query<(&mut Transform, &mut Visibility, &MeshMaterial3d<StandardMaterial>), (With<Laser>, Without<HandMark>)>,
+    mut marks: Query<(&HandMark, &mut Transform, &mut Visibility)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut made: Local<bool>,
-    (time, mut free_for, wheel, wrist, hands_state, mut point, mut phys, combat): (Res<Time<Real>>, Local<[f32; 2]>, Option<Res<nvf_play::weapon_wheel::HandWheel>>, Res<super::pipboy::VrPipBoy>, Res<super::hands::VrHands>, ResMut<VrAimPoint>, Option<ResMut<nvf_play::phys::PhysState>>, Option<Res<nvf_play::combat::Combat>>),
+    (time, mut free_for, wheel, wrist, hands_state): (Res<Time<Real>>, Local<[f32; 2]>, Option<Res<nvf_play::weapon_wheel::HandWheel>>, Res<super::pipboy::VrPipBoy>, Res<super::hands::VrHands>),
 ) {
     let upm = super::UNITS_PER_METER;
     if !*made {
@@ -790,9 +907,6 @@ fn place_hands(
         for i in 0..2 {
             commands.spawn((Name::new("VR hand"), HandMark(i), Mesh3d(hand_mesh.clone()), MeshMaterial3d(hand_mat.clone()), Transform::default(), Visibility::Hidden, layer.clone(), bevy::light::NotShadowCaster));
         }
-        let laser_mesh = meshes.add(Cuboid::new(0.003 * upm, 0.003 * upm, LASER_M * upm));
-        let laser_mat = materials.add(StandardMaterial { base_color: nvf_play::interface::amber(255.0).with_alpha(0.75), unlit: true, alpha_mode: AlphaMode::Blend, ..default() });
-        commands.spawn((Name::new("VR laser"), Laser, Mesh3d(laser_mesh), MeshMaterial3d(laser_mat), Transform::default(), Visibility::Hidden, layer, bevy::light::NotShadowCaster));
         return;
     }
     let world_of = |local: &Transform| -> Transform {
@@ -835,12 +949,16 @@ fn place_hands(
     }
     let playing = play.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing);
     let weapon_out = control.as_ref().is_some_and(|c| c.weapon_out);
-    let right = hand_r.filter(|_| state.tracking && playing).map(|h| world_of(&h));
+    // The weapon at the grip's position, turned as the hand aims (Reborn's `handInGame`):
+    // at the aim pose's own position it sat a few centimetres ahead of the hand.
+    let right = vr.frame(1).or(hand_r).filter(|_| state.tracking && playing).map(|h| world_of(&h));
     held.0 = right.filter(|_| weapon_out);
-    held.1.left = vr.hand_l.filter(|_| state.tracking && playing).map(|h| world_of(&h));
-    held.1.grip = vr.grip_l > 0.6;
+    // The grip's position with the aim's turn, as Reborn measures the other hand.
+    held.1.left = vr.frame(0).filter(|_| state.tracking && playing).map(|h| world_of(&h));
+    held.1.grip = vr.grip_l > 0.5;
     if held.0.is_none() || !held.1.grip || held.1.left.is_none() {
         held.1.holding = false;
+        held.1.braced = false;
     }
     // A free hand pushes loose objects (nvf_play `grab::hand_pushers`): tracked, its grip
     // open, the right one without the weapon, the left one not on the weapon, after 0.3 s
@@ -848,7 +966,7 @@ fn place_hands(
     // nor right after it let go).
     let dt = time.delta_secs();
     let free = [
-        held.1.left.is_some() && vr.grip_l < 0.3 && !held.1.holding,
+        held.1.left.is_some() && vr.grip_l < 0.3 && !held.1.holding && !held.1.braced,
         right.is_some() && vr.grip_r < 0.3 && !weapon_out,
     ];
     let palms = [vr.palm_l.or(vr.hand_l), vr.palm_r.or(vr.hand_r)];
@@ -864,7 +982,7 @@ fn place_hands(
     // palm, free when it holds nothing else: the right one without the weapon drawn, nor at the
     // wrist's light or the holster; the left one not on the weapon nor holding an aid item.
     let aid_in_left = wheel.as_ref().is_some_and(|w| w.in_hand.is_some());
-    let frees = [!held.1.holding && !aid_in_left, !weapon_out && !wrist.right_at_wrist && !hands_state.holster.at];
+    let frees = [!held.1.holding && !held.1.braced && !aid_in_left, !weapon_out && !wrist.right_at_wrist && !hands_state.holster.at];
     let grips = [vr.grip_l > 0.6, vr.grip_r > 0.6];
     for i in 0..2 {
         let palm = if i == 0 { vr.palm_l.or(vr.hand_l) } else { vr.palm_r.or(vr.hand_r) };
@@ -883,10 +1001,21 @@ fn place_hands(
         let d = nvf_play::space::to_game(dir);
         (origin, d)
     });
-    // What the gun's line meets, for the reticle.
+}
+
+/// What the gun's line meets, for the reticle: after [`hold_weapon`], which turns the line
+/// to run between the two hands on a long gun.
+fn aim_point(
+    aim: Res<nvf_play::HandAim>,
+    play: Option<Res<State<nvf_play::PlayState>>>,
+    mut point: ResMut<VrAimPoint>,
+    mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
+    combat: Option<Res<nvf_play::combat::Combat>>,
+) {
+    let playing = play.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing);
     let gun = combat.is_some_and(|c| c.crosshair_cone.is_some());
     point.0 = aim.line.filter(|_| gun && playing).map(|(origin, dir)| {
-        let far = super::hand_hud::RETICLE_FAR * upm;
+        let far = super::hand_hud::RETICLE_FAR * super::UNITS_PER_METER;
         let hit = phys.as_deref_mut().and_then(|p| {
             let mut filter = p.player.as_ref().map_or_else(fnv_phys::Filter::default, |c| fnv_phys::Filter::excluding(c.key()));
             filter.exclude_layers.insert(fnv_phys::layers::TRIGGER);
@@ -896,31 +1025,6 @@ fn place_hands(
         let d = hit.unwrap_or(far);
         [origin[0] + dir[0] * d, origin[1] + dir[1] * d, origin[2] + dir[2] * d]
     });
-    // The laser only in menus (vr/laser.rs), up to the panel or the Pip-Boy, as long as it
-    // reaches: none during play [owner 2026-12-21].
-    let shown = hand_r.filter(|_| state.tracking && pointing.menus).map(|h| world_of(&h));
-    // The interface's colour, as the game's settings have it now.
-    let amber = nvf_play::interface::amber(255.0).with_alpha(0.75);
-    for (_, _, m) in &lasers {
-        if materials.get(&m.0).is_some_and(|have| have.base_color != amber) {
-            if let Some(mut have) = materials.get_mut(&m.0) {
-                have.base_color = amber;
-            }
-        }
-    }
-    let reach = pointing.hit.map_or(LASER_M, |(_, d)| d.min(LASER_M));
-    for (mut t, mut v, _) in &mut lasers {
-        match shown {
-            Some(h) => {
-                let dir = h.rotation * Vec3::NEG_Z;
-                t.translation = h.translation + dir * (reach * upm * 0.5);
-                t.rotation = h.rotation;
-                t.scale = Vec3::new(1.0, 1.0, reach / LASER_M);
-                *v = Visibility::Visible;
-            }
-            None => *v = Visibility::Hidden,
-        }
-    }
 }
 
 /// Where the gun in the hand points this frame (game space): what it would hit, or far out;
@@ -934,18 +1038,25 @@ pub struct VrAimPoint(pub Option<[f32; 3]>);
 pub struct RightHandHolds(pub Option<Transform>, pub TwoHands);
 
 /// The left hand for the two-handed grip (Reborn's [observed: vr_weapon_hand.cpp
-/// `updateGrip`, `TwoHandedGripDistance` 0.15 m; vr_weapon_aim.cpp `vrComputeTwoHandedPose`]):
-/// the left grip pressed within 15 cm of where the game animates the left hand on a rifle,
+/// `updateGrip`, `TwoHandedGripDistance` 0.15 m, `BracedGripDistance` 0.2 m;
+/// vr_weapon_aim.cpp `vrComputeTwoHandedPose`]):
+/// the left grip pressed within 15 cm of where the game holds a long gun with the left hand,
+/// or anywhere along its fore-end [design: the fork owner 2026-12-22, the single point was
+/// missed by a few centimetres], on a rifle,
 /// a heavy weapon or a launcher takes the weapon in both hands until it is let go; the line
 /// between the hands then aims it. The right hand is turned by the smallest rotation that
 /// brings the left hand's place on the weapon onto the line to the left controller, so its
-/// roll is kept. Pistols and melee weapons stay in the right hand alone.
+/// roll is kept. On a pistol the left grip within 20 cm of the right hand braces it: the
+/// game aims, holding it in both hands, until the grip is let go. Melee weapons stay in the
+/// right hand alone.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct TwoHands {
     /// The left controller's aim pose in the world (Bevy space) while playing.
     pub left: Option<Transform>,
     pub grip: bool,
     pub holding: bool,
+    /// A pistol braced by the left hand: the game aims while it is (Reborn's `m_braced`).
+    pub braced: bool,
     /// Where the weapon takes its magazine (Bevy space), for the manual reload
     /// (vr/hands.rs): a gun in the hand this frame.
     pub well: Option<Vec3>,
@@ -960,6 +1071,22 @@ pub struct TwoHands {
 
 /// Reach from the left hand's place on the weapon for the grip to take it, metres.
 pub const TWO_HANDED_REACH: f32 = 0.15;
+
+/// From a pistol's right hand, the reach for the left to brace it, metres.
+pub const BRACED_REACH: f32 = 0.2;
+/// How far past the left hand's place a long gun's fore-end is taken, metres.
+const FORE_END: f32 = 0.12;
+
+/// How far the left hand is from the stretch of a long gun it can take: from halfway
+/// between the right hand and `support` (the left hand's place) to [`FORE_END`] past it
+/// (game units, any space).
+pub fn fore_end_distance(right: Vec3, support: Vec3, left: Vec3) -> f32 {
+    let from = right.lerp(support, 0.5);
+    let to = support + (support - right).normalize_or_zero() * FORE_END * super::UNITS_PER_METER;
+    let along = to - from;
+    let t = if along.length_squared() > 0.0 { ((left - from).dot(along) / along.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+    left.distance(from + along * t)
+}
 
 /// The weapons held with both hands: rifles, heavy weapons and launchers.
 pub fn two_handed(prefix: &str) -> bool {
@@ -1035,8 +1162,11 @@ fn hold_weapon(
     if !two.grip {
         two.told = false;
     }
+    if rig.prefix != "1hp" {
+        two.braced = false;
+    }
     let tell = |two: &mut TwoHands, why: String| {
-        if two.grip && !two.holding && !two.told {
+        if two.grip && !two.holding && !two.braced && !two.told {
             two.told = true;
             info!("VR: the left grip takes no weapon: {why}");
         }
@@ -1045,7 +1175,7 @@ fn hold_weapon(
         (Some(left), Some(support)) => {
             let support = moved.transform_point(support);
             let left = to_game * left.translation;
-            let reach = support.distance(left) / super::UNITS_PER_METER;
+            let reach = fore_end_distance(hand_pos, support, left) / super::UNITS_PER_METER;
             if two.grip && !two.holding && reach <= TWO_HANDED_REACH {
                 two.holding = true;
                 info!("VR: the weapon is held with both hands");
@@ -1059,6 +1189,15 @@ fn hold_weapon(
                     aim.line = Some((o, (r * Vec3::from(d)).to_array()));
                 }
             }
+        }
+        (Some(left), _) if rig.prefix == "1hp" => {
+            two.holding = false;
+            let reach = (to_game * left.translation).distance(hand_pos) / super::UNITS_PER_METER;
+            if two.grip && !two.braced && reach <= BRACED_REACH {
+                two.braced = true;
+                info!("VR: the left hand braces the pistol");
+            }
+            tell(two, format!("the left hand is {:.0} cm from the right one", reach * 100.0));
         }
         (left, support) => {
             two.holding = false;

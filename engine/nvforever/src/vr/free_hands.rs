@@ -64,7 +64,7 @@ fn mirror(m: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
     r
 }
 
-fn side(m: [[f32; 3]; 3], right: bool) -> Mat3 {
+pub(crate) fn side(m: [[f32; 3]; 3], right: bool) -> Mat3 {
     rows(if right { mirror(m) } else { m })
 }
 
@@ -241,7 +241,7 @@ pub fn free_hands(
     }
     // The left hand, when it is not on the weapon (Reborn's `placeOtherHand`): its forearm
     // placed so the hand, at the free wrist's rotation, lands on its target.
-    let on_weapon = weapon_out && held.1.holding;
+    let on_weapon = weapon_out && (held.1.holding || held.1.braced);
     if !on_weapon && (!weapon_out || held.0.is_some()) {
         let [fa, hd, tw] = names(false);
         if let (Some((rot, at)), Some((fa_e, f, parent)), Some((hand_e, h, _))) = (left_c, body.first_person_bone(&fa), body.first_person_bone(&hd)) {
@@ -306,16 +306,146 @@ pub fn sleeve_cut(band_furthest: Option<f32>, units_per_metre: f32) -> f32 {
     band_furthest.map_or(0.0, |f| (f - BAND_OVERLAP * units_per_metre).max(0.0))
 }
 
-/// The triangles of a sleeve kept: those whose three corners are kept.
-pub fn kept_triangles(indices: impl Iterator<Item = u32>, kept: &[bool]) -> Vec<u32> {
+/// A sleeve's triangles cut at a plane, as Reborn's clip plane cuts them (dropping whole
+/// triangles left a jagged end with flaps, the arm open to see through [owner 2026-12-22]).
+/// `value`: how far inside the cut each vertex is (negative outside). Returns the triangles
+/// kept, the vertices made where edges cross the plane (`(inside, outside, share of the
+/// way)`, numbered after the mesh's own) and the cut's rim, the edge each cut triangle
+/// left on the plane, in the triangle's own direction.
+pub fn clip_triangles(indices: impl Iterator<Item = u32>, value: &[f32]) -> (Vec<u32>, Vec<(u32, u32, f32)>, Vec<[u32; 2]>) {
     let all: Vec<u32> = indices.collect();
-    let mut out = Vec::with_capacity(all.len());
+    let inside = |i: u32| value.get(i as usize).is_some_and(|v| *v >= 0.0);
+    let (mut out, mut made, mut rim) = (Vec::with_capacity(all.len()), Vec::new(), Vec::new());
+    let mut seen: HashMap<(u32, u32), u32> = HashMap::default();
     for t in all.chunks_exact(3) {
-        if t.iter().all(|&i| kept.get(i as usize).copied().unwrap_or(false)) {
+        let n = t.iter().filter(|&&i| inside(i)).count();
+        if n == 3 {
             out.extend_from_slice(t);
+            continue;
+        }
+        if n == 0 || t.iter().any(|&i| i as usize >= value.len()) {
+            continue;
+        }
+        // The kept part, walking the triangle's edges: a triangle or a quadrilateral.
+        let mut poly = Vec::with_capacity(4);
+        let mut on_plane = Vec::with_capacity(2);
+        for k in 0..3 {
+            let (p, q) = (t[k], t[(k + 1) % 3]);
+            if inside(p) {
+                poly.push(p);
+            }
+            if inside(p) != inside(q) {
+                let (a, b) = if inside(p) { (p, q) } else { (q, p) };
+                let new = *seen.entry((a, b)).or_insert_with(|| {
+                    let (va, vb) = (value[a as usize], value[b as usize]);
+                    made.push((a, b, (va / (va - vb)).clamp(0.0, 1.0)));
+                    (value.len() + made.len() - 1) as u32
+                });
+                // Leaving the kept side starts the rim's edge, coming back ends it.
+                on_plane.push((inside(p), new));
+                poly.push(new);
+            }
+        }
+        for k in 1..poly.len().saturating_sub(1) {
+            out.extend_from_slice(&[poly[0], poly[k], poly[k + 1]]);
+        }
+        if let [(first_leaves, x), (_, y)] = on_plane[..] {
+            rim.push(if first_leaves { [x, y] } else { [y, x] });
         }
     }
-    out
+    (out, made, rim)
+}
+
+/// The sleeve's mesh cut at the plane and its end closed: the rim joined to its middle, one
+/// for each arm (`arm` of a vertex: 0 or 1). None when nothing is left.
+pub fn cut_sleeve(mesh: &Mesh, value: &[f32], arm: &[usize]) -> Option<Mesh> {
+    use bevy::mesh::VertexAttributeValues as V;
+    let indices = mesh.indices()?;
+    let (mut tris, made, rim) = clip_triangles(indices.iter().map(|i| i as u32), value);
+    if tris.is_empty() {
+        return None;
+    }
+    let mut out = mesh.clone();
+    // A middle vertex for each arm's rim, after the made ones.
+    let sides: Vec<usize> = (0..2).filter(|s| rim.iter().any(|e| arm_of(e[0], value, &made, arm) == *s)).collect();
+    let middle: Vec<(usize, Vec<u32>)> = sides.iter().map(|s| (*s, rim.iter().filter(|e| arm_of(e[0], value, &made, arm) == *s).map(|e| e[0]).collect())).collect();
+    // The cap has vertices of its own (copies of the rim's), to be lit as a flat end.
+    let first_middle = (value.len() + made.len()) as u32;
+    let first_cap = first_middle + middle.len() as u32;
+    let mut caps: Vec<[u32; 3]> = Vec::with_capacity(rim.len());
+    for (n, (s, _)) in middle.iter().enumerate() {
+        for e in rim.iter().filter(|e| arm_of(e[0], value, &made, arm) == *s) {
+            // Against the rim's direction, so the cap faces out of the arm's end.
+            let at = first_cap + 3 * caps.len() as u32;
+            tris.extend_from_slice(&[at, at + 1, at + 2]);
+            caps.push([e[1], e[0], first_middle + n as u32]);
+        }
+    }
+    for (_, values) in out.attributes_mut() {
+        macro_rules! grow {
+            ($v:ident, $mix:expr) => {{
+                for &(a, b, t) in &made {
+                    let x = $mix($v[a as usize], $v[b as usize], t);
+                    $v.push(x);
+                }
+                for (_, around) in &middle {
+                    // The mean of the rim, a step at a time.
+                    let mut mean = $v[around[0] as usize];
+                    for (k, &i) in around.iter().enumerate().skip(1) {
+                        mean = $mix(mean, $v[i as usize], 1.0 / (k as f32 + 1.0));
+                    }
+                    $v.push(mean);
+                }
+                for &i in caps.iter().flatten() {
+                    let x = $v[i as usize];
+                    $v.push(x);
+                }
+            }};
+        }
+        match values {
+            V::Float32x2(v) => grow!(v, |a: [f32; 2], b: [f32; 2], t: f32| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)),
+            V::Float32x3(v) => grow!(v, |a: [f32; 3], b: [f32; 3], t: f32| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)),
+            // Tangents and joint weights: the inside end's (mixed weights would belong to
+            // two different sets of joints).
+            V::Float32x4(v) => grow!(v, |a: [f32; 4], _: [f32; 4], _: f32| a),
+            V::Uint16x4(v) => grow!(v, |a: [u16; 4], _: [u16; 4], _: f32| a),
+            V::Uint8x4(v) => grow!(v, |a: [u8; 4], _: [u8; 4], _: f32| a),
+            V::Unorm8x4(v) => grow!(v, |a: [u8; 4], _: [u8; 4], _: f32| a),
+            V::Float32(v) => grow!(v, |a: f32, b: f32, t: f32| a + (b - a) * t),
+            V::Uint32(v) => grow!(v, |a: u32, _: u32, _: f32| a),
+            _ => return None,
+        }
+    }
+    light_the_caps(&mut out, first_cap as usize, caps.len());
+    out.insert_indices(bevy::mesh::Indices::U32(tris));
+    Some(out)
+}
+
+/// The normals of the caps' vertices (three for each of `count` triangles from `first`): the
+/// way the whole cap of their arm faces (the rim's own normals point sideways and lit the
+/// end wrongly).
+fn light_the_caps(mesh: &mut Mesh, first: usize, count: usize) {
+    use bevy::mesh::VertexAttributeValues as V;
+    let Some(V::Float32x3(p)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return };
+    // The triangles of one cap share their middle point.
+    let mut facing: HashMap<[u32; 3], Vec3> = HashMap::default();
+    let key = |v: [f32; 3]| v.map(f32::to_bits);
+    for t in (0..count).map(|k| first + 3 * k) {
+        let [a, b, m] = [t, t + 1, t + 2].map(|i| Vec3::from(p[i]));
+        *facing.entry(key(p[t + 2])).or_default() += (a - m).cross(b - m);
+    }
+    let normals: Vec<[f32; 3]> = (0..count).map(|k| facing[&key(p[first + 3 * k + 2])].normalize_or_zero().to_array()).collect();
+    if let Some(V::Float32x3(n)) = mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL) {
+        for (k, normal) in normals.into_iter().enumerate() {
+            n[first + 3 * k..first + 3 * k + 3].fill(normal);
+        }
+    }
+}
+
+/// The arm of a vertex of [`clip_triangles`], a made one's that of its inside end.
+fn arm_of(i: u32, value: &[f32], made: &[(u32, u32, f32)], arm: &[usize]) -> usize {
+    let own = if (i as usize) < value.len() { i } else { made[i as usize - value.len()].0 };
+    arm.get(own as usize).copied().unwrap_or(0)
 }
 
 /// The points the arms' other vertices are gathered at, per side (left, right): at each
@@ -508,29 +638,25 @@ pub fn gather_arms(
             }
             if n.contains(" L ") { Some(0) } else if n.contains(" R ") { Some(1) } else { None }
         };
-        let kept: Vec<bool> = p
+        // How far inside its arm's cut each vertex is; what is not forearm's is outside.
+        let (value, arm): (Vec<f32>, Vec<usize>) = p
             .iter()
             .zip(idx)
             .zip(w)
             .map(|((v, i), w)| {
-                // The vertex's arm: that of its heaviest joint.
+                // The vertex's arm: that of its heaviest joint, else of the nearer wrist.
                 let k = (0..4).max_by(|a, b| w[*a].total_cmp(&w[*b])).unwrap_or(0);
-                match side(i[k]) {
-                    Some(0) => towards_elbow(el, wl, *v) <= cut,
-                    Some(_) => towards_elbow(er, wr, *v) <= cut,
-                    None => false,
-                }
+                let own = side(i[k]);
+                let arm = own.unwrap_or(if v.distance_squared(wl) <= v.distance_squared(wr) { 0 } else { 1 });
+                let (elbow, wrist) = if arm == 0 { (el, wl) } else { (er, wr) };
+                let inside = cut - towards_elbow(elbow, wrist, *v);
+                (if own.is_some() { inside } else { inside.min(-1e-3) }, arm)
             })
-            .collect();
-        let Some(indices) = shape.cpu.indices() else { continue };
-        let tris = kept_triangles(indices.iter().map(|i| i as u32), &kept);
+            .unzip();
         let Ok((mut mesh3d, mut vis)) = drawn.get_mut(e) else { continue };
-        if tris.is_empty() {
-            *vis = Visibility::Hidden;
-        } else {
-            let mut m = (*shape.cpu).clone();
-            m.insert_indices(bevy::mesh::Indices::U32(tris));
-            mesh3d.0 = mesh_assets.add(m);
+        match cut_sleeve(&shape.cpu, &value, &arm) {
+            Some(m) => mesh3d.0 = mesh_assets.add(m),
+            None => *vis = Visibility::Hidden,
         }
         cut_meshes += 1;
     }
@@ -672,9 +798,17 @@ mod tests {
         // A band reaching 7 units up the forearm: the cut 1.5 cm inside it.
         assert!((sleeve_cut(Some(7.0), UNITS_PER_METRE) - (7.0 - 0.015 * UNITS_PER_METRE)).abs() < 1e-4);
         assert_eq!(sleeve_cut(None, UNITS_PER_METRE), 0.0, "no Pip-Boy: only the hands");
-        // Triangles with a corner beyond the cut go.
-        let kept = [true, true, true, false];
-        assert_eq!(kept_triangles([0, 1, 2, 1, 2, 3].into_iter(), &kept), vec![0, 1, 2]);
+        // A triangle with one corner beyond the cut keeps its part inside (a quadrilateral,
+        // two triangles) and leaves its edge on the plane.
+        let value = [1.0, 1.0, 1.0, -1.0];
+        let (tris, made, rim) = clip_triangles([0, 1, 2, 1, 3, 2].into_iter(), &value);
+        assert_eq!(made, vec![(1, 3, 0.5), (2, 3, 0.5)]);
+        assert_eq!(tris, vec![0, 1, 2, 1, 4, 5, 1, 5, 2]);
+        assert_eq!(rim, vec![[4, 5]]);
+        // With two beyond it, the corner left is a triangle; with all, nothing.
+        let (tris, _, rim) = clip_triangles([0, 3, 4].into_iter(), &[1.0, 0.0, 0.0, -1.0, -3.0]);
+        assert_eq!((tris.len(), rim.len()), (3, 1));
+        assert!(clip_triangles([3, 3, 3].into_iter(), &value).0.is_empty());
     }
 
     #[test]

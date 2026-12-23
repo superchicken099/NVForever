@@ -6744,6 +6744,9 @@ fn melee(
                 *blade_world_at = now;
             }
             let power = game_strike.flatten().or_else(|| c.swings.swing.as_ref().and_then(|s| s.power));
+            let left = bare_only && hand.as_deref().is_some_and(|h| h.bare[0].is_some_and(|b| b.speed >= crate::hand_melee::HIT_SPEED));
+            let bits = if left { 1 } else { 2 } | if power.is_some() { crate::hand_melee::BLOW_POWER } else { 0 };
+            crate::hand_melee::BLOWS.fetch_or(bits, std::sync::atomic::Ordering::Relaxed);
             info!(
                 "combat: the hand's blade touched {} actor(s){} at {:.1} m/s{}",
                 actors.len(),

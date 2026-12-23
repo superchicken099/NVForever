@@ -200,7 +200,7 @@ pub fn without_crosshair(head_panel: (&Transform, Vec2), image: UVec2, hole: [i3
         .into_iter()
         .map(|crop| {
             let (pose, size) = panel_part(head_panel.0, head_panel.1, image, crop);
-            PanelQuad { pose: posef(&pose), size, crop: Some(crop) }
+            PanelQuad { pose: posef(&pose), size, crop: Some(crop), solid: false }
         })
         .collect()
 }
@@ -215,7 +215,7 @@ pub fn reticle(at: Vec3, head: &Transform, (panel_size, distance): (Vec2, f32), 
     // The square's middle is the crosshair's; cut short under it, the quad sits that much higher.
     let cut = (square[2] - square[3]) as f32 / square[3].max(1) as f32 * 0.5;
     let t = Transform::from_translation(at + rot * Vec3::Y * (size.y * cut)).with_rotation(rot);
-    PanelQuad { pose: posef(&t), size, crop: Some(square) }
+    PanelQuad { pose: posef(&t), size, crop: Some(square), solid: false }
 }
 
 /// The quads of a frame while playing with the HUD on the hand. `head_panel`: the panel in
@@ -258,13 +258,13 @@ pub fn quads(
         if top_end > a && w > shift {
             let from = [0, a, w - shift, top_end - a];
             let (pose, size) = panel_part(head_panel.0, head_panel.1, image, [shift, a, w - shift, top_end - a]);
-            out.push(PanelQuad { pose: posef(&pose), size, crop: Some(from) });
+            out.push(PanelQuad { pose: posef(&pose), size, crop: Some(from), solid: false });
         }
         let low = a.max(split);
         if b > low {
             for crop in around([0, low, w, b - low], crosshair_square(image, places.prompt)) {
                 let (pose, size) = panel_part(head_panel.0, head_panel.1, image, crop);
-                out.push(PanelQuad { pose: posef(&pose), size, crop: Some(crop) });
+                out.push(PanelQuad { pose: posef(&pose), size, crop: Some(crop), solid: false });
             }
         }
     }
@@ -274,7 +274,7 @@ pub fn quads(
         let rot = if to_head.length_squared() > 1e-6 { Transform::default().looking_to(-to_head, Vec3::Y).rotation } else { Quat::IDENTITY };
         let side = WHEEL_WIDTH / c[2].max(1) as f32;
         let t = Transform::from_translation(at).with_rotation(rot);
-        out.push(PanelQuad { pose: posef(&t), size: Vec2::new(c[2] as f32, c[3] as f32) * side, crop: Some(c) });
+        out.push(PanelQuad { pose: posef(&t), size: Vec2::new(c[2] as f32, c[3] as f32) * side, crop: Some(c), solid: false });
         if !hud.wheel_said {
             hud.wheel_said = true;
             info!("VR: the weapon wheel stands at the right hand");
@@ -294,7 +294,7 @@ pub fn quads(
             let flat = Vec3::new(to_head.x, 0.0, to_head.z);
             let rot = if flat.length_squared() > 1e-6 { Quat::from_rotation_arc(Vec3::Z, flat.normalize()) } else { Quat::IDENTITY };
             let t = Transform::from_translation(tip).with_rotation(rot);
-            out.push(PanelQuad { pose: posef(&t), size: metres(c, PROMPT_METRES_PER_UNIT), crop: Some(c) });
+            out.push(PanelQuad { pose: posef(&t), size: metres(c, PROMPT_METRES_PER_UNIT), crop: Some(c), solid: false });
         }
     }
     let Some(hand) = right else {
@@ -309,13 +309,13 @@ pub fn quads(
         let mut below = at;
         if let Some(c) = health {
             let size = metres(c, WRIST_METRES_PER_UNIT);
-            out.push(PanelQuad { pose: posef(&wrist), size, crop: Some(c) });
+            out.push(PanelQuad { pose: posef(&wrist), size, crop: Some(c), solid: false });
             below -= rot * Vec3::Y * (size.y * 0.5 + WRIST_GAP);
         }
         if let Some(c) = action {
             let size = metres(c, WRIST_METRES_PER_UNIT);
             let t = Transform::from_translation(below - rot * Vec3::Y * (size.y * 0.5)).with_rotation(rot);
-            out.push(PanelQuad { pose: posef(&t), size, crop: Some(c) });
+            out.push(PanelQuad { pose: posef(&t), size, crop: Some(c), solid: false });
         }
         if !hud.said {
             hud.said = true;

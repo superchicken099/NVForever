@@ -17,6 +17,11 @@ use fnv_combat::vec::{self, V3};
 
 /// The tip moving this fast (m/s) hits (Reborn's `vrMeleeHitSpeed`).
 pub const HIT_SPEED: f32 = 2.0;
+/// The hands that landed a blow since it was last read (bit 0 the left, bit 1 the right;
+/// [`BLOW_POWER`] for a power blow): the headset's controllers vibrate with them.
+pub static BLOWS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub const BLOW_POWER: u8 = 4;
+
 /// Seconds before the same blade hits the same actor again.
 pub const REHIT: f32 = 0.4;
 /// Lines cast between last frame's blade and this frame's.

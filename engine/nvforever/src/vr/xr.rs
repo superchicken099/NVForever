@@ -51,6 +51,8 @@ pub struct XrRenderParts {
     /// The interface panel's image (stereo.rs `InterfacePanel`), handed to the runtime as a
     /// quad layer of its own (render.rs `end_frame`).
     pub panel: EyeSwapchain,
+    /// A few pixels of the interface's colour: the laser's quads (stereo.rs).
+    pub laser: EyeSwapchain,
     pub stage: xr::Space,
     pub blend: xr::EnvironmentBlendMode,
     /// A frame was begun and not ended yet.
@@ -181,6 +183,10 @@ pub fn boot(app: &mut App) -> Result<XrBoot, String> {
     if available.other.iter().any(|e| e.strip_suffix(b"\0").unwrap_or(e) == FRAME_CONTROLLER.strip_suffix(b"\0").unwrap_or(FRAME_CONTROLLER)) {
         exts.other.push(FRAME_CONTROLLER.to_vec());
     }
+    // The hands' joints, which SteamVR makes from what the Steam Frame controllers sense of
+    // each finger (vr/fingers.rs).
+    exts.ext_hand_tracking = available.ext_hand_tracking;
+    exts.ext_hand_tracking_data_source = available.ext_hand_tracking_data_source;
     let instance = entry
         .create_instance(
             &xr::ApplicationInfo {
@@ -369,8 +375,9 @@ pub fn create_session(boot: &XrBoot, device: &bevy::render::renderer::RenderDevi
     let size = boot.eye_size;
     let eyes = [make_swapchain("eye 0", size)?, make_swapchain("eye 1", size)?];
     let panel = make_swapchain("interface panel", panel_size)?;
+    let laser = make_swapchain("laser", UVec2::splat(4))?;
     info!("VR: session created, swapchains {}x{} {:?}, {} images per eye; interface panel {}x{}", size.x, size.y, format, eyes[0].views.len(), panel_size.x, panel_size.y);
-    let parts = XrRenderParts { stream, eyes, panel, stage: stage_render, blend: boot.blend, begun: false, frames_ended: 0, format, wait_ms: (0.0, 0.0, 0) };
+    let parts = XrRenderParts { stream, eyes, panel, laser, stage: stage_render, blend: boot.blend, begun: false, frames_ended: 0, format, wait_ms: (0.0, 0.0, 0) };
     let _ = super::EYE_FORMAT.set(format);
     Ok((
         XrSession { session, waiter, stage, view_space, running: false, state: xr::SessionState::IDLE },

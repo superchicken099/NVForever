@@ -37,7 +37,7 @@ Status:
 | vr_hud_layers, vr_head_hud, vr_hand_hud | ported (head HUD 2026-12-16) | vr/hand_hud.rs: the head panel's upper half (the top left messages and objectives) moved a sixth of its width towards the middle, above the crosshair |
 | vr_hud_meters | ported (2026-12-17) | nvf_play `tiles::vanilla::write_meters_column` (on with the hand HUD, `hud::HeadHudMeters`): the radiation meter in the messages' row, the XP meter 120 units under it, the sneak and breath meters 30 units below the middle; the XP meter's raise by the HUD's visibility mode is not kept |
 | Menu panel placement (vr_stereo_renderer `submitMenu`, `placePanel`, `placeMenuPanel`) | ported (2026-12-16) | vr/stereo.rs `place_panel`: placed once in the room, level, when a menu appears; a conversation's panel on the line to the speaker's face, moved when the speaker changes or the stick turns |
-| vr_menu_cursor, vr_menu_pointer | ported | vr/laser.rs |
+| vr_menu_cursor, vr_menu_pointer | ported (two lasers 2026-12-22) | vr/laser.rs: a laser in each hand, the one whose trigger clicks takes the pointer, the pointer left alone under the stick until the laser moves 3 %; drawn as quad layers over the panel (render.rs), not as meshes behind it |
 | vr_paint, vr_painter, vr_paint_panel, vr_bitmap_font, vr_game_images, vr_dds | native | drawing helpers; NVForever's UI draws its own |
 | vr_launcher_*, vr_large_address*, vr_module_path, vr_crash_log | native | NVForever's own menus, launcher and crash reports |
 | vr_texts, vr_text_files | native | NVForever's localisation |
@@ -95,6 +95,35 @@ Status:
 | vr_game_settings, vr_performance_mode, vr_engine_patches, vr_engine_patch_table, vr_engine_math_stubs, vr_fast_math, vr_game_heap, vr_block_heap, vr_game_memory, vr_game_addresses, vr_game_nodes, vr_game_file, vr_kf_reader, vr_game_sequence, vr_game_sound, vr_sound_keys, vr_game_timer*, vr_game_depth, vr_scene_model, vr_weapon_types | native | the executable's patches and readers; NVForever has its own engine (decal limits left out by the user's choice) |
 | vr_sound_focus | native | NVForever's audio does not stop without focus |
 | vr_developer_mode | native | NVForever's console and test aids |
+
+## Line-by-line pass, 2026-12-22
+
+Rows above that said "ported" and were not, or differed; fixed in this pass:
+
+- Vibration (every `applyHaptic`): the port had none. vr/haptics.rs: holsters, quick wheel,
+  aid, grabs, the manual reload, melee blows, the charged swing, grenade arming, the console's
+  keys, the Pip-Boy's finger.
+- One laser (the right hand's) instead of one in each.
+- The gun hung at the aim pose, ahead of the hand; Reborn holds it at the grip's position
+  turned as the aim (`handInGame`).
+- No braced pistol grip (`BracedGripDistance`), and the reticle ignored the two-handed turn.
+- Fingers curled with the controls only, added on top of the animation's pose; now tracked
+  joints (`XR_EXT_hand_tracking`) or touch sensors, between Reborn's open and fist poses.
+- No stick turning in conversations (`vrDialogueTurnStick`); the trigger attacked with the
+  weapon holstered (`handsFree`).
+- Laser trigger at 60 % where Reborn's is 55 %.
+- The sleeve cut dropped whole triangles (a jagged, see-through arm end); it now cuts at the
+  plane, as Reborn's clip plane does, and closes the end.
+- Aid caps and corks, and the items' own use animations, stay left out (vr/aid.rs); throw,
+  melee and use-zone values were checked equal. The magazine pouch and the eject reach are
+  wider than Reborn's on purpose.
+
+Checked on the rig [observed]: the lasers over the main and pause menus and clicking them,
+Menu button opening the pause menu, the right arm's end, a pointing left hand, the two-handed
+rifle, blood before the eyes.
+
+Known and left: while the player eats a corpse Reborn holds movement (`VrBodyView::holdsMove`);
+the quick-loot list's stick scroll (`vrApplyLootListScroll`) has no list here to scroll.
 
 ## What is left
 

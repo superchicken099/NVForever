@@ -122,6 +122,7 @@ pub fn console_keys(
             continue;
         }
         info!("VR: console key {k:?} pressed");
+        super::haptics::pulse(super::haptics::RIGHT, 0.15, 15);
         if *k == ConsoleKey::Shift {
             *shift = !*shift;
             continue;

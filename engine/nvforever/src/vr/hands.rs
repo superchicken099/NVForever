@@ -112,6 +112,8 @@ impl HolsterHand {
     }
 }
 
+/// How far towards a slot the hand picks it (a share of the wheel's reach), for its tick.
+const WHEEL_PICK: f32 = 0.35;
 /// The wheel's full reach of the hand, metres.
 pub const WHEEL_REACH: f32 = 0.15;
 
@@ -192,6 +194,8 @@ pub struct VrHands {
     pub holster: HolsterHand,
     /// The wheel's centre (stage, metres) and the head's right there, while held.
     pub wheel_at: Option<(Vec3, Vec3)>,
+    /// The wheel's slot the hand has picked (of eight).
+    wheel_slot: Option<u8>,
     item: Option<Entity>,
     said: [bool; 24],
     /// Attack this frame (a swing or a punch), and block while held.
@@ -278,6 +282,7 @@ pub fn hands(
                 c.weapon_out = false;
             }
             kept.by_hand = true;
+            super::haptics::pulse(super::haptics::RIGHT, 0.6, 25);
             say(&mut h.said, 0, "the right hand put the weapon in its holster");
         }
         HolsterEvent::Drawn => {
@@ -285,9 +290,11 @@ pub fn hands(
                 c.weapon_out = true;
             }
             kept.by_hand = false;
+            super::haptics::pulse(super::haptics::RIGHT, 0.6, 25);
             say(&mut h.said, 1, "the right hand drew the weapon from its holster");
         }
-        HolsterEvent::Entered | HolsterEvent::None => {}
+        HolsterEvent::Entered => super::haptics::pulse(super::haptics::RIGHT, 0.15, 25),
+        HolsterEvent::None => {}
     }
     // The quick wheel: the right stick held down.
     if let Some(w) = wheel.as_deref_mut() {
@@ -297,12 +304,21 @@ pub fn hands(
                 let (c, side) = *h.wheel_at.get_or_insert_with(|| (r.translation, heading(&head).map_or(Vec3::X, |(_, rt)| rt)));
                 let o = (r.translation - c) / WHEEL_REACH;
                 w.point = Vec2::new(o.dot(side), -o.y);
+                // Reborn's ticks: the wheel opening, and each slot the hand picks.
+                let slot = (w.point.length() > WHEEL_PICK).then(|| (w.point.y.atan2(w.point.x) / (std::f32::consts::TAU / 8.0)).round().rem_euclid(8.0) as u8);
+                if !w.held || (slot.is_some() && slot != h.wheel_slot) {
+                    super::haptics::pulse(super::haptics::RIGHT, 0.12, 12);
+                }
+                h.wheel_slot = slot;
                 if !w.held {
                     say(&mut h.said, 2, "the right stick held down opens the quick wheel at the right hand");
                 }
                 w.held = true;
             }
             _ => {
+                if w.held && h.wheel_slot.take().is_some() {
+                    super::haptics::pulse(super::haptics::RIGHT, 0.5, 30);
+                }
                 w.held = false;
                 h.wheel_at = None;
             }
@@ -334,7 +350,9 @@ pub fn hands(
     // An automatic melee weapon (the chainsaw, the thermic lance) keeps the trigger: its
     // blows land where the blade is (nvf_play `hand_melee`).
     let automatic = melee && aim.melee_auto;
-    h.trigger_held_back = (melee && !automatic) || throwable;
+    // With the weapon put away by hand the trigger does not bring it out or attack (Reborn
+    // releases Attack while `handsFree`).
+    h.trigger_held_back = (melee && !automatic) || throwable || (kept.by_hand && !drawn);
     // The blades: swept from last frame's place to this frame's, both through this frame's
     // stage-to-world (the hand's own motion alone sweeps), what they touch takes the blow
     // (nvf_play `hand_melee`, `combat::melee`). Fists' knuckles, both hands.
@@ -358,7 +376,7 @@ pub fn hands(
     // Bare fists (FNVVR Reborn's `VrBareHand`): the left one while the right hand holds a gun
     // or a thrown weapon (not while it supports a two-handed one), either one holstered.
     // Their touches take the Fists' blow (nvf_play `combat::melee`).
-    let bare_hand = |i: usize| playing && !fists && !matches!(prefix, "1hm" | "2hm") && (!drawn || (i == 0 && !held.1.holding));
+    let bare_hand = |i: usize| playing && !fists && !matches!(prefix, "1hm" | "2hm") && (!drawn || (i == 0 && !held.1.holding && !held.1.braced));
     let mut bare = [None, None];
     for (i, pose) in [left, right].into_iter().enumerate() {
         let seg = pose.filter(|_| bare_hand(i)).map(|p| {
@@ -489,6 +507,7 @@ pub fn hands(
                 let other = right.map(|r| r.translation);
                 if h.aid.step(gesture, |m| super::aid::where_used(gesture, &head, l.translation, other, m), dt) {
                     w.consume = true;
+                    super::haptics::pulse(super::haptics::LEFT, 0.5, 30);
                     say(
                         &mut h.said,
                         9,

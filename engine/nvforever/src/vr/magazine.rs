@@ -251,7 +251,7 @@ pub fn reload_hands(
         right,
         left,
         held: held_at,
-        left_on_weapon: held.1.holding,
+        left_on_weapon: held.1.holding || held.1.braced,
         grip: grip && on,
         geometry: r.geometry.filter(|_| on),
         press_button: press_a && button,
@@ -266,8 +266,10 @@ pub fn reload_hands(
     r.take_x = r.manual.holds_ammo();
     if press_x && r.take_x {
         r.manual.cycle_ammo(&game);
+        super::haptics::pulse(super::haptics::LEFT, 0.24, 12);
     }
     let gesture = ev.magazine != reload::MagazineEvent::None || ev.rack != reload::RackEvent::None || ev.action != reload::BreakEvent::None || ev.lock != reload::LockEvent::None || ev.round != reload::RoundEvent::None;
+    buzz(&ev);
     // A press of the left trigger that did nothing: where the hand was from the pouch (behind
     // the back over the left shoulder: at least 0.05 m behind the head, at most 0.05 m right
     // of it, at most 0.35 m below it, within 0.6 m) and what the reload waited for, so a
@@ -1130,5 +1132,44 @@ mod tests {
         assert_eq!(pose_along(&poses, 0.0, rest).translation, Vec3::ZERO);
         assert!((pose_along(&poses, 0.03, rest).translation.z + 3.0).abs() < 1e-4);
         assert!((pose_along(&poses, 0.1, rest).translation.z + 4.0).abs() < 1e-4);
+    }
+}
+
+/// Reborn's pulses for what the hands did with the weapon's parts.
+fn buzz(ev: &reload::Events) {
+    use super::haptics::{both, pulse, LEFT, RIGHT};
+    use reload::{BreakEvent, LockEvent, MagazineEvent, RackEvent, RoundEvent};
+    const TAKEN: f32 = 0.4;
+    const INSERTED: f32 = 0.7;
+    const FAINT: f32 = 0.15;
+    const MS: u32 = 25;
+    let empty = || pulse(LEFT, 0.3, 150);
+    match ev.magazine {
+        MagazineEvent::Ejected | MagazineEvent::Taken => pulse(LEFT, TAKEN, MS),
+        MagazineEvent::Released => pulse(RIGHT, TAKEN, MS),
+        MagazineEvent::Inserted => both(INSERTED, MS),
+        MagazineEvent::NoRounds => empty(),
+        MagazineEvent::Cleared | MagazineEvent::Engaged => pulse(LEFT, FAINT, MS),
+        MagazineEvent::Dropped | MagazineEvent::None => {}
+    }
+    match ev.round {
+        RoundEvent::Taken => pulse(LEFT, TAKEN, MS),
+        RoundEvent::Placed => pulse(LEFT, INSERTED, MS),
+        RoundEvent::NoRounds => empty(),
+        RoundEvent::Started | RoundEvent::Full => pulse(LEFT, FAINT, MS),
+        RoundEvent::Stopped | RoundEvent::Dropped | RoundEvent::None => {}
+    }
+    match ev.rack {
+        RackEvent::Grabbed => pulse(LEFT, FAINT, MS),
+        RackEvent::Racked => both(INSERTED, MS),
+        RackEvent::Released | RackEvent::None => {}
+    }
+    if ev.action != BreakEvent::None {
+        both(INSERTED, MS);
+    }
+    match ev.lock {
+        LockEvent::Grabbed => pulse(LEFT, FAINT, MS),
+        LockEvent::Opened | LockEvent::Shut => pulse(LEFT, INSERTED, MS),
+        LockEvent::None => {}
     }
 }

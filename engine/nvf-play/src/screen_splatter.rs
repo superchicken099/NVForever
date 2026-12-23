@@ -300,6 +300,23 @@ impl Pictures {
     }
 }
 
+/// One picture of the splatter on a square screen: its middle and side as shares of the
+/// screen (from the top left), the picture and how strongly it shows.
+pub struct SplatSprite {
+    pub center: Vec2,
+    pub size: f32,
+    pub image: Handle<Image>,
+    pub alpha: f32,
+}
+
+/// Where something other than the window draws the splats (the headset, before the eyes):
+/// with `on`, none are put on the screen and `sprites` holds them, in drawing order.
+#[derive(Resource, Default)]
+pub struct SplatterInWorld {
+    pub on: bool,
+    pub sprites: Vec<SplatSprite>,
+}
+
 #[derive(Resource)]
 pub struct ScreenSplatter {
     pub splats: Vec<Splat>,
@@ -341,7 +358,7 @@ pub struct ScreenSplatterPlugin;
 
 impl Plugin for ScreenSplatterPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ScreenSplatter>().add_systems(Update, (take_requests, take_hurts, age, draw).chain().in_set(PlaySet::Ui));
+        app.init_resource::<ScreenSplatter>().init_resource::<SplatterInWorld>().add_systems(Update, (take_requests, take_hurts, age, draw).chain().in_set(PlaySet::Ui));
     }
 }
 
@@ -475,8 +492,12 @@ fn draw(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut pictures: Query<(&SplatPicture, &mut Node, &mut ImageNode), Without<FlarePicture>>,
     mut flares: Query<(&FlarePicture, &mut Node, &mut ImageNode), Without<SplatPicture>>,
+    mut in_world: ResMut<SplatterInWorld>,
 ) {
     let sp = &mut *splatter;
+    if !in_world.sprites.is_empty() {
+        in_world.sprites.clear();
+    }
     if sp.splats.is_empty() {
         if let Some(root) = sp.root.take() {
             commands.entity(root).despawn();
@@ -492,6 +513,28 @@ fn draw(
             return;
         }
     };
+    if in_world.on {
+        if let Some(root) = sp.root.take() {
+            commands.entity(root).despawn();
+        }
+        let fade = fade_share(sp.fade);
+        let settings = sp.settings.unwrap_or_default();
+        for s in &sp.splats {
+            let (gain, rest) = gain_and_rest(s.alpha(fade));
+            let image = pics.image(s.cell, gain, &mut images);
+            in_world.sprites.push(SplatSprite { center: s.center, size: s.size, image, alpha: rest });
+        }
+        // The flares over every splat.
+        if let Some(flare) = pics.flare.clone() {
+            for s in &sp.splats {
+                let alpha = flare_strength(s.alpha(fade), settings.flare_mult);
+                if alpha > 0.0 {
+                    in_world.sprites.push(SplatSprite { center: s.center + s.flare_offset * s.size, size: s.flare_side, image: flare.clone(), alpha });
+                }
+            }
+        }
+        return;
+    }
     let Ok(w) = windows.single() else { return };
     let (width, height) = (w.width(), w.height());
     let fade = fade_share(sp.fade);

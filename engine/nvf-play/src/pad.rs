@@ -1377,6 +1377,11 @@ pub(crate) fn menu_keys(
             }
         }
     }
+    // Start opens the menu even as the press that wakes the controller: the device is
+    // still the mouse's on that frame, and the press was lost [owner 2026-12-22].
+    if !on && !waiting && pads.iter().any(|g| g.just_pressed(GamepadButton::Start)) {
+        want.push(KeyCode::Escape);
+    }
     for k in mk.held.clone() {
         if !want.contains(&k) && !switching.as_ref().is_some_and(|s| s.physical_key_pressed(k)) {
             keys.release(k);

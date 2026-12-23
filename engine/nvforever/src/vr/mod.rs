@@ -37,7 +37,9 @@ pub mod comfort;
 pub mod console_keys;
 pub mod hand_hud;
 pub mod hands;
+pub mod haptics;
 pub mod input;
+pub mod finger_poses;
 pub mod fingers;
 pub mod free_hands;
 pub mod highlights;
@@ -51,6 +53,7 @@ pub mod reload;
 pub mod pipboy_touch;
 pub mod render;
 pub mod slot_lever;
+pub mod splatter;
 pub mod stereo;
 pub mod throw_arm;
 pub mod weapon_drawn;
@@ -294,6 +297,7 @@ impl Plugin for VrPlugin {
             .add_systems(Update, weapon_drawn::keep_drawn.after(nvf_play::PlaySet::Input).before(nvf_play::PlaySet::Physics))
             .add_systems(Update, console_keys::console_keys)
             .add_systems(Update, charge_ring::charge_ring)
+            .add_systems(Update, haptics::grab_and_blows.after(nvf_play::PlaySet::Input))
             .add_systems(Update, slot_lever::slot_lever)
             .init_resource::<fingers::HandCurls>()
             .init_resource::<free_hands::FreeHands>()
@@ -303,6 +307,8 @@ impl Plugin for VrPlugin {
             .init_resource::<limb_hold::Hold>()
             .init_resource::<manhandle::Manhandle>()
             .add_systems(PostUpdate, binoculars::binoculars.after(stereo::HeadPlaced).before(bevy::transform::TransformSystems::Propagate))
+            .insert_resource(nvf_play::screen_splatter::SplatterInWorld { on: true, ..default() })
+            .add_systems(PostUpdate, splatter::place_splats.after(stereo::HeadPlaced).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(First, (poll_events, wait_frame).chain().run_if(resource_exists::<XrSession>))
             .add_systems(Last, schedule_end.run_if(resource_exists::<XrSession>))
             .add_plugins((input::VrInputPlugin, stereo::StereoPlugin))

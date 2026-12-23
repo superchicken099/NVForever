@@ -301,6 +301,7 @@ pub fn arm_throw(
                     if !a.said[1] {
                         a.said[1] = true;
                         info!("VR: the left hand pulled the grenade's pin: armed");
+                        super::haptics::pulse(super::haptics::LEFT, 0.6, 25);
                     }
                 }
                 (_, false) => a.pulling = None,
@@ -315,6 +316,7 @@ pub fn arm_throw(
                     if !a.said[2] {
                         a.said[2] = true;
                         info!("VR: the left hand lit the fuse: armed");
+                        super::haptics::pulse(super::haptics::LEFT, 0.6, 25);
                     }
                 }
             } else {
@@ -328,6 +330,7 @@ pub fn arm_throw(
                 if !a.said[3] {
                     a.said[3] = true;
                     info!("VR: the left hand pressed the grenade's button: armed");
+                    super::haptics::pulse(super::haptics::LEFT, 0.6, 25);
                 }
             }
         }

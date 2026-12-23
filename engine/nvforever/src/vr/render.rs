@@ -35,6 +35,8 @@ pub struct XrFrameInfo {
     /// The quads that show the panel's image this frame (all of it, or parts of it: the HUD
     /// on the hand, hand_hud.rs), drawn in this order over the world.
     pub quads: Vec<PanelQuad>,
+    /// The colour of the laser's quads this frame (sRGB, premultiplied by its alpha).
+    pub laser_color: [u8; 4],
     /// Behind a loading screen: the eyes' world is left out of the frame, the runtime shows
     /// the panel alone on black (stereo.rs `place_panel`; Reborn's "the main menu and the
     /// loading screens have no 3D scene", vr_stereo_renderer.h). Neither the place being
@@ -52,9 +54,11 @@ pub struct PanelQuad {
     pub size: Vec2,
     /// The part of the image (pixels: left, top, width, height); none for all of it.
     pub crop: Option<[i32; 4]>,
+    /// The laser's colour instead of the panel's image.
+    pub solid: bool,
 }
 
-pub fn begin_frame(info: Option<Res<XrFrameInfo>>, shared: Option<Res<XrShared>>, mut manual: ResMut<ManualTextureViews>) {
+pub fn begin_frame(info: Option<Res<XrFrameInfo>>, shared: Option<Res<XrShared>>, mut manual: ResMut<ManualTextureViews>, queue: Res<bevy::render::renderer::RenderQueue>) {
     let (Some(info), Some(shared)) = (info, shared) else { return };
     if !info.active {
         return;
@@ -109,6 +113,27 @@ pub fn begin_frame(info: Option<Res<XrFrameInfo>>, shared: Option<Res<XrShared>>
         }
         Err(e) => warn!("VR: acquire panel: {e}"),
     }
+    // The laser's colour, when a laser quad is shown this frame.
+    if info.quads.iter().any(|q| q.solid) {
+        let sc = &mut parts.laser;
+        match sc.handle.acquire_image() {
+            Ok(i) => {
+                let index = i as usize;
+                if let Err(e) = sc.handle.wait_image(xr::Duration::INFINITE) {
+                    warn!("VR: wait laser: {e}");
+                }
+                sc.acquired = Some(index);
+                let pixels = info.laser_color.repeat((sc.size.x * sc.size.y) as usize);
+                queue.write_texture(
+                    sc.views[index].texture().as_image_copy(),
+                    &pixels,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(sc.size.x * 4), rows_per_image: None },
+                    wgpu::Extent3d { width: sc.size.x, height: sc.size.y, depth_or_array_layers: 1 },
+                );
+            }
+            Err(e) => warn!("VR: acquire laser: {e}"),
+        }
+    }
     parts.wait_ms.0 += t0.elapsed().as_secs_f64() * 1000.0;
 }
 
@@ -147,6 +172,13 @@ pub fn end_frame(info: Option<Res<XrFrameInfo>>, shared: Option<Res<XrShared>>) 
             Err(e) => warn!("VR: release panel: {e}"),
         }
     }
+    let mut laser_ready = false;
+    if parts.laser.acquired.take().is_some() {
+        match parts.laser.handle.release_image() {
+            Ok(()) => laser_ready = true,
+            Err(e) => warn!("VR: release laser: {e}"),
+        }
+    }
     let time = xr::Time::from_nanos(info.display_time);
     let blend = parts.blend;
     let t_end = std::time::Instant::now();
@@ -176,13 +208,15 @@ pub fn end_frame(info: Option<Res<XrFrameInfo>>, shared: Option<Res<XrShared>>) 
             let quads: Vec<_> = info
                 .quads
                 .iter()
+                .filter(|q| !q.solid || laser_ready)
                 .map(|q| {
                     let r = q.crop.map_or(full, |c| xr::Rect2Di { offset: xr::Offset2Di { x: c[0], y: c[1] }, extent: xr::Extent2Di { width: c[2], height: c[3] } });
+                    let (swapchain, r) = if q.solid { (&parts.laser.handle, rect(parts.laser.size)) } else { (&parts.panel.handle, r) };
                     xr::CompositionLayerQuad::new()
                         .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
                         .space(&parts.stage)
                         .eye_visibility(xr::EyeVisibility::BOTH)
-                        .sub_image(xr::SwapchainSubImage::new().swapchain(&parts.panel.handle).image_array_index(0).image_rect(r))
+                        .sub_image(xr::SwapchainSubImage::new().swapchain(swapchain).image_array_index(0).image_rect(r))
                         .pose(q.pose)
                         .size(xr::Extent2Df { width: q.size.x, height: q.size.y })
                 })
