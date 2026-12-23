@@ -38,9 +38,9 @@
 //!   shove does nothing.
 //!
 //! The complaint is a line of the game's comments on a weapon aimed at an actor or a shot
-//! fired near it, in turn. [hypothesis: which of the load order's topics those are is not
-//! known here (Reborn takes them from the game's topic table, its entries 8 and 3); the
-//! topics tried are named in [`COMPLAINT_TOPICS`], and the start of play logs which exist.]
+//! fired near it, in turn (Reborn takes them from the game's topic table): the topics
+//! `PLAYERINIRONSITES` and `PLAYERFIREWEAPON` [documented: GECK wiki Topics Tab;
+//! docs/spec-notes/packages.md §7.6b]. The start of play logs which exist.
 
 use std::collections::HashMap;
 
@@ -323,7 +323,7 @@ impl Anger {
 // ---- The system -----------------------------------------------------------------------
 
 /// The topics a handled actor complains with, tried in turn (see the module's doc).
-pub const COMPLAINT_TOPICS: [&str; 4] = ["PlayerInIronSights", "PlayerAiming", "ShootBow", "PlayerFiring"];
+pub const COMPLAINT_TOPICS: [&str; 2] = ["PLAYERINIRONSITES", "PLAYERFIREWEAPON"];
 /// Seconds an actor stays silent after a complaint [design: Reborn uses the game's interval
 /// for comments on the player's actions, not read here].
 pub const COMPLAINT_SILENCE: f64 = 8.0;

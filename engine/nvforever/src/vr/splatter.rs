@@ -71,3 +71,51 @@ pub fn place_splats(
         }
     }
 }
+
+#[derive(Component)]
+pub struct VrFade;
+
+/// How far ahead the fade is, metres: past the near plane, inside arm's reach.
+const FADE_AHEAD: f32 = 0.1;
+
+/// The game's fades to black over the whole view, as Reborn fills each eye with its faders
+/// [observed: the user's FNVVR fork, src/d3d9/vr/vr_fader_overlay.h]: on the interface's
+/// panel alone the world stayed visible around it.
+pub fn place_fade(
+    state: Res<VrState>,
+    fades: Query<(&BackgroundColor, &InheritedVisibility), With<nvf_play::fade::ViewFade>>,
+    mut commands: Commands,
+    (mut meshes, mut materials): (ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>),
+    mut squares: Query<(&mut Transform, &mut Visibility), With<VrFade>>,
+    mut quad: Local<Option<(Entity, Handle<StandardMaterial>)>>,
+) {
+    let alpha = fades.iter().filter(|(_, v)| v.get()).map(|(c, _)| c.0.alpha()).fold(0.0, f32::max);
+    let alpha = if state.tracking { alpha } else { 0.0 };
+    let Some((e, material)) = quad.as_ref() else {
+        if alpha > 0.0 {
+            let material = materials.add(StandardMaterial { base_color: Color::BLACK.with_alpha(alpha), unlit: true, fog_enabled: false, alpha_mode: AlphaMode::Blend, cull_mode: None, ..default() });
+            let mesh = meshes.add(Rectangle::new(1.0, 1.0));
+            let e = commands
+                .spawn((Name::new("VR fade"), VrFade, Mesh3d(mesh), MeshMaterial3d(material.clone()), Transform::default(), Visibility::Hidden, RenderLayers::layer(super::stereo::HUD_LAYER), NotShadowCaster))
+                .id();
+            *quad = Some((e, material));
+        }
+        return;
+    };
+    let Ok((mut t, mut v)) = squares.get_mut(*e) else { return };
+    if alpha <= 0.0 {
+        v.set_if_neq(Visibility::Hidden);
+        return;
+    }
+    let head = state.to_world(&state.head);
+    let at = Vec3::new(0.0, 0.0, -FADE_AHEAD) * UNITS_PER_METER;
+    // 1.2 m square at 10 cm: past every headset's view.
+    *t = Transform { translation: head.translation + head.rotation * at, rotation: head.rotation, scale: Vec3::splat(1.2 * UNITS_PER_METER) };
+    v.set_if_neq(Visibility::Visible);
+    let colour = Color::BLACK.with_alpha(alpha);
+    if materials.get(material).is_some_and(|m| m.base_color != colour) {
+        if let Some(mut m) = materials.get_mut(material) {
+            m.base_color = colour;
+        }
+    }
+}

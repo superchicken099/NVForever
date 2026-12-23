@@ -125,12 +125,26 @@ rifle, blood before the eyes.
 Known and left: while the player eats a corpse Reborn holds movement (`VrBodyView::holdsMove`);
 the quick-loot list's stick scroll (`vrApplyLootListScroll`) has no list here to scroll.
 
-## What is left
+## Second pass over every module, 2026-12-23
 
-- The 3D console terminal (vr_console_terminal, vr_console_screen, vr_terminal_*): the
-  console stays on the menu panel with the laser keyboard above it.
-- The camera's tube screen (vr_tube_screen).
-- The grabbed actor's spoken complaint: Reborn says the lines of the game's comment on a
-  weapon aimed or fired near an actor, two built-in topics it finds by the engine's index;
-  their records' Editor IDs are not known here.
-- Foveated rendering and the decal limit (left out by the user's choice).
+All of Reborn's `vr_*` modules were listed with their own summaries and checked against the
+port (by feature, not line by line). Added and tested [design]. On the fake-headset rig the
+label, the item model, the camera screen and the fade were seen; the grabbed actor's line
+was not heard (only that both topics exist), and nothing was tried in a real headset:
+
+- The label of the ammunition in the left hand (it was worked out and never drawn).
+- Fades to black fill the eyes, not only the menu panel (vr_fader_overlay).
+- The aid item in the left hand is its own model, not a plain shape.
+- The camera's back screen shows its lens's view, in one colour (no tube effects).
+- Grabbed actors complain: the topics are `PLAYERINIRONSITES` and `PLAYERFIREWEAPON`.
+
+Not ported, and why:
+
+- Item use animations with caps and corks: they come from the B42 Inject Anim Pack, a
+  separate mod.
+- Holding movement while eating a corpse: no eating animation was found in the engine.
+- Caravan played on a table in the room: the engine's Caravan is a flat screen.
+- The 3D console terminal: the console is on the menu panel with a laser keyboard.
+- Foveated rendering and the decal limit: left out by the user's choice.
+- Patches and fixes to the original 32-bit game (heap, timers, occlusion, launcher,
+  Direct3D): they have no counterpart here.

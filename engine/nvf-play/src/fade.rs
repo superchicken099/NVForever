@@ -402,6 +402,12 @@ pub fn follow_rig_materials(
     }
 }
 
+/// A black fill over the whole picture that fades the view (a travel's black, the
+/// seamless crossing's, the intro's). A headset shows the interface on a panel a room's
+/// width away, so VR draws each of these before the eyes too (nvforever `vr/splatter.rs`).
+#[derive(Component, Default)]
+pub struct ViewFade;
+
 /// Queue a presence-fade factor update (`Some(a)` or `None` when the fade ends) for `entity`.
 pub fn queue_presence(commands: &mut Commands, entity: Entity, value: Option<f32>) {
     commands.queue(move |world: &mut World| apply_factor(world, entity, FadeChannel::Presence, value));

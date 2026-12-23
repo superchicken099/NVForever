@@ -255,6 +255,7 @@ pub fn hands(
         Option<Res<nvf_play::combat::Combat>>,
     ),
     mut commands: Commands,
+    mut prop: ResMut<super::aid::AidProp>,
     (mut meshes, mut materials, mut marks): (ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>, Query<(&mut Transform, &mut Visibility)>),
     time: Res<Time<Real>>,
     mut aim: ResMut<nvf_play::HandAim>,
@@ -523,6 +524,10 @@ pub fn hands(
         } else {
             h.aid = default();
         }
+    }
+    prop.wanted = shown_item.and_then(|at| wheel.as_deref().and_then(|w| w.in_hand_item).map(|i| (i, at)));
+    if prop.drawn {
+        shown_item = None;
     }
     let item = *h.item.get_or_insert_with(|| {
         let mesh = meshes.add(Cylinder::new(0.025 * upm, 0.11 * upm));

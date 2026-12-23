@@ -2122,6 +2122,11 @@ impl Combat {
     }
 
     /// The editor ID of the weapon in use (VR's binoculars, nvforever vr/binoculars.rs).
+    /// The form of the weapon equipped (VR's camera screen looks its model up).
+    pub fn weapon_form(&self) -> Option<FormId> {
+        self.weapon
+    }
+
     pub fn weapon_edid(&self) -> Option<String> {
         self.weapon.and_then(|id| self.player_stats(id)).and_then(|w| w.edid)
     }

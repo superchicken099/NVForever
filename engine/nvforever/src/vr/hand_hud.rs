@@ -241,7 +241,8 @@ pub fn quads(
     let prompt = places.prompt.and_then(|r| crop_of(r, margin, image));
     let wheel = places.wheel.filter(|_| wheel_at.is_some()).and_then(|r| crop_of(r, 0.0, image));
     // The head panel: above everything the hand shows, without the wheel's rows.
-    let cut = [health, action, prompt].iter().flatten().map(|c| c[1]).min().unwrap_or(image.y as i32).clamp(0, image.y as i32);
+    let label = places.label.and_then(|r| crop_of(r, 0.0, image));
+    let cut = [health, action, prompt, label].iter().flatten().map(|c| c[1]).min().unwrap_or(image.y as i32).clamp(0, image.y as i32);
     let rows: Vec<(i32, i32)> = match wheel {
         Some(c) => vec![(0, c[1].min(cut)), ((c[1] + c[3]).max(0), cut)],
         None => vec![(0, cut)],
@@ -322,6 +323,11 @@ pub fn quads(
             info!("VR: the HUD shows on the back of the right hand");
         }
     }
+    // The ammunition's label over the left hand (ammo_label.rs).
+    if let (Some(crop), Some(left)) = (label, hands[0]) {
+        let (pose, size) = super::ammo_label::over_hand(left, head, Vec2::new(crop[2] as f32, crop[3] as f32));
+        out.push(PanelQuad { pose: posef(&pose), size, crop: Some(crop), solid: false });
+    }
     out
 }
 
@@ -390,6 +396,7 @@ mod tests {
     #[test]
     fn playing_cuts_the_head_panel_above_the_hand_parts() {
         let places = nvf_play::hud::HudPlaces {
+            label: None,
             health: Some(Rect::new(40.0, 800.0, 400.0, 880.0)),
             action: Some(Rect::new(1200.0, 790.0, 1560.0, 880.0)),
             prompt: Some(Rect::new(700.0, 500.0, 900.0, 560.0)),
@@ -420,7 +427,8 @@ mod tests {
 
     #[test]
     fn the_wheel_stands_at_the_hand_facing_the_head_and_leaves_the_head_panel() {
-        let places = nvf_play::hud::HudPlaces { wheel: Some(Rect::new(400.0, 50.0, 1200.0, 850.0)), ..default() };
+        let places = nvf_play::hud::HudPlaces {
+            label: None, wheel: Some(Rect::new(400.0, 50.0, 1200.0, 850.0)), ..default() };
         let head = Transform::from_translation(Vec3::new(0.0, 1.6, 0.0));
         let pose = Transform::from_translation(Vec3::new(0.0, 1.6, -1.6));
         let at = Vec3::new(0.2, 1.2, -0.4);

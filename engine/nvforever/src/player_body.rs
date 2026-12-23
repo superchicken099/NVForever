@@ -2205,6 +2205,13 @@ impl PlayerBody {
         Some(HeldRig { root: rig.root, lens: rig.lens, posed_root, weapon: rig.weapon_node_at(posed_root, &[])?, muzzle: rig.muzzle_at(posed_root), support, prefix: self.motion.prefix })
     }
 
+    /// VR's camera screen (vr/camera_screen.rs): the entity the first-person weapon's
+    /// shapes hang from, and the model's frame under it.
+    pub fn first_person_weapon_node(&self) -> Option<(Entity, Transform)> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        Some((*rig.animator.nodes.get(rig.weapon_node?)?, rig.weapon_root))
+    }
+
     /// VR's hands (vr/magazine.rs): the weapon's reload clip and, for one loaded round by
     /// round, its opening clip, in the rig in view.
     pub fn reload_clips(&self) -> (Option<Arc<Clip>>, Option<Arc<Clip>>) {

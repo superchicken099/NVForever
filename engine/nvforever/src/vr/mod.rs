@@ -30,6 +30,8 @@
 //! figure for the game's unit, 1/70 m to within 0.02 %].
 
 pub mod aid;
+mod ammo_label;
+mod camera_screen;
 pub mod binoculars;
 pub mod body;
 pub mod charge_ring;
@@ -299,6 +301,10 @@ impl Plugin for VrPlugin {
             .add_systems(Update, charge_ring::charge_ring)
             .add_systems(Update, haptics::grab_and_blows.after(nvf_play::PlaySet::Input))
             .add_systems(Update, slot_lever::slot_lever)
+            .add_systems(Update, camera_screen::camera_screen)
+            .init_resource::<aid::AidProp>()
+            .add_systems(Update, aid::aid_prop.after(nvf_play::PlaySet::Input))
+            .add_systems(PostUpdate, ammo_label::ammo_label.before(bevy::ui::UiSystems::Layout))
             .init_resource::<fingers::HandCurls>()
             .init_resource::<free_hands::FreeHands>()
             .add_systems(PostUpdate, free_hands::gather_arms.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
@@ -308,7 +314,7 @@ impl Plugin for VrPlugin {
             .init_resource::<manhandle::Manhandle>()
             .add_systems(PostUpdate, binoculars::binoculars.after(stereo::HeadPlaced).before(bevy::transform::TransformSystems::Propagate))
             .insert_resource(nvf_play::screen_splatter::SplatterInWorld { on: true, ..default() })
-            .add_systems(PostUpdate, splatter::place_splats.after(stereo::HeadPlaced).before(bevy::transform::TransformSystems::Propagate))
+            .add_systems(PostUpdate, (splatter::place_splats, splatter::place_fade).after(stereo::HeadPlaced).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(First, (poll_events, wait_frame).chain().run_if(resource_exists::<XrSession>))
             .add_systems(Last, schedule_end.run_if(resource_exists::<XrSession>))
             .add_plugins((input::VrInputPlugin, stereo::StereoPlugin))

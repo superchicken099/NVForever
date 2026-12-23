@@ -932,6 +932,9 @@ pub struct HudPlaces {
     /// The weapon wheel's square while it is open (`weapon_wheel::draw`): VR shows it at the
     /// right hand (FNVVR Reborn's quick wheel).
     pub wheel: Option<Rect>,
+    /// The label of the ammunition in the left hand, drawn and set by VR (nvforever
+    /// `vr/ammo_label.rs`).
+    pub label: Option<Rect>,
 }
 
 fn node_rect(node: &bevy::ui::ComputedNode, at: &bevy::ui::UiGlobalTransform) -> Option<Rect> {
@@ -977,7 +980,7 @@ fn measure_places(
         let unit = size.y / 960.0;
         (unit > 0.0).then(|| Rect::from_center_size(t.translation - Vec2::new(0.0, crate::weapon_wheel::draw::RAISE * unit), Vec2::splat(crate::weapon_wheel::draw::SIZE * unit)))
     });
-    let next = HudPlaces { health, action, prompt: text, wheel };
+    let next = HudPlaces { health, action, prompt: text, wheel, label: places.label };
     if *places != next {
         *places = next;
     }

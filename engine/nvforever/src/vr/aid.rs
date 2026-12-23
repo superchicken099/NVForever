@@ -14,10 +14,53 @@
 //!
 //! Once there, the zones reach 5 cm further until the item leaves. [design: Reborn plays
 //! each item's own animation with its prop (a cap taken off by the right hand, a cork
-//! bitten); here the item is a plain shape, and the use time is Reborn's shortest, 0.3 s,
+//! bitten); here the item is its own world model, still (no cap comes off), and the use time is Reborn's shortest, 0.3 s,
 //! or half a second at the mouth as before.]
 
 use bevy::prelude::*;
+use nvf_assets::SpawnCtx;
+
+/// The item in the left hand as vr/hands.rs wants it shown: its form and its place (world),
+/// and whether its own model is drawn there (else the plain shape stands in).
+#[derive(Resource, Default)]
+pub struct AidProp {
+    pub wanted: Option<(u32, Transform)>,
+    pub drawn: bool,
+    /// The form the holder below was made for, and the holder (none: no model to draw).
+    made: Option<(u32, Option<Entity>)>,
+}
+
+/// Draws the held item's model (Reborn shows the item itself).
+pub fn aid_prop(mut prop: ResMut<AidProp>, play: Option<Res<nvf_play::PlayWorld>>, mut ctx: SpawnCtx, mut holders: Query<(&mut Transform, &mut Visibility)>) {
+    let wanted = prop.wanted;
+    if prop.made.map(|m| m.0) != wanted.map(|w| w.0) {
+        if let Some((_, Some(old))) = prop.made.take() {
+            ctx.commands.entity(old).despawn();
+        }
+        prop.drawn = false;
+        if let (Some((item, at)), Some(play)) = (wanted, play.as_ref()) {
+            let holder = nvf_play::dropped::model_path(play, fnv_sim::FormId(item), 0).and_then(|path| {
+                let report = ctx.spawn_nif(&path, None).map_err(|e| warn!("VR: the aid item's model {path}: {e}")).ok()?;
+                // The model's middle in the hand.
+                let middle = report.bounds.map_or(Vec3::ZERO, |(a, b)| (a + b) * 0.5);
+                let holder = ctx.commands.spawn((Name::new("VR aid item model"), at, Visibility::default())).id();
+                let shift = ctx.commands.spawn((Transform::from_translation(-middle), Visibility::default(), ChildOf(holder))).id();
+                if let Some(root) = report.root {
+                    ctx.commands.entity(root).insert(ChildOf(shift));
+                }
+                Some(holder)
+            });
+            prop.drawn = holder.is_some();
+            prop.made = Some((item, holder));
+        }
+    }
+    if let (Some((_, at)), Some((_, Some(e)))) = (wanted, prop.made) {
+        if let Ok((mut t, mut v)) = holders.get_mut(e) {
+            *t = at;
+            v.set_if_neq(Visibility::Inherited);
+        }
+    }
+}
 
 /// How an aid item is used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

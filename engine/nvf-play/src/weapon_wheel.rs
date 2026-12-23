@@ -158,6 +158,8 @@ pub struct HandWheel {
     pub in_hand: Option<usize>,
     /// The editor ID of the aid item in the hand: how it is used (nvforever vr/aid.rs).
     pub in_hand_edid: Option<String>,
+    /// The aid item's form: its model is what the hand holds (nvforever vr/aid.rs).
+    pub in_hand_item: Option<u32>,
     /// Use the slot in the hand now (it reached the mouth); `drop`: put it back unused.
     pub consume: bool,
     pub drop: bool,
@@ -630,6 +632,7 @@ fn read(
             if consumed != Some(n) && h.in_hand.is_none() && aid_slot(n, &sim) {
                 h.in_hand = Some(n);
                 let item = hotkeys.0.get(n).copied().flatten().map(|s| s.item);
+                h.in_hand_item = item;
                 h.in_hand_edid = item.and_then(|i| script.as_deref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.data.edid_of.get(&FormId(i)).cloned()));
                 info!("weapon wheel: closed: slot {}: an aid item, taken in the right hand to the mouth", n + 1);
                 continue;
