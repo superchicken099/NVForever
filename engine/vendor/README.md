@@ -2360,7 +2360,12 @@ Android controller admission only, marked `NVForever controller admission` in
 application handler runs before the single native queue consumer translates input into
 window events. Unhandled inputs use the upstream path. NVForever copies controller
 samples into its own bounded queue, then uses Bevy's ordinary RawGamepadEvent route.
-No other platform backend changes. The upstream crate archive checksum was matched to
+On Windows, `src/platform_impl/windows/modeless.rs` (a file of NVForever's, called from
+`event_loop.rs` `public_window_callback` and reached as
+`winit::platform::windows::set_modeless`, marked `NVForever change`): while a VR game runs,
+the title bar, the borders and the window's menu start no message loop of Windows' own,
+which would hold the picture in the headset still. Off by default, and then no message is
+treated otherwise than upstream. The upstream crate archive checksum was matched to
 Cargo.lock and its source files matched the installed registry before copying; upstream
 licences remain beside the source. Drop this patch when winit exposes equivalent native
 controller admission or provides a complete controller-event backend.
