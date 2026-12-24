@@ -1,6 +1,6 @@
 # Foveated rendering in VR: the plan
 
-A plan, not a feature: nothing of this note is built yet [design, owner 2026-12-23: "a plan to
+A plan, not a feature: nothing of this note is built yet, only phase 0 (the measuring) is done [design, owner 2026-12-23: "a plan to
 add actual foveated rendering (not foveated VRS) … a better overall visual experience at the
 same GPU load"].
 
@@ -20,6 +20,11 @@ where the CPU is what holds the frame up, foveation makes that worse (see "What 
   no `XR_VARJO_quad_views`, no foveated-inset configuration, no `XR_FB_foveation*` and no
   `XR_META_foveation_eye_tracked` [observed: 2026-12-23, SteamVR build 1796954977, the null
   headset; 43 extensions listed]. So the two pictures of an eye are ours to make and to join.
+- A free layer adds quad views on top of SteamVR: Quad-Views-Foveated (MIT licence; version 2.0
+  of 2026-12-20 takes Vulkan too, and comes as a DLL a game can ship) [documented: its README
+  and release notes, read 2026-12-24, not run]. This game talks to SteamVR's runtime directly,
+  without the loader, so such a layer never loads by itself. It joins the four pictures and
+  finds the gaze; the four pictures are still drawn, and paid for, by the game.
 - It does offer `XR_EXT_eye_gaze_interaction` and 16 composition layers [observed: same]. The
   null headset reports no eye tracker, so the gaze itself has to be tried in the headset.
 - wgpu 30 has no shading-rate or density-map feature, but it has multiview (`MULTIVIEW`, draws
@@ -34,7 +39,7 @@ where the CPU is what holds the frame up, foveation makes that worse (see "What 
 | Way | For | Against | |
 |---|---|---|---|
 | Two cameras an eye, joined by us | Works on every runtime. The eyes are ordinary Bevy cameras already, so the upscalers, fog and water take a third and fourth. Density is free in both parts. | Two more views for the CPU to sort and submit. | **chosen** |
-| Quad views from the runtime | The runtime joins the pictures and moves the inset. | Not offered by SteamVR. | later, same cameras |
+| Quad views from Quad-Views-Foveated's DLL | It joins the pictures and moves the inset, and works with Vulkan. | The same two extra views. Another project's binary between the game and SteamVR, new for Vulkan (2026-12-20); the interface pictures and the late upscaler would have to go through it. | its method is taken, not its DLL (see "Joining the pictures") |
 | Leave out pixels of the edge (radial density mask) | No extra view, no CPU cost: the hidden-area occluder already does the like. | A fixed half density, a filter to fill the holes, and holes break the temporal upscalers' history. | fallback, if the CPU cost sinks the first way |
 | One camera with a bent projection | One view. | A rasteriser draws straight edges; big triangles would bend wrongly. | no |
 | Shading rate or density maps | Cheapest to build. | Not wanted; not in wgpu; saves only shading. | no |
@@ -65,9 +70,8 @@ What follows from it:
 - **The loss is geometry, not pixels.** Two more views cost 1.5 ms before they have any size: the
   prepass (+0.4 ms) and the opaque pass (+0.55 ms) go through the same meshes again. The shadow
   maps are shared already. So phase 4 is where the gain is made, not a tidying-up at the end.
-- **CPU: about 0.5 ms more on the main thread and 0.4 ms on the render thread** here (6.5 to
-  6.9 ms, 7.3 to 7.7 ms). At 90 Hz (11.1 ms) that fits in Goodsprings. It has not been measured in
-  a crowded place such as the Strip, which is where it could fail.
+- **CPU: up to 1 ms more on the main thread and 2 ms on the render thread** in the most crowded
+  place. At 90 Hz it fits, narrowly: see the next section.
 - **DLSS is the rival to beat, and native foveation does not clearly beat it.** DLSS Performance at
   3024² costs less than the 1.5 middle and has the finer edge too. What foveation adds is real
   samples instead of rebuilt ones, and that is worth most to text, wire and distant foliage.
@@ -77,6 +81,48 @@ What follows from it:
   up from the rows above, not run]. Phase 3 is therefore the goal, and phase 1 only the way there.
 
 With eye tracking the inset can shrink to ±20°: the same 1344² is then a 2.4 middle.
+
+### The crowded places, and culling the inset by its own frustum
+
+Phase 0, a throwaway patch on `93b8f30d4` that changed the case every 3 s within one run (no
+insets; insets culled by the eye's whole frustum; insets culled by their own part of it), 3 or 4
+rounds, every other one backwards [observed: rig 2026-12-24, optimized build, whole picture
+1080², no upscaler, null headset, medians]. "CPU" is the time of one frame on that thread without
+its waiting; "+" is against no insets in the same round, the mean of the rounds.
+
+| Place (objects an eye sees) | Main thread | Two more views | culled | Render thread | Two more views | culled |
+|---|---|---|---|---|---|---|
+| Goodsprings (1232) | 7.8 ms | +0.1 | +0.3 | 4.3 ms | +0.95 | +0.9 |
+| Freeside, south gate (1313), two runs | 7.7, 8.5 ms | +0.7, +0.3 | +0.7, +0.3 | 3.9, 4.4 ms | +1.0, +1.1 | +0.95, +0.95 |
+| The Strip by the Tops, day (2015) | 7.7 ms | +0.7 | +0.8 | 4.9 ms | +1.4 | +1.4 |
+| **The Strip by Gomorrah, night (2965)**, three runs | 7.9, 7.9, 8.5 ms | +1.3, +0.9, +0.75 | +0.8, +0.7, +0.7 | 5.5, 5.4, 5.9 ms | +2.3, +1.9, +2.0 | +1.85, +1.35 (±20°), +1.85 |
+
+From one run to the next the level moves by up to 0.8 ms and the extra by up to 0.5 ms, and two
+cases that ought to be equal came out 0.35 ms apart: smaller differences say nothing.
+
+| GPU, both eyes | whole 1080² | + inset 1344² | the same, culled | whole 2160² |
+|---|---|---|---|---|
+| Freeside, south gate | 3.6 ms | 7.0 ms | 7.0 ms | 8.0 ms |
+| The Strip by Gomorrah, night | 2.6 ms | 6.35 ms | 6.25 ms | 7.5 ms |
+
+- **The rule for stopping is not met at 90 Hz.** On the Strip at night the main thread goes from
+  7.9–8.5 ms to 8.7–9.2 ms (culled: 8.6–9.0) and the render thread, which works beside it, from
+  5.4–5.9 ms to 7.3–7.9 ms (culled: 6.8–7.6), of 11.1 ms.
+- **But the reserve shrinks.** Frames longer than 11.1 ms there: 0.5 to 4 % without insets, 6 to 25 %
+  with them, 6 to 17 % with them culled. The null headset does not hold frames back to its rate
+  (9.4 ms a frame at 90 Hz), so refreshes really missed cannot be counted on the rig. At 120 Hz
+  (8.3 ms) the Strip has no room even without foveation.
+- **Culling the inset by its own frustum does not cure it.** It takes 0.15 to 0.5 ms from the
+  render thread on the Strip at night, at most 0.1 ms from the GPU there, and next to nothing
+  elsewhere. The reason is that it leaves so much: ±30° still holds 66 % of the eye's objects in
+  Goodsprings and Freeside and 75 to 82 % on the Strip, ±20° still 67 % there. Objects never
+  culled by the frustum (particles) and objects with wide bounds are the likely cause
+  [hypothesis: not counted by kind]. It is worth keeping, being a dozen lines; the gain has to
+  come from phase 4.
+- The two eyes' own tighter frusta gain nothing on the rig: the null headset's field of view is
+  symmetric. What they gain with a real headset's is open.
+- **The GPU gain holds in the crowded places:** the 1.5 middle costs 1.0 to 1.2 ms less than the
+  whole 2160² there, against 0.6 ms in Goodsprings.
 
 ## Design
 
@@ -93,24 +139,30 @@ With eye tracking the inset can shrink to ±20°: the same 1344² is then a 2.4 
 - **Culling needs its own frustum.** Bevy's `update_frusta` builds the frustum from the
   projection and ignores the sub-view [observed: bevy_camera 0.20.1 `visibility/mod.rs`
   `update_frusta`, `projection.rs` `compute_frustum`]. Left alone, the inset would submit
-  everything the whole eye sees, for a sixth of the picture. A system after `UpdateFrusta`
-  writes the sub-view's planes for insets, and for the two eyes as well: they cull with a wider,
-  symmetric frustum today, so this is a small gain without foveation.
+  everything the whole eye sees, for a sixth of the picture. A system between `UpdateFrusta` and
+  `CheckVisibility` writes the sub-view's planes for insets (tried in phase 0: a small
+  gain; the culled inset was timed, its picture not yet looked at), and for the two eyes as well: with a
+  real headset they cull with a wider, symmetric frustum today.
 - Shared, as between the eyes now: the sun's shadow maps and the measured exposure come from the
   left whole view (`ShadowDonorView`, `AutoExposureSharing::Donor`), the three others receive.
 
 ### Joining the pictures
 
-Two candidates; the first spike decides:
+Decided 2026-12-24 for the second, without a spike:
 
 1. **Two projection layers** [documented: OpenXR 1.0 §10.6, a projection layer's view carries its
    own field of view and image rectangle]: the whole picture below, the inset over it with its
    edge faded by alpha. Each picture is resampled once, by the compositor, and there is no big
    image to fill. Open: whether SteamVR keeps the inset's density or squeezes all layers into
-   one image of the headset's size first, and whether both reproject alike.
+   one image of the headset's size first, and whether both reproject alike. **Not taken:**
+   Quad-Views-Foveated joins into one stereo layer because more projection layers can make the
+   runtime's reprojection dearer or switch it off [documented: its wiki].
 2. **One image an eye**, our own pass (`late_blit` extended): the whole picture enlarged with a
-   smooth filter, the inset over it. Certain to work, but the image must have the inset's
-   density everywhere: about 0.4 ms at 3024 a side, and one more resampling.
+   smooth filter, the inset over it. **Taken.** The image must have the inset's density
+   everywhere: about 0.4 ms at 3024 a side, and one more resampling. Quad-Views-Foveated does
+   the same, and its author gives under 0.2 ms for it [documented: its README]. Its edge blend,
+   light sharpening after the enlargement, and the inset's following of the gaze (a dead zone,
+   then a slower follow) can be taken over under its MIT licence, with its notice.
 
 The fade is 2 to 3 degrees wide. The inset is drawn that much larger than it is shown sharp, plus
 a guard band of 32 pixels for passes that read their neighbours (ambient occlusion, refraction,
@@ -170,11 +222,11 @@ Each ends in something to look at and a rule for stopping.
 
 | # | Work | Done when | Stop when |
 |---|---|---|---|
-| 0 | Spikes, thrown away: (a) two projection layers with a test pattern; (b) the cost of two more views (done in Goodsprings, table above; the Strip and Freeside are open); (c) the sub-view frustum | (a) known whether the inset's density arrives; (b) and (c) in ms in this note | two more views cost more CPU than the headset's rate leaves in the crowded places and (c) does not cure it: take the density mask instead |
+| 0 | **Done 2026-12-24, not stopped.** Spikes, thrown away: (a) two projection layers with a test pattern (dropped, see "Joining the pictures"); (b) the cost of two more views; (c) the sub-view frustum | (b) and (c) in ms in this note | two more views cost more CPU than the headset's rate leaves in the crowded places and (c) does not cure it: take the density mask instead |
 | 1 | Fixed inset, no upscaler, temporal filter, joined | a debug tint shows the parts line up to under a pixel at the seam, near and far, both eyes | |
 | 2 | One look: the table above, a line at a time | with both parts at the same density, the joined picture and the plain one differ by no more than two plain runs do, in six scenes (day, night, interior with lamps, water, foliage, scope) | bloom or fog cannot be shared without redoing them |
 | 3 | Upscalers a view | FSR and DLSS in all four views, no ghosting at the seam in a turning view | at equal GPU time it is no sharper in the middle than DLSS on the whole eye: the plan ends here |
-| 4 | Cost: cull the inset from the whole view's list, share light clusters, leave out of the whole view what lies wholly in the inset | two more views cost under 0.8 ms GPU (1.5 now) and under 1 ms CPU a thread in the crowded places | |
+| 4 | Cost (its CPU half may come right after phase 1, since phase 0 found the reserve narrow): cull the inset from the whole view's list, share light clusters, leave out of the whole view what lies wholly in the inset | two more views cost under 0.8 ms GPU (1.5 now) and under 0.5 ms on the main and 1 ms on the render thread on the Strip at night (0.7 to 1.3 and 1.9 to 2.3 now) | |
 | 5 | Eye tracking | inset follows the gaze in the headset; blink and lost gaze handled | the gaze arrives too late to hide the seam: fixed only |
 | 6 | Settings, balance, defaults | see "How it is judged" | |
 | 7 | Later: all four parts in one pass (multiview, equal image sizes) | | only if the CPU still holds the frame |
@@ -195,8 +247,8 @@ Each ends in something to look at and a rule for stopping.
 
 ## Known unknowns
 
-- Whether SteamVR's compositor keeps a denser second layer (spike a). Everything about joining
-  depends on it.
+- Missed refreshes with a real headset, whose runtime, stream and compositor take CPU time too.
+- Which objects the inset still lists that it does not show.
 - The real gaze latency over the headset's stream.
 - Shimmer of thin geometry at half density. The temporal filter hides much of it at 2160; at the
   edge's density nobody has looked yet.
@@ -207,6 +259,7 @@ Each ends in something to look at and a rule for stopping.
 
 ## Sources
 
+- [Quad-Views-Foveated](https://github.com/mbucchia/Quad-Views-Foveated): how it joins the pictures, its default sizes and its gaze code (MIT)
 - [OpenXR view configurations](https://registry.khronos.org/OpenXR/specs/1.1/man/html/XrViewConfigurationType.html)
 - [Varjo: OpenXR graphics, quad views](https://developer.varjo.com/docs/openxr/graphics)
 - [Meta: stereo with a foveated inset](https://developers.meta.com/vr/documentation/native/android/os-stereo-with-foveated-inset/)
