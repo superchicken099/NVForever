@@ -108,6 +108,13 @@ world surface could only be there nearer than 5.08 units.
 - With `--first-person-body`, the arms rig is always in front of the body below the view;
   it was in front of it anyway except where the two met.
 
+- In a headset (`vr/`) nothing is squeezed: hands, weapon and Pip-Boy are drawn at their true
+  depth with the pipelines of everything else, so a wall, a table or another hand in front of them
+  hides them, as in FNVVR Reborn. (Their own depth written unchanged in the fragment stage hazed
+  them over with multisampling: some samples then failed the main pass's depth test
+  [observed: rig 2026-12-24].) What belongs over the world (a menu's scene, the lasers) says so
+  itself (`NifSurface::over_world`) and still goes through `first_person_depth_vr.wesl`.
+
 ## 5. Checks
 
 - Smoke scenario `first-person-depth` (tools/smoke/scenarios/): the varmint rifle at
