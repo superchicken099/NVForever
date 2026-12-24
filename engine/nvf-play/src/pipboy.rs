@@ -1237,18 +1237,27 @@ struct FlatCrop {
     menu_scale: f32,
     /// The live Pip-Boy's small image in the lower left ([`glance_flat`]), not the screen menu's.
     small: bool,
+    /// The part of the canvas shown ([`flat_crop`]).
+    crop: Vec2,
+}
+
+/// The part of the canvas the flat image shows. In a headset (`PipBoy::instant`) the canvas's
+/// whole width: the key hints name a controller's part there ("[Right grip]"), and their ends
+/// lie past [`SCREEN_CROP`] [observed: rig 2026-12-24, the Pip-Boy opened on a chair].
+fn flat_crop(pip: &PipBoy) -> Vec2 {
+    if pip.instant { Vec2::new(CANVAS.x, SCREEN_CROP.y) } else { SCREEN_CROP }
 }
 impl FlatCrop {
     /// `small`: the live Pip-Boy's image, `Some` of its size chosen (`glance::GlanceSize::third_person`, #6621).
     #[allow(clippy::too_many_arguments)]
-    fn desired(scale: f32, zoom: f32, safe: crate::touch_safe_area::SafeInsets, window: Option<&Window>, ui_scale: f32, dismissal: touch_presentation::DismissalSpace, small: Option<f32>) -> Self {
+    fn desired(scale: f32, zoom: f32, safe: crate::touch_safe_area::SafeInsets, window: Option<&Window>, ui_scale: f32, dismissal: touch_presentation::DismissalSpace, small: Option<f32>, crop: Vec2) -> Self {
         let logical = window.map(|w| w.resolution.size());
         let safe = dismissal.padding(safe,logical);
-        let dimensions = touch_presentation::flat_dimensions(zoom, logical, safe) * small.map_or(1.0, |size| glance::third_person_scale(GLANCE_FLAT_SCALE, size));
+        let dimensions = touch_presentation::flat_dimensions(zoom, logical, safe) * small.map_or(1.0, |size| glance::third_person_scale(GLANCE_FLAT_SCALE, size)) * Vec2::new(crop.x / SCREEN_CROP.x, 1.0);
         let small = small.is_some();
         Self { scale, dimensions, safe, window: logical,
             physical: window.map(|w| (UVec2::new(w.physical_width(), w.physical_height()), w.scale_factor())),
-            ui_scale, menu_scale: crate::interface::unit_scale(), small }
+            ui_scale, menu_scale: crate::interface::unit_scale(), small, crop }
     }
     fn valid(&self) -> bool {
         self.scale.is_finite() && self.scale > 0.0 && self.dimensions.is_finite() && self.dimensions.min_element() > 0.0
@@ -1316,6 +1325,15 @@ fn glance_flat_size(pip: &PipBoy, size: Option<&glance::GlanceSize>) -> Option<f
     glance_flat(pip).then(|| size.map_or(1.0, |s| s.third_person))
 }
 
+/// VR (`PipBoy::instant`): the frames in a row the arm may stand with no screen on it before
+/// the flat image takes the menus over, as it does while the player sits [design]. The body
+/// takes the screen a frame or two after the Pip-Boy is up [observed: rig 2026-12-24].
+pub const MODEL_WAIT: u8 = 15;
+/// The same once the arm has had the menus since the Pip-Boy came up: a change of clothes
+/// builds the body again, the screen away for 0.17 s, 16 frames at 90 a second [observed: rig
+/// 2026-12-24], and more of them in a faster headset.
+pub const MODEL_BACK_WAIT: u8 = 90;
+
 /// Where nothing shows the model's screen, and always in the screen menu, the image is
 /// drawn flat in the middle of the window over the world blacked out, under the header's
 /// strip (docs/design/screen-menu.md §3); [`flat_pointer`] finds the pointer on it.
@@ -1332,17 +1350,29 @@ pub fn flat_screen(
     screen: Option<Res<PipBoyScreen>>,
     flat: FlatPresentation<'_, '_>,
     glance_size: Option<Res<glance::GlanceSize>>,
+    mut bare: Local<(u8, bool)>,
 ) {
     let Some(screen) = screen else { return };
+    // Frames in a row the Pip-Boy has been up with no screen on the arm, and whether it had
+    // one before in this opening ([`MODEL_WAIT`], [`MODEL_BACK_WAIT`]).
+    *bare = match (pip.phase == Phase::Up, screen.on_model) {
+        (true, true) => (0, true),
+        (true, false) => (bare.0.saturating_add(1), bare.1),
+        (false, _) => (0, false),
+    };
     // Only once the arm is all the way up: the body takes the screen a frame or more after
     // the Pip-Boy starts up (later still from third person, the first-person body not yet
     // drawn), and the flat image flashed in the middle of the window until it did (the
     // owner's playtest list 5, item 2).
-    let want = pip.phase == Phase::Up && (pip.frame == Frame::Screen || !screen.on_model);
+    // In a headset the arm is up at once (`instant`), so there the image waits for the body
+    // instead: it stood large before the eyes for a frame at two openings in three
+    // [observed: rig 2026-12-24].
+    let given_up = !pip.instant || bare.0 > if bare.1 { MODEL_BACK_WAIT } else { MODEL_WAIT };
+    let want = pip.phase == Phase::Up && (pip.frame == Frame::Screen || (!screen.on_model && given_up));
     // A change of the image's scale needs the image node's crop made again.
     let zoom = sizing.as_deref().map_or(1.0, touch_presentation::PipBoySize::ratio);
     let safe = safe.as_deref().copied().unwrap_or_default();
-    let wanted = FlatCrop::desired(screen.scale, zoom, safe, windows.single().ok(), ui_scale.as_deref().map_or(1.0, |s| s.0), flat.dismissal.as_deref().copied().unwrap_or_default(), glance_flat_size(&pip, glance_size.as_deref()));
+    let wanted = FlatCrop::desired(screen.scale, zoom, safe, windows.single().ok(), ui_scale.as_deref().map_or(1.0, |s| s.0), flat.dismissal.as_deref().copied().unwrap_or_default(), glance_flat_size(&pip, glance_size.as_deref()), flat_crop(&pip));
     let window = wanted.window;
     let dimensions = wanted.dimensions;
     let safe = wanted.safe;
@@ -1364,7 +1394,7 @@ pub fn flat_screen(
                 padding,
                 ..default()
             };
-            let crop = Rect::new(0.0, 0.0, SCREEN_CROP.x * screen.scale, SCREEN_CROP.y * screen.scale);
+            let crop = Rect::new(0.0, 0.0, wanted.crop.x * screen.scale, wanted.crop.y * screen.scale);
             // The live Pip-Boy with no arm to show it on (third person, the free camera): small in the lower left
             // over the world, which is not darkened, as the glance's screen sits in first person [design].
             let (shade, backdrop) = if wanted.small {
@@ -1395,18 +1425,23 @@ pub fn flat_screen(
 /// Where a cursor in physical pixels lies on the canvas shown in a node of `size` around
 /// `centre`, if on it.
 pub fn crop_point(cursor: Vec2, centre: Vec2, size: Vec2) -> Option<Vec2> {
-    let p = (cursor - (centre - size / 2.0)) / size * SCREEN_CROP;
-    (p.x >= 0.0 && p.y >= 0.0 && p.x < SCREEN_CROP.x && p.y < SCREEN_CROP.y).then_some(p)
+    point_in_crop(cursor, centre, size, SCREEN_CROP)
+}
+
+/// [`crop_point`] with `crop` of the canvas shown ([`flat_crop`]).
+fn point_in_crop(cursor: Vec2, centre: Vec2, size: Vec2, crop: Vec2) -> Option<Vec2> {
+    let p = (cursor - (centre - size / 2.0)) / size * crop;
+    (p.x >= 0.0 && p.y >= 0.0 && p.x < crop.x && p.y < crop.y).then_some(p)
 }
 
 /// The pointer on the flat image: the test aid's point, else the window's cursor unless it
 /// sleeps under the controller (`crate::pad::pointer`).
-fn flat_point(aid: &PipBoyAid, windows: &Query<&Window, With<PrimaryWindow>>, sleeping: bool, computed: &ComputedNode, at: &UiGlobalTransform) -> Option<Vec2> {
+fn flat_point(aid: &PipBoyAid, windows: &Query<&Window, With<PrimaryWindow>>, sleeping: bool, computed: &ComputedNode, at: &UiGlobalTransform, crop: Vec2) -> Option<Vec2> {
     if let Some(AidTarget::Canvas(p)) = aid.target {
         return Some(p);
     }
     let cursor = windows.single().ok().filter(|_| !sleeping).and_then(|w| w.physical_cursor_position())?;
-    crop_point(cursor, at.translation, computed.size())
+    point_in_crop(cursor, at.translation, computed.size(), crop)
 }
 
 type FlatPointerSizing<'w> = (Option<Res<'w, touch_presentation::PipBoySize>>, Option<Res<'w, crate::touch_safe_area::SafeInsets>>, Option<Res<'w, UiScale>>, Option<Res<'w, glance::GlanceSize>>);
@@ -1443,7 +1478,7 @@ pub fn flat_pointer(
     let zoom=sizing.as_deref().map_or(1.0,touch_presentation::PipBoySize::ratio);
     let safe=safe.as_deref().copied().unwrap_or_default();
     let ui=ui_scale.as_deref().map_or(1.0,|s|s.0);
-    let wanted=FlatCrop::desired(screen.scale,zoom,safe,window,ui,flat.dismissal.as_deref().copied().unwrap_or_default(),glance_flat_size(&pip,glance_size.as_deref()));
+    let wanted=FlatCrop::desired(screen.scale,zoom,safe,window,ui,flat.dismissal.as_deref().copied().unwrap_or_default(),glance_flat_size(&pip,glance_size.as_deref()),flat_crop(&pip));
     let valid=wanted.valid() && crop==Some(&wanted) && computed.size().is_finite()
         && computed.size().min_element()>0.0 && at.translation.is_finite();
     if let Some(touch) = touch.as_deref_mut() {
@@ -1451,7 +1486,7 @@ pub fn flat_pointer(
         else {
             let scale=window.map_or(1.0,|w|w.scale_factor());
             touch.flat_geometry(computed.size(),at.translation);
-            touch.project(|position|crop_point(position*scale,at.translation,computed.size()));
+            touch.project(|position|point_in_crop(position*scale,at.translation,computed.size(),wanted.crop));
         }
     }
     if let Some(map)=map.as_deref_mut() {
@@ -1462,13 +1497,13 @@ pub fn flat_pointer(
             let stamp=ProjectionStamp::new(window_ids.single().ok()?,window,&screen,false,
                 Presentation{safe:wanted.safe,menu:crate::interface::unit_scale(),ui,size:zoom})
                 .with_flat(flat_ids.single().ok()?,computed.size(),at.translation)?;
-            let (centre,size,scale)=(at.translation,computed.size(),window.scale_factor());
-            Projection::new(stamp,move|point|crop_point(point*scale,centre,size))
+            let (centre,size,scale,crop)=(at.translation,computed.size(),window.scale_factor(),wanted.crop);
+            Projection::new(stamp,move|point|point_in_crop(point*scale,centre,size,crop))
         })();
         map.publish(projection);
     }
     let now = if overlay.as_ref().is_some_and(|o| o.pointer_suppressed()) { None }
-        else { flat_point(&aid, &windows, crate::pad::pointer::asleep(pad_pointer.as_deref()), computed, at) };
+        else { flat_point(&aid, &windows, crate::pad::pointer::asleep(pad_pointer.as_deref()), computed, at, wanted.crop) };
     if screen.pointer != now {
         screen.pointer = now;
     }
@@ -2003,6 +2038,56 @@ mod tests {
         p.lower();
         assert!(p.advance(1.0));
         assert_eq!((p.phase, p.clip_time), (Phase::Down, 0.0));
+    }
+
+    /// The flat images up after a frame of [`flat_screen`].
+    fn flat_after_a_frame(app: &mut App) -> usize {
+        app.update();
+        app.world_mut().query_filtered::<(), With<FlatScreen>>().iter(app.world()).count()
+    }
+
+    #[test]
+    fn in_a_headset_the_flat_image_waits_for_the_arms_screen() {
+        let app = |instant| {
+            let mut app = App::new();
+            app.add_systems(Update, flat_screen)
+                .insert_resource(PipBoy { phase: Phase::Up, frame: Frame::Device, clip_time: HOLD_SECONDS, instant, ..default() })
+                .insert_resource(PipBoyScreen { image: Handle::default(), camera: Entity::PLACEHOLDER, on_model: false, pointer: None, scale: 1.0 });
+            app.world_mut().spawn((Window::default(), PrimaryWindow));
+            app
+        };
+        // On the monitor the arm took its time coming up: at once, as before.
+        assert_eq!(flat_after_a_frame(&mut app(false)), 1);
+        // In a headset it is up in one step, the body's claim a frame or two later: nothing
+        // flat in between, nor when the screen goes from the arm for a moment (new clothes).
+        let mut vr = app(true);
+        for _ in 0..3 {
+            assert_eq!(flat_after_a_frame(&mut vr), 0);
+            vr.world_mut().resource_mut::<PipBoyScreen>().on_model = true;
+            assert_eq!(flat_after_a_frame(&mut vr), 0);
+            vr.world_mut().resource_mut::<PipBoyScreen>().on_model = false;
+        }
+        for _ in 0..MODEL_BACK_WAIT {
+            assert_eq!(flat_after_a_frame(&mut vr), 0);
+        }
+        assert_eq!(flat_after_a_frame(&mut vr), 1, "the arm is gone for good");
+        // No arm to show it on from the start (the player sits): after the short wait.
+        vr.world_mut().resource_mut::<PipBoy>().phase = Phase::Down;
+        assert_eq!(flat_after_a_frame(&mut vr), 0);
+        vr.world_mut().resource_mut::<PipBoy>().phase = Phase::Up;
+        for _ in 0..MODEL_WAIT {
+            assert_eq!(flat_after_a_frame(&mut vr), 0);
+        }
+        assert_eq!(flat_after_a_frame(&mut vr), 1);
+        // The canvas's whole width there, for the hints' longer names, and the pointer with it.
+        let shown = vr.world_mut().query_filtered::<&ImageNode, With<FlatScreen>>().single(vr.world()).unwrap().rect.unwrap();
+        assert_eq!(shown.max, Vec2::new(CANVAS.x, SCREEN_CROP.y));
+        let size = shown.size() * 2.0;
+        assert_eq!(point_in_crop(size * 0.75, size * 0.5, size, shown.max), Some(shown.max * 0.75));
+        // The screen menu has no arm to wait for.
+        let mut menu = app(true);
+        menu.world_mut().resource_mut::<PipBoy>().frame = Frame::Screen;
+        assert_eq!(flat_after_a_frame(&mut menu), 1);
     }
 
     #[test]

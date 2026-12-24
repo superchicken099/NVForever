@@ -217,7 +217,8 @@ fn mouse_label(m: MouseButton) -> String {
 /// The mouse strings are `&sMouseLeftButton;`, `&sMouseRightButton;` (the VATS help) and
 /// `&sDeviceMouse;` ("Look around"); their words in the executable are not known
 /// [hypothesis: "Left Mouse", "Right Mouse", "Mouse"]. The gamepad strings (`&sXB…;`)
-/// are in the gamepad copies of the messages, which are not shown.
+/// are in the gamepad copies of the messages, which are shown in a headset only, by the VR
+/// controls' names (`crate::headset_texts::gamepad_control`).
 pub fn expand_keys(text: &str, bindings: &Bindings) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -266,7 +267,7 @@ pub fn expand_keys(text: &str, bindings: &Bindings) -> String {
             }
             (None, Some(key), _) if !key.is_empty() => out.push_str(key),
             (None, _, Some(m)) => out.push_str(m),
-            _ => out.push_str(&tail[..=end]),
+            _ => out.push_str(crate::headset_texts::gamepad_control(name).unwrap_or(&tail[..=end])),
         }
         rest = &tail[end + 1..];
     }

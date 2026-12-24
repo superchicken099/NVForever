@@ -707,6 +707,9 @@ pub struct StatusShown {
     pub hardcore: bool,
     pub no_effects: bool,
     pub switch_limbs: String,
+    /// The limb switch's key where code shows its tile ([`PageWords::switch_limbs_key`]) and
+    /// whether this page has it.
+    pub switch_limbs_key: Option<(String, bool)>,
 }
 
 /// A hint's line.
@@ -756,6 +759,7 @@ impl StatusShown {
             hardcore: snap.hardcore,
             no_effects: at.status == 2 && snap.effects.is_empty(),
             switch_limbs: snap.switch_limbs.clone(),
+            switch_limbs_key: words.switch_limbs_key.clone().map(|key| (key, at.status == 0 && !snap.switch_limbs.is_empty())),
         }
     }
 }
@@ -982,6 +986,10 @@ fn write_status(ui: &mut Ui, menu: TileId, st: &StatusPaths, s: &StatusShown, su
         } else if ui.tile(words).get("string").is_none_or(|v| v.text().is_empty()) {
             ui.write_changed(words, "string", Value::Str(" ".to_string()));
         }
+    }
+    if let (Some(button), Some((key, shown))) = (st.healing, &s.switch_limbs_key) {
+        ui.write_changed(button, "visible", flag(*shown));
+        ui.write_changed(button, "_PCButtonText", Value::Str(key.clone()));
     }
 }
 
@@ -1478,6 +1486,9 @@ pub struct PageWords {
     pub switch_general: String,
     /// The hints' keys ([`HINT_SETTINGS`]).
     pub hint_keys: [String; 4],
+    /// The limb switch's key in a headset. The file shows that tile for a controller only, and is
+    /// not told of a headset's (`super::pad_pictures`); `None` leaves the tile to the file.
+    pub switch_limbs_key: Option<String>,
     /// The word before the level under the Vault Boy ([`LEVEL_WORD`]).
     pub level_word: String,
 }
@@ -2031,6 +2042,7 @@ fn pass(p: &mut StatsPage<'_>, late: bool) -> Option<Result<TileId, String>> {
         let rad = p.view.as_deref().is_some_and(|v| v.status == 1);
         let at = crate::pad::MenuAt { code: Some(fnv_game::game::menus::STATS), tab: if rad { crate::pad::STATS_RAD } else { 0 } };
         words.hint_keys = std::array::from_fn(|i| crate::pad::game_hint(&setting(HINT_SETTINGS[i]), &[stats::HINT_KEY_CODES[i]], at));
+        words.switch_limbs_key = crate::pad::headset_names().map(|_| crate::pad::hint(&[KeyCode::KeyX], at));
         words.level_word = setting(LEVEL_WORD);
     }
     if p.tiles.words != words {
@@ -3592,6 +3604,20 @@ mod tests {
         run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
         let words = status_paths(&ui).healing_text.unwrap();
         assert_eq!((text(&ui, words, "string"), num(&ui, words, "height")), (" ".to_string(), 30.0));
+    }
+
+    /// In a headset the file does not know of a controller, and code shows the limb switch.
+    #[test]
+    fn a_headset_shows_the_limb_switch_on_cnd_alone() {
+        let (mut ui, mut v, mut t) = (tree(), view(), status_tiles());
+        let snap = Snapshot { switch_limbs: "nvf switch".into(), ..status_snap() };
+        t.words.switch_limbs_key = Some("[X]".to_string());
+        for (status, shown) in [(0, 1.0), (1, 0.0), (0, 1.0)] {
+            v.status = status;
+            run_tab(&mut ui, &snap, &mut v, STATUS_TAB, &mut t).unwrap();
+            let button = status_paths(&ui).healing.unwrap();
+            assert_eq!((num(&ui, button, "visible"), text(&ui, button, "_PCButtonText")), (shown, "[X]".to_string()), "page {status}");
+        }
     }
 
     #[test]

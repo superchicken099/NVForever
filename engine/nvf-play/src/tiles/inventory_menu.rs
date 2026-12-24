@@ -437,6 +437,18 @@ const CONTROLLER_HINTS: &str = "_NVFInventoryControllerHints";
 const HINT_INSET: &str = "_NVFInventoryHintInset";
 /// The PlayStation shoulder glyphs are wider than the stock Xbox hint space.
 const PLAYSTATION_HINT_INSET: f64 = 28.0;
+/// In a headset the grips' names, short as they are ([`hand_key`]), need more room still: the
+/// arm's lit screen ends about 49 past the heading (`crate::pipboy::frame::HINT_KEY_ROOM`), and
+/// "[Right Grip]" ran under the device's frame [observed: rig 2026-12-24].
+const HEADSET_HINT_INSET: f64 = 48.0;
+
+/// A hint's key as this narrow column names a headset's controls: "[R Grip]" for "[Right Grip]".
+fn hand_key(key: String) -> String {
+    if crate::pad::headset_names().is_none() {
+        return key;
+    }
+    key.replace("Right ", "R ").replace("Left ", "L ")
+}
 
 fn redirect_button_source(ui: &Ui, tile: TileId, ops: &mut [Op], from: (TileId, &str), to: &Arg) -> bool {
     let mut changed = false;
@@ -520,7 +532,11 @@ fn prepare_button_layout(ui: &mut Ui) {
 fn write_buttons(ui: &mut Ui, s: &Shown, file_repair_word: &mut Option<String>) {
     let equip_drop = s.hints.equip_drop.as_ref();
     put(ui, INVENTORY_MENU, CONTROLLER_HINTS, on(equip_drop.is_some()));
-    let inset = if s.hints.labels == crate::pad::Labels::PlayStation { PLAYSTATION_HINT_INSET } else { 0.0 };
+    let inset = match s.hints.labels {
+        _ if crate::pad::headset_names().is_some() => HEADSET_HINT_INSET,
+        crate::pad::Labels::PlayStation => PLAYSTATION_HINT_INSET,
+        _ => 0.0,
+    };
     put(ui, INVENTORY_MENU, HINT_INSET, Value::Num(inset));
     for (name, button) in BUTTONS {
         let path = button_path(name);
@@ -1061,10 +1077,10 @@ fn hints_of(game: &fnv_game::Game<'_>, selected: Option<&Row>, enter: bool, labe
     Hints {
         equip_drop: controller.then(|| items::equip_drop_hints(selected, enter)),
         labels,
-        repair: crate::pad::game_hint(&game_string(game, "sPCMenuHintR"), &[KeyCode::KeyR], at),
-        modify: crate::pad::game_hint(&game_string(game, "sPCMenuHintX"), &[KeyCode::KeyX], at),
+        repair: hand_key(crate::pad::game_hint(&game_string(game, "sPCMenuHintR"), &[KeyCode::KeyR], at)),
+        modify: hand_key(crate::pad::game_hint(&game_string(game, "sPCMenuHintX"), &[KeyCode::KeyX], at)),
         cancel: if controller { String::new() } else { game_string(game, "sPCMenuHintE") },
-        hotkey: if controller { items::hotkey_button() } else { String::new() },
+        hotkey: if controller { hand_key(items::hotkey_button()) } else { String::new() },
     }
 }
 
@@ -2372,6 +2388,16 @@ mod tests {
         tiles.written.checked.clear();
         run(&mut ui, None, &mut tiles).unwrap();
         assert_eq!(at(&ui, BUTTON_RECT, "x"), 500.0 - PLAYSTATION_HINT_INSET, "rechecking does not apply the inset twice");
+
+        crate::pad::set_headset_names(Some(true));
+        assert_eq!((hand_key("[Right Grip]".into()), hand_key("[X]".into())), ("[R Grip]".into(), "[X]".into()));
+        let mut hands = shown(1, 0);
+        hands.hints.equip_drop = Some([Hint::new("Unequip", "[A]".into(), false), Hint::new("Drop", "[X]".into(), true)]);
+        hands.hints.labels = crate::pad::Labels::Xbox;
+        run(&mut ui, Some(hands), &mut tiles).unwrap();
+        assert_eq!(at(&ui, BUTTON_RECT, "x"), 500.0 - HEADSET_HINT_INSET);
+        crate::pad::set_headset_names(None);
+        assert_eq!(hand_key("[Right Grip]".into()), "[Right Grip]");
 
         ui.set_trait(globals, super::super::HAS_CONTROLLER, on(true));
         run(&mut ui, Some(shown(1, 0)), &mut tiles).unwrap();

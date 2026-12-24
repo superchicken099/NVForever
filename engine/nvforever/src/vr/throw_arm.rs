@@ -220,6 +220,13 @@ pub struct ThrowArm {
     queued: Vec<(f32, String)>,
 }
 
+impl ThrowArm {
+    /// The left hand has the pin between its fingers or the lighter burning.
+    pub fn left_busy(&self) -> bool {
+        self.pin_held || self.lit
+    }
+}
+
 /// One frame of the arming (see the module's doc).
 #[allow(clippy::too_many_arguments)]
 pub fn arm_throw(

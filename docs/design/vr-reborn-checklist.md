@@ -88,7 +88,9 @@ vibration). A row with C alone has not been seen working.
 | Behaviour | Here | Checked |
 |---|---|---|
 | Opens at a look at the wrist, closes by looking away; its size and angle | vr/pipboy.rs | P, U |
+| Stays shut while the left hand brings ammunition, works the slide, arms a throw, grips or uses an item, and while the right hand is at the light | vr/pipboy.rs `wrist` | L (a magazine in the hand: shut; before and after it: open), C |
 | The finger on the glass: tap, slide, long press, maps; the light by the right grip | vr/pipboy_touch.rs | U, P |
+| Every page and tab whole and readable, on the arm and, sitting, on the panel; each action's button named | nvf_play `tiles/mod.rs` `pad_pictures`, `tiles/inventory_menu.rs` `hand_key` | P |
 
 ## HUD
 

@@ -225,6 +225,7 @@ pub fn wrist(
     play: Option<Res<State<nvf_play::PlayState>>>,
     paused: Option<Res<nvf_play::pause::Paused>>,
     (vats, wheel): (Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::weapon_wheel::HandWheel>>),
+    (reload, arm): (Res<super::magazine::VrReload>, Res<super::throw_arm::ThrowArm>),
     mut light: Option<ResMut<nvf_play::flashlight::Flashlight>>,
     time: Res<Time<Real>>,
     comfort: Res<super::comfort::VrComfort>,
@@ -247,7 +248,10 @@ pub fn wrist(
     // An aid item in the left hand is looked at, and its cap is near the wrist (Reborn's
     // `m_consumables->busy()`): neither the screen nor the light.
     let item = wheel.is_some_and(|w| w.in_hand.is_some());
-    let can_open = playing && !gripped && !w.right_at_wrist && !item;
+    // Nor is a left hand bringing a magazine or rounds, on the slide, or arming a throw (Reborn's
+    // two `leftHandBusy`): holding a magazine up to look at it opened the Pip-Boy over the reload.
+    let at_work = reload.manual.left_busy() || arm.left_busy();
+    let can_open = playing && !gripped && !w.right_at_wrist && !item && !at_work;
     let can_close = pip.open();
     let request = w.gaze.update(head, screen, pip_state, can_open, can_close, dt);
     // It grows while it opens and is open, and goes back once the player looks away and it

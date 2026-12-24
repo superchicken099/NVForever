@@ -82,7 +82,7 @@ Status:
 | vr_console_terminal, vr_console_screen, vr_terminal_*, vr_game_console | ported (2026-12-23; the world's terminals on their own glass 2026-12-24, vr/terminal_room.rs) | vr/console_terminal.rs, vr/console_keyboard.rs, nvf_play `terminal::console_page`: the console on the game's own terminal in the room, its keyboard folds out and types by the lasers; the panel with vr/console_keys.rs only where the models or the font are missing |
 | vr_caravan_pick, vr_caravan_reach, vr_caravan_values | ported (2026-12-23) | vr/caravan_table.rs: a table in the room with the challenger across it, the hand's fan, the cards picked and laid by the lasers, the challenger reaching to lay his, the values on the mat. [Corrected: until 2026-12-23 this row said native, "no table here to pick on"; that was a reason not to build one, not a fact about the game.] |
 | vr_live_casino, vr_live_casino_state | ported (2026-12-24) | vr/mod.rs `live_minigames`; the world stops in combat, under a message and under the console |
-| vr_tutorials, vr_texts | ported | nvf_play headset_texts.rs (the Grab tutorials added 2026-12-16); Reborn's ammunition page, mostly the game's words, keeps the game's text |
+| vr_tutorials, vr_texts | ported | nvf_play headset_texts.rs (the Grab tutorials added 2026-12-16); since 2026-12-24 the keyboard's help on V.A.T.S., lockpicking, ammunition and moving shows the gamepad's text with the VR controls' names |
 
 ## Playing
 
@@ -366,3 +366,34 @@ Several rows above said "ported" for modules whose behaviours were not all there
 - **The right hand on a launcher** had its fingers stretched past the grip: the launchers' aim clip
   keys the left hand's fingers only, and the idle's open hand showed, out of view on the flat
   screen. The fingers stay as the draw clip leaves them (player_body.rs `drawn_fingers_clip`).
+- **The Pip-Boy's menu flashed before the eyes** as the forearm was looked at: for the one frame
+  before the arm's screen has the picture, the big panel showed it. On the flat screen the arm's
+  raise covers that moment, and VR has no raise. The panel waits for the arm now (nvf_play
+  `pipboy.rs` `MODEL_WAIT`), also through a change of clothes, which builds the arm again. Six
+  flashes were caught in 42 openings before, none in 81 after.
+- **Grey shapes at the first look after a new build**: the arms were left out behind the loading
+  screen, as in a menu, so their shaders were built only when they were first seen, and the whole
+  Pip-Boy or its screen stood there as a plain grey shape for up to a quarter of a second. They
+  are drawn behind the loading screen now, which the headset does not show
+  (vr/free_hands.rs `away`), and the Pip-Boy's warm-up watches the eyes (pipboy_ready.rs).
+- **The names of the controls in the menus** (Reborn draws the game's own button pictures; ours are
+  words, "[Right Grip]" where the flat game says "[RB]", and some did not fit):
+  - The Pip-Boy's STATS and DATA pages, and its mod menu, named no button at all: with a controller
+    the menu files hide the words for a picture of an Xbox button. They are not told of a headset's
+    controllers now (nvf_play `tiles/mod.rs` `pad_pictures`): "Stimpak [A]", "Place Marker [X]".
+  - ITEMS' "[Right Grip]" and "[Left Grip]" ran under the device's frame, and on a chair, where the
+    Pip-Boy shows on the panel, were cut off at the picture's edge. They read "[R Grip]" and
+    "[L Grip]" there and stand further left (`tiles/inventory_menu.rs` `hand_key`,
+    `HEADSET_HINT_INSET`; `pipboy.rs` `flat_crop`).
+  - A container's and a merchant's "[Left Trigger]" and "[Right Trigger]" were struck through by
+    the lists' lines; the line is cut around them, as around a heading (`menu/look.rs`
+    `pick_hint_place`).
+- **Help that told a VR player to use the mouse** (`vrTutorialTextSource`): the pages on V.A.T.S.,
+  lockpicking, ammunition, healing limbs and moving kept the keyboard's text, "left-click on a
+  limb". They show the gamepad version's from the player's own data now, its buttons by the VR
+  controls' names; healing limbs has words of its own, as its gamepad page describes a limb mode
+  this Pip-Boy does not have (nvf_play `headset_texts.rs` `SOURCES`).
+- **The Pip-Boy opened over a reload** (`leftHandBusy`, both of them): a look at the left hand
+  while it brought a magazine or rounds, worked the slide, held a grenade's pin or a lit lighter
+  could count as a look at the wrist. It stays shut until the hand is done (vr/pipboy.rs `wrist`)
+  [observed: rig 2026-12-24, a 10mm pistol's magazine in the hand: open before, shut after].

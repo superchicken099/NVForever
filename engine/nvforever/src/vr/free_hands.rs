@@ -111,9 +111,12 @@ fn rotation(a: &Affine3A) -> Quat {
 
 /// Whether the arms and the weapon are left out this frame: the lasers point at a menu
 /// (`menu`), except where the hands are drawn in one (`shown`: the Pip-Boy, V.A.T.S., the
-/// Caravan table, the slot machine), or a script holds the player still.
-fn away(menu: bool, shown: bool, locks: Option<&nvf_play::control::ControlLocks>) -> bool {
-    if menu { !shown } else { !shown && locks.is_some_and(|l| l.movement && l.fighting) }
+/// Caravan table, the slot machine), or a script holds the player still. Never while the game
+/// loads (`loading`): the headset shows the loading panel alone then, and what is not drawn
+/// behind it has its shaders built only once it is seen. The Pip-Boy was a grey shape at the
+/// first look after a new build [observed: rig 2026-12-24, an empty shader store].
+fn away(menu: bool, loading: bool, shown: bool, locks: Option<&nvf_play::control::ControlLocks>) -> bool {
+    !loading && !shown && (menu || locks.is_some_and(|l| l.movement && l.fighting))
 }
 
 /// Before the arms are drawn: whether they are ([`away`]).
@@ -136,13 +139,14 @@ pub fn arms_away(
     if settle.update(weapon, hand, time.delta_secs()) && settle.away_time > 0.0 {
         info!("VR: the weapon just drawn was hidden for {:.2} s, while the game held the right hand up to {:.2} m from it", settle.away_time, settle.farthest);
     }
+    let loading = play.as_ref().is_some_and(|s| *s.get() == nvf_play::PlayState::Loading);
     let menu = play.is_some_and(|s| *s.get() != nvf_play::PlayState::Playing) || paused.is_some_and(|p| p.0);
     let shown = pip.is_some_and(|p| p.phase != nvf_play::pipboy::Phase::Down)
         || vats.is_some_and(|v| v.active())
         || table.stands()
         || seat.game() == Some(super::minigame_seat::Game::Slots);
-    let by_menu = away(menu, shown, locks.as_deref());
-    let hide = state.tracking && (by_menu || settle.away());
+    let by_menu = away(menu, loading, shown, locks.as_deref());
+    let hide = state.tracking && (by_menu || (settle.away() && !loading));
     if body.hands_away != hide {
         body.hands_away = hide;
         if by_menu && hide && *said != Some(menu) {
@@ -919,6 +923,17 @@ pub fn correct_hand(rot: Quat, at: Vec3, c: &Correction) -> (Quat, Vec3) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_arms_leave_a_menu_but_not_the_loading_screen() {
+        let still = nvf_play::control::ControlLocks { movement: true, fighting: true, ..Default::default() };
+        assert!(away(true, false, false, None), "the lasers work a menu");
+        assert!(!away(true, false, true, None), "the Pip-Boy is on the arm");
+        assert!(away(false, false, false, Some(&still)), "a script holds the player still");
+        assert!(!away(false, false, false, None));
+        // Loading counts as a menu too; the arms are drawn behind it, for their shaders.
+        assert!(!away(true, true, false, Some(&still)));
+    }
 
     #[test]
     fn meshes_of_the_upper_arms_alone_are_told_from_sleeves() {

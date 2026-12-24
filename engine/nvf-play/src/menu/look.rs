@@ -80,6 +80,21 @@ const FOOTER_Y: f32 = 480.0;
 const PICK_HINT_X: [f32; 2] = [15.0, 364.0];
 const PICK_HINT_Y: f32 = 440.0;
 const PICK_HINT: f32 = 85.0;
+/// In a headset: how far from the gap between the halves the hint's words stand, inside their
+/// half, the footer line cut around them as the heading's is around its title. "[Left Trigger]"
+/// (`crate::pad::headset_name`) is three times as long as "[LT]" and ran through the halves'
+/// lines; under them the item's figures begin [observed: rig 2026-12-24].
+const PICK_HINT_HEADSET_IN: f32 = 30.0;
+
+/// Where a half's hint `width` long stands, from the half's left end: its middle, and the part
+/// of the footer line left out for it (from, to), in a headset.
+fn pick_hint_place(side: Side, width: f32) -> (f32, Option<(f32, f32)>) {
+    if crate::pad::headset_names().is_none() {
+        return (PICK_HINT_X[side as usize] + PICK_HINT / 2.0, None);
+    }
+    let from = if side == Side::Player { HALF_W - PICK_HINT_HEADSET_IN - width } else { PICK_HINT_HEADSET_IN };
+    (from + width / 2.0, Some((from - vector_menu::LINE_GAP, from + width + vector_menu::LINE_GAP)))
+}
 /// The bottom bracket, 820 down the screen.
 const BRACKET_Y: f32 = 740.0;
 /// Accept / Take All and Exit: right-aligned at 1034 less the box's 10, 670 down the
@@ -607,12 +622,17 @@ pub fn backings(sharp: bool) -> [(f32, f32, f32, f32); 3] {
 /// `line_len`, [`sharp_heading`]), a [`STUB`] down at each end, and the footer, a bracket open
 /// above along [`FOOTER_Y`], one drawing so every corner is joined [design:
 /// "the transfer menu has disconnected lines"].
-pub fn half_frame(line_x: f32, line_len: f32) -> Drawing {
+/// The footer line is left out from `cut.0` to `cut.1` ([`pick_hint_place`]).
+pub fn half_frame(line_x: f32, line_len: f32, cut: Option<(f32, f32)>) -> Drawing {
     let mut d = Drawing::new(HALF_W, FOOTER_Y + LINE).hline(0.0, ARROW_X - vector_menu::LINE_GAP, 0.0).vline(0.0, 0.0, STUB);
     if line_len > 0.0 {
         d = d.hline(line_x, line_x + line_len, 0.0);
     }
-    d.vline_left(HALF_W, 0.0, STUB).bracket_up(0.0, HALF_W, FOOTER_Y + LINE)
+    let (d, foot) = (d.vline_left(HALF_W, 0.0, STUB), FOOTER_Y + LINE);
+    match cut {
+        None => d.bracket_up(0.0, HALF_W, foot),
+        Some((from, to)) => d.hline_up(0.0, from, foot).hline_up(to, HALF_W, foot).vline(0.0, foot - STUB, foot).vline_left(HALF_W, foot - STUB, foot),
+    }
 }
 
 /// The bottom bracket in vector, from its stubs' top: a line along the menu's width with a
@@ -663,9 +683,14 @@ fn half(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, side: Side) {
     } else {
         (left_arrow, title_x, right_arrow, (line_x, line_len), title_top, TOP - 10.0)
     };
+    let hint = pick_hint(m.mode, side, crate::pad::labels()).map(|h| {
+        let width = first_line(&c.kit.body.font, &h).width * c.kit.text_size;
+        (h, pick_hint_place(side, width))
+    });
+    let cut = hint.as_ref().and_then(|(_, (_, cut))| *cut);
     // The heading (Sharp: the whole frame, footer too, one drawing).
     if sharp {
-        c.vector(p, &half_frame(line_x, line_len).fill(0.0, 0.0, HALF_W, FOOTER_Y + LINE), x0, TOP, bright);
+        c.vector(p, &half_frame(line_x, line_len, cut).fill(0.0, 0.0, HALF_W, FOOTER_Y + LINE), x0, TOP, bright);
     } else {
         c.fade(p, x0, TOP, false, bright);
         c.line(p, x0, TOP, 25.0, THICK, bright);
@@ -702,12 +727,15 @@ fn half(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, side: Side) {
         c.fade(p, x0 + HALF_W - THICK, TOP, false, bright);
         // The footer.
         c.fade(p, x0, TOP + FOOTER_Y - CORNER, true, bright);
-        c.line(p, x0, TOP + FOOTER_Y, HALF_W, THICK, bright);
+        let (from, to) = cut.unwrap_or((HALF_W, HALF_W));
+        c.line(p, x0, TOP + FOOTER_Y, from, THICK, bright);
+        if to < HALF_W {
+            c.line(p, x0 + to, TOP + FOOTER_Y, HALF_W - to, THICK, bright);
+        }
         c.fade(p, x0 + HALF_W - THICK, TOP + FOOTER_Y - CORNER, true, bright);
     }
-    if let Some(hint) = pick_hint(m.mode, side, crate::pad::labels()) {
-        let x = x0 + PICK_HINT_X[side as usize] + PICK_HINT / 2.0;
-        c.text(p, false, &hint, x, TOP + PICK_HINT_Y + PICK_HINT / 2.0 - BODY_BASE, Align::Centre, bright);
+    if let Some((hint, (x, _))) = hint {
+        c.text(p, false, &hint, x0 + x, TOP + PICK_HINT_Y + PICK_HINT / 2.0 - BODY_BASE, Align::Centre, bright);
     }
     list(p, c, m, side, x0);
 }
@@ -1440,7 +1468,7 @@ mod tests {
             assert!(near(h.right - (h.text_x + r * scale), ARROW_GAP), "{h:?}");
             // The line's cut: LINE_GAP before the left arrow (the frame's first line) and after
             // the right one, the rest of the line to the half's end.
-            let frame = rects(&half_frame(h.line.0, h.line.1));
+            let frame = rects(&half_frame(h.line.0, h.line.1, None));
             assert!(near(h.left - frame[0][2], LINE_GAP) && near(h.line.0 - (h.right + ARROW.x), LINE_GAP), "{h:?}");
             assert!(near(frame[2][0], h.line.0) && near(frame[2][2], HALF_W), "{frame:?}");
             // The arrows' middle and the capitals' middle on the line's middle.
@@ -1477,6 +1505,19 @@ mod tests {
             assert_eq!(pick_hint(mode, Side::Player, Labels::Keys), None);
         }
         assert_eq!(pick_hint(Mode::Inventory, Side::Player, Labels::Xbox), None);
+        assert_eq!(pick_hint_place(Side::Player, 60.0), (406.5, None));
+        // A headset's longer words stand inside their half, the footer line cut around them.
+        crate::pad::set_headset_names(Some(true));
+        assert_eq!(pick_hint(Mode::Barter(FormId(0x104C0C)), Side::Player, Labels::Xbox).as_deref(), Some("[Left Trigger]"));
+        for side in [Side::Player, Side::Container] {
+            let (middle, cut) = pick_hint_place(side, 180.0);
+            let (from, to) = cut.expect("the line is cut");
+            assert!(from > 2.0 * LINE && to < HALF_W - 2.0 * LINE && middle - 90.0 > from && middle + 90.0 < to, "{side:?}: {from}..{to}");
+            let foot = |d: &Drawing| rects(d).into_iter().filter(|r| r[1] >= FOOTER_Y && r[3] - r[1] <= LINE + 0.01).collect::<Vec<_>>();
+            assert_eq!(foot(&half_frame(200.0, 264.0, cut)).iter().map(|r| (r[0], r[2])).collect::<Vec<_>>(), [(0.0, from), (to, HALF_W)]);
+            assert_eq!(foot(&half_frame(200.0, 264.0, None)).len(), 1);
+        }
+        crate::pad::set_headset_names(None);
     }
 
     #[test]
@@ -1523,7 +1564,7 @@ mod tests {
     #[test]
     fn a_halfs_frame_is_one_drawing_with_joined_corners() {
         let (_, _, _, (line_x, line_len)) = heading(80.0);
-        let d = half_frame(line_x, line_len);
+        let d = half_frame(line_x, line_len, None);
         let r = rects(&d);
         assert_eq!(r.len(), 7, "two heading lines, two stubs down, the footer and its two stubs");
         // Top left: the 25 before the title and the stub down start on the same corner.
@@ -1540,7 +1581,7 @@ mod tests {
         assert_eq!(r[6], [HALF_W - LINE, foot - STUB, HALF_W, foot]);
         assert_eq!(d.size, Vec2::new(HALF_W, foot));
         // A title too wide for the line after it: no line, the stub still there.
-        assert_eq!(rects(&half_frame(580.0, 0.0)).len(), 6);
+        assert_eq!(rects(&half_frame(580.0, 0.0, None)).len(), 6);
     }
 
     #[test]
