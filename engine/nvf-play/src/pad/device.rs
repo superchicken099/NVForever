@@ -433,7 +433,10 @@ pub(crate) fn read_keyboard(
 /// the choice, as a VR laser's own mouse presses: nvforever `vr/laser.rs`).
 pub fn automatic(world: &mut World) {
     let Some(b) = world.get_resource::<Bindings>() else { return };
-    let (current, enabled) = (b.device, b.automatic_input_switching);
+    // A headset's controllers work the controls all along (`Bindings::flat_device`): the
+    // laser's clicks and its keyboards' keys choose no device, so none is held back either.
+    let headset = b.flat_device.is_some();
+    let (current, enabled) = (b.device, b.automatic_input_switching && !headset);
     let listening = world.get_resource::<crate::pause::Listening>().is_some_and(|l| l.0.is_some());
     let mut held = world.remove_resource::<SwitchingInput>().unwrap_or_default();
     held.keys.clear(); held.mouse.clear(); held.buttons.clear(); held.analog.clear();
@@ -478,7 +481,7 @@ pub fn automatic(world: &mut World) {
     let selector_tweak = cfg!(target_os = "android")
         || world.contains_resource::<TouchDeviceSwitch>()
         || world.contains_resource::<PlatformInputGate>();
-    let tweak = selector_tweak && world.get_resource::<crate::tweaks::TweakSettings>().is_some_and(|t| t.toggle_device);
+    let tweak = selector_tweak && !headset && world.get_resource::<crate::tweaks::TweakSettings>().is_some_and(|t| t.toggle_device);
     let gate = world.get_resource::<PlatformInputGate>();
     let tweak_switch = tweak && !held.platform_blocked && gate.is_none_or(|g|!g.active) && match current {
         InputDevice::KeyboardMouse => pads.iter(world).any(|(e,g)|g.just_pressed(GamepadButton::South)

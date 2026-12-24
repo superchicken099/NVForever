@@ -10,8 +10,7 @@
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
-use bevy::camera::{CameraProjection, ImageRenderTarget, ManualTextureViewHandle, RenderTarget, SubCameraView};
-use bevy::math::Vec3A;
+use bevy::camera::{ImageRenderTarget, ManualTextureViewHandle, RenderTarget, SubCameraView};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::texture::{ManualTextureView, ManualTextureViews};
@@ -88,10 +87,32 @@ pub struct VrHudCamera;
 
 const HANDLE_BASE: u32 = 0x5652_0000;
 
+/// Images of the game's own behind the eyes' and the panel's views, while the runtime's are
+/// gone with a lost session (vr/mod.rs `recover`): the cameras go on drawing, into nothing
+/// anyone sees.
+pub fn stand_in_views(manual: &mut ManualTextureViews, device: &bevy::render::renderer::RenderDevice, eye: UVec2, panel: UVec2) {
+    let format = super::EYE_FORMAT.get().copied().unwrap_or(TextureFormat::Rgba8UnormSrgb);
+    for (handle, size) in [(HANDLE_BASE, eye), (HANDLE_BASE + 1, eye), (PANEL_HANDLE, panel)] {
+        let texture = device.wgpu_device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("VR stand-in"),
+            size: wgpu::Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = bevy::render::render_resource::TextureView::from(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        manual.insert(ManualTextureViewHandle(handle), ManualTextureView { texture_view: view, size, view_format: format });
+    }
+}
+
 pub fn spawn_eyes(commands: &mut Commands, shared: &XrShared, size: UVec2) {
     let handles = [HANDLE_BASE, HANDLE_BASE + 1];
     let (views, panel_view, isize) = {
-        let parts = shared.0.lock().unwrap();
+        let guard = shared.0.lock().unwrap();
+        let Some(parts) = guard.as_ref() else { return };
         (parts.eyes.iter().map(|e| e.views[0].clone()).collect::<Vec<_>>(), parts.panel.views[0].clone(), parts.panel.size)
     };
     let format = super::EYE_FORMAT.get().copied().unwrap_or(TextureFormat::Rgba8UnormSrgb);
@@ -182,71 +203,6 @@ pub fn eye_frustum(f: &xr::Fovf, main: &PerspectiveProjection, image: UVec2) -> 
     (projection, sub)
 }
 
-/// The runtime's field of view (radians, tangents asymmetric) as a Bevy projection, reversed-Z
-/// infinite-far like Bevy's perspective, with the world camera's near plane.
-#[derive(Clone, Copy, Debug)]
-pub struct EyeProjection {
-    pub fov: [f32; 4],
-    pub near: f32,
-    pub far: f32,
-}
-
-impl Default for EyeProjection {
-    fn default() -> Self {
-        let a = 0.8;
-        Self { fov: [-a, a, a, -a], near: 5.0, far: 1.0e6 }
-    }
-}
-
-impl EyeProjection {
-    fn tangents(&self) -> (f32, f32, f32, f32) {
-        let [l, r, u, d] = self.fov;
-        (l.tan(), r.tan(), u.tan(), d.tan())
-    }
-}
-
-impl CameraProjection for EyeProjection {
-    fn get_clip_from_view(&self) -> Mat4 {
-        // Reversed Z, infinite far (Bevy's `Mat4::perspective_infinite_reverse_rh` generalised to
-        // an off-centre frustum).
-        let (l, r, u, d) = self.tangents();
-        let (w, h) = (r - l, u - d);
-        let n = self.near;
-        Mat4::from_cols(
-            Vec4::new(2.0 / w, 0.0, 0.0, 0.0),
-            Vec4::new(0.0, 2.0 / h, 0.0, 0.0),
-            Vec4::new((r + l) / w, (u + d) / h, 0.0, -1.0),
-            Vec4::new(0.0, 0.0, n, 0.0),
-        )
-    }
-
-    fn get_clip_from_view_for_sub(&self, _sub_view: &SubCameraView) -> Mat4 {
-        self.get_clip_from_view()
-    }
-
-    fn update(&mut self, _width: f32, _height: f32) {}
-
-    fn far(&self) -> f32 {
-        self.far
-    }
-
-    fn get_frustum_corners(&self, z_near: f32, z_far: f32) -> [Vec3A; 8] {
-        let (l, r, u, d) = self.tangents();
-        let corner = |z: f32, x: f32, y: f32| Vec3A::new(x * z, y * z, -z);
-        let (n, f) = (z_near.abs(), z_far.abs());
-        [
-            corner(n, r, d),
-            corner(n, r, u),
-            corner(n, l, u),
-            corner(n, l, d),
-            corner(f, r, d),
-            corner(f, r, u),
-            corner(f, l, u),
-            corner(f, l, d),
-        ]
-    }
-}
-
 /// The game's eye: the player's own (`Player::eye`: the body's head, crouching, sitting and
 /// lying with its animations), wherever the game puts its camera besides: behind the player
 /// in third person, a scripted or mod's camera, the conversation's close-up. The view stays
@@ -259,20 +215,20 @@ impl CameraProjection for EyeProjection {
 /// under the head's own turn, so lying on the back looks at the ceiling, eased in and out
 /// over a quarter of a second (Reborn's `VrBodyView`: "Its tilt is kept then").
 ///
-/// The character creator's portrait (the face's close-up) is seen from the game's portrait
-/// camera, level, the head standing there as it was when the portrait came (`scene_eye`)
-/// [design: Reborn draws the Reflectron on the menu panel].
+/// The character creator's portrait (the face's close-up) is on the Reflectron's glass, in the
+/// room before the player (vr/reflectron_room.rs); without its model the eyes stand at the
+/// game's portrait camera, level, the head there as it was when the portrait came (`scene_eye`).
 #[allow(clippy::type_complexity)]
 fn take_game_eye(
     mut state: ResMut<VrState>,
     cams: Query<&Transform, (With<FlyCam>, With<Camera3d>, Without<VrEye>)>,
     player: Option<Res<nvf_play::player::Player>>,
-    (control, driven, time): (Option<Res<nvf_play::control::PlayerControl>>, Option<Res<nvf_play::player::ViewDriven>>, Res<Time<Real>>),
-    mut told: Local<(bool, bool)>,
+    (control, driven, time, on_seat): (Option<Res<nvf_play::control::PlayerControl>>, Option<Res<nvf_play::player::ViewDriven>>, Res<Time<Real>>, Option<Res<nvf_play::furniture::PlayerSeat>>),
+    (mut told, mut ease): (Local<(bool, bool)>, Local<EyeEase>),
 ) {
     let Ok(t) = cams.single() else { return };
     let game_moved = state.written_translation != Some(t.translation);
-    let portrait = control.as_ref().is_some_and(|c| c.portrait.is_some());
+    let portrait = control.as_ref().is_some_and(|c| c.portrait.is_some()) && !super::reflectron_room::stands();
     if portrait {
         if game_moved {
             let head = state.portrait.map_or(state.head, |(_, h)| h);
@@ -288,10 +244,21 @@ fn take_game_eye(
     match player.as_deref() {
         Some(p) if !portrait => {
             state.game_eye = nvf_play::space::to_bevy(p.eye());
-            if game_moved && !told.0 && (t.translation - state.game_eye).length() > 30.0 {
+            if let Some(seat) = state.seat {
+                (state.game_eye.x, state.game_eye.z) = (seat.x, seat.y);
+                if let Some(y) = state.seat_eye {
+                    state.game_eye.y = y;
+                }
+            }
+            if let Some(behind) = state.behind {
+                state.game_eye = behind;
+            }
+            if game_moved && !told.0 && state.seat.is_none() && (t.translation - state.game_eye).length() > 30.0 {
                 told.0 = true;
                 info!("VR: the game's camera left the player's head ({:.0} units away): the view stays in the head", (t.translation - state.game_eye).length());
             }
+            let on_body = on_seat.is_some_and(|s| s.hold.is_some());
+            state.game_eye = ease.update(state.game_eye, on_body, time.delta_secs());
         }
         _ => {
             if game_moved {
@@ -313,11 +280,46 @@ fn take_game_eye(
     state.tilt = state.tilt.slerp(want, k).normalize();
 }
 
+/// The eye's way between the standing player and the body on furniture: it goes on from where
+/// it was and is at the new place within a fraction of a second; far apart (a load), it is
+/// simply there [observed: the user's FNVVR fork, vr_game_space.cpp `VrCameraBlend`, its
+/// constants].
+#[derive(Default)]
+struct EyeEase {
+    on_body: bool,
+    last: Option<Vec3>,
+    left: Vec3,
+}
+
+impl EyeEase {
+    const SOFTNESS: f32 = 0.15;
+    /// Game units, about three metres.
+    const FAR: f32 = 200.0;
+
+    fn update(&mut self, eye: Vec3, on_body: bool, dt: f32) -> Vec3 {
+        if let (true, Some(last)) = (self.on_body != on_body, self.last) {
+            self.left = last - eye;
+            if self.left.length() > Self::FAR {
+                self.left = Vec3::ZERO;
+            }
+        }
+        self.on_body = on_body;
+        self.left *= (-dt / Self::SOFTNESS).exp();
+        if self.left.length() < 1e-2 {
+            self.left = Vec3::ZERO;
+        }
+        let eye = eye + self.left;
+        self.last = Some(eye);
+        eye
+    }
+}
+
 /// The world camera at the head: the game's eye (raised, vr/body.rs) plus the headset's offset
 /// from the centre, the headset's rotation on the stage's yaw.
 fn place_head(mut state: ResMut<VrState>, body: Res<super::body::VrBody>, mut cams: Query<&mut Transform, (With<FlyCam>, With<Camera3d>, Without<VrEye>)>) {
     let Ok(mut t) = cams.single_mut() else { return };
-    state.raise = body.camera.raise;
+    // The game's sneak drop is undone, but not over a seat's own height.
+    state.raise = if state.seat_eye.is_some() { 0.0 } else { body.camera.raise };
     if !state.tracking {
         return;
     }
@@ -332,12 +334,13 @@ fn place_head(mut state: ResMut<VrState>, body: Res<super::body::VrBody>, mut ca
 
 /// A mini-game's scene the eyes stand in (FNVVR Reborn's mini-games in the room [observed:
 /// the user's FNVVR fork, README "Mini-games in the room"; vr_minigame_space.h
-/// `vrSceneSpaceAroundHead`]): the lock, Caravan's table, the slot machine, the vigor tester
+/// `vrSceneSpaceAroundHead`]): the lock, the slot machine, the vigor tester
 /// and the other scenes drawn by a 3D camera of their own on their own render layers. The
 /// head as it was when the scene opened is put on the scene's camera, level, at the world's
 /// scale; the eyes then draw the scene's layers alone (the scene's own lights, its clear
 /// colour) and the scene's camera draws nothing, so the panel keeps only the menu's text
-/// over the scene. The casino tables at a table of the world are seen by the game's own
+/// over the scene. Caravan's table stands in the world itself (vr/caravan_table.rs). The casino
+/// tables at a table of the world are seen by the game's own
 /// camera, which the head already stands at.
 #[derive(Resource, Default)]
 pub struct SceneView {
@@ -428,7 +431,9 @@ fn sync_eyes(world: &mut World) {
         } else if menu {
             RenderLayers::from_layers(&[HUD_LAYER, EYE_LAYERS[i]])
         } else {
-            world.get::<RenderLayers>(eye).cloned().unwrap_or_default().with(HUD_LAYER).with(EYE_LAYERS[i])
+            let own = world.get::<RenderLayers>(eye).cloned().unwrap_or_default().with(HUD_LAYER).with(EYE_LAYERS[i]);
+            // The body the Reflectron shows stands where the eyes are.
+            if world.get_resource::<super::reflectron_room::Reflectron>().is_some_and(|r| r.up()) { own.without(crate::sky::BODY_LAYER) } else { own }
         };
         world.entity_mut(eye).insert(layers);
         if menu || scene.is_some() {
@@ -623,17 +628,17 @@ impl HdrHint for Camera {
 
 /// The interface panel: as wide and as far in front of the head as the VR tab says (1.3 m at
 /// 1.6 m at first, vr/comfort.rs), following its yaw and pitch (not its roll), handed to the
-/// runtime with the frame (render.rs `end_frame`).
-/// The panel in front of the head, and the quads that show its image: all of it in a menu
-/// or while the console is open (its keyboard is above it, console_keys.rs); while playing
-/// with the HUD on the hand, its parts on the hand and the rest in front (hand_hud.rs).
+/// runtime with the frame (render.rs `end_frame`); and the quads that show its image: all of
+/// it in a menu or while the console is open (its keyboard is above it, console_keys.rs);
+/// while playing with the HUD on the hand, its parts on the hand and the rest in front
+/// (hand_hud.rs).
 #[allow(clippy::too_many_arguments)]
 fn place_panel(
     state: Res<VrState>,
     panel: Option<Res<InterfacePanel>>,
     comfort: Res<super::comfort::VrComfort>,
     mut info: ResMut<super::XrFrameInfo>,
-    (vr, places, mut hud, hands, mut head_meters, aim_point, forced): (Res<super::input::VrInput>, Option<Res<nvf_play::hud::HudPlaces>>, ResMut<super::hand_hud::HandHud>, Res<super::hands::VrHands>, Option<ResMut<nvf_play::hud::HeadHudMeters>>, Res<super::input::VrAimPoint>, Option<ResMut<nvf_play::reticle::CrosshairOverride>>),
+    (vr, places, mut hud, hands, aim_point, forced, mut sight): (Res<super::input::VrInput>, Option<Res<nvf_play::hud::HudPlaces>>, ResMut<super::hand_hud::HandHud>, Res<super::hands::VrHands>, Res<super::input::VrAimPoint>, Option<ResMut<nvf_play::reticle::CrosshairOverride>>, ResMut<nvf_play::panel_sight::PanelSight>),
     (play, paused, vats, pip, console): (
         Option<Res<State<nvf_play::PlayState>>>,
         Option<Res<nvf_play::pause::Paused>>,
@@ -642,18 +647,33 @@ fn place_panel(
         Option<Res<nvf_play::console::Console>>,
     ),
     time: Res<Time<Real>>,
-    (script, face, mut placed, target_point, laser): (Option<Res<nvf_play::script::ScriptState>>, Option<Res<nvf_play::dialogue_look::SpeakerFace>>, Local<PlacedPanel>, Option<Res<nvf_play::activate::TargetPoint>>, Res<super::laser::VrLaser>),
+    film: Option<Res<nvf_play::intro::Intro>>,
+    (script, face, mut placed, target_point, picked, laser, terminal, table): (Option<Res<nvf_play::script::ScriptState>>, Option<Res<nvf_play::dialogue_look::SpeakerFace>>, Local<PlacedPanel>, Option<Res<nvf_play::activate::TargetPoint>>, Option<Res<nvf_play::activate::TargetHand>>, Res<super::laser::VrLaser>, Res<super::console_terminal::ConsoleTerminal>, (Res<super::caravan_table::RoomTable>, Res<super::minigame_seat::MinigameSeat>)),
+    (reflectron, anchors, message): (Res<super::reflectron_room::Reflectron>, Query<(&super::room_scene::RoomScene, &super::room_scene::RoomAnchor)>, Option<Res<nvf_play::message_menu::MessagePanel>>),
 ) {
     // Behind a loading screen the frame holds the panel alone (render.rs `XrFrameInfo::world_hidden`).
-    let loading = play.as_ref().is_some_and(|s| *s.get() == nvf_play::PlayState::Loading);
+    // A film too: flat it covers everything (nvf_play intro.rs), and nothing of the game goes
+    // on behind it; here the world stood glaring white around the panel [observed: rig
+    // 2026-12-24, the opening film].
+    let loading = play.as_ref().is_some_and(|s| *s.get() == nvf_play::PlayState::Loading) || film.is_some_and(|f| f.holds_game());
     if info.world_hidden != loading {
         info.world_hidden = loading;
-        info!("VR: {}", if loading { "loading: the panel alone, on black" } else { "loaded: the world is shown again" });
+        info!("VR: {}", if loading { "loading or a film: the panel alone, on black" } else { "loaded: the world is shown again" });
     }
     let Some(panel) = panel else { return };
     info.quads.clear();
     if !state.tracking {
         info.panel = None;
+        return;
+    }
+    // The console on its terminal in the room (console_terminal.rs): no panel, its lasers alone.
+    if terminal.shows() && !loading {
+        info.panel = None;
+        placed.at = None;
+        for (origin, dir, hit) in terminal.beams.into_iter().flatten() {
+            info.quads.extend(super::laser::quads(origin, dir, hit, state.head.translation, terminal.plate));
+        }
+        info.laser_color = laser_color();
         return;
     }
     let playing = play.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing)
@@ -681,16 +701,19 @@ fn place_panel(
         // A panel left out of view comes to the head: the headset was lying on a desk, or
         // the player sat elsewhere, when the menu appeared [owner 2026-12-21: "i cannot see
         // the main menu in VR"]. Not a conversation's, which belongs to its speaker.
-        let lost = speaker.is_none() && placed.at.is_some_and(|(p, _)| out_of_view(&state.head, Vec3::new(p.position.x, p.position.y, p.position.z), placed.head));
+        let at_table = table.0.stands() || table.1.at_table();
+        let lost = speaker.is_none() && !at_table && placed.at.is_some_and(|(p, _)| out_of_view(&state.head, Vec3::new(p.position.x, p.position.y, p.position.z), placed.head));
         placed.lost_for = if lost { placed.lost_for + time.delta_secs() } else { 0.0 };
         let fetch = placed.lost_for >= LOST_SECONDS;
         if fetch {
             info!("VR: the menu's panel was out of view: it comes to where you look now");
         }
-        if placed.at.is_none() || placed.size != panel.size || placed.width != width || moved || fetch {
+        if placed.at.is_none() || placed.size != panel.size || placed.width != width || moved || fetch || placed.table != at_table {
             (placed.head, placed.lost_for) = (state.head.translation, 0.0);
+            placed.table = at_table;
             let level = level_head(&state.head);
             let pose = match face {
+                _ if at_table => over_table(&state.head, panel.size, comfort.panel_distance, width),
                 Some(f) => panel_pose_towards(&level, f, comfort.panel_distance, MAX_SPEAKER_PITCH),
                 None => level,
             };
@@ -707,13 +730,15 @@ fn place_panel(
         placed.width = width;
         placed.at.unwrap_or_else(|| panel_pose(&state.head, panel.size, comfort.panel_distance, width))
     };
+    // The character creator's list on the Reflectron's glass; a message box has the panel.
+    let plate = reflectron.plate(&anchors, panel.size).filter(|_| !playing && !message.is_some_and(|m| m.view.is_some()));
+    let posef = |t: &Transform| xr::Posef {
+        orientation: xr::Quaternionf { x: t.rotation.x, y: t.rotation.y, z: t.rotation.z, w: t.rotation.w },
+        position: xr::Vector3f { x: t.translation.x, y: t.translation.y, z: t.translation.z },
+    };
+    let pose_size = plate.map_or(pose_size, |((at, size), _)| (posef(&at), size));
     info.panel = Some(pose_size);
     let (pose, size) = pose_size;
-    if let Some(m) = head_meters.as_mut() {
-        if m.on != comfort.hand_hud {
-            m.on = comfort.hand_hud;
-        }
-    }
     if let Some(mut f) = forced {
         let want = (comfort.reticle == super::comfort::Reticle::Dot).then_some(nvf_play::reticle::CrosshairStyle::Dot);
         if f.0 != want {
@@ -727,7 +752,7 @@ fn place_panel(
                 .with_rotation(Quat::from_xyzw(pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w));
             let (left, right) = (vr.frame(0), vr.frame(1));
             let target = target_point.as_ref().and_then(|t| t.0).map(|p| state.to_stage(nvf_play::space::to_bevy(p)));
-            info.quads = super::hand_hud::quads(&mut hud, &places, (&head_panel, size), panel.size, [left.as_ref(), right.as_ref()], &state.head, (hands.wheel_at.map(|w| w.0), target), time.delta_secs());
+            info.quads = super::hand_hud::quads(&mut hud, &places, (&head_panel, size), panel.size, [left.as_ref(), right.as_ref()], &state.head, (hands.wheel_at.map(|w| w.0), target, picked.as_ref().and_then(|p| p.0)), time.delta_secs());
         }
         None => {
             hud.prompt_left = false;
@@ -736,23 +761,35 @@ fn place_panel(
                     .with_rotation(Quat::from_xyzw(pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w));
                 let square = super::hand_hud::crosshair_square(panel.size, places.as_ref().and_then(|p| p.prompt));
                 info.quads = super::hand_hud::without_crosshair((&head_panel, size), panel.size, square);
+            } else if let Some((_, (at, size, crop))) = plate {
+                info.quads.push(super::render::PanelQuad { pose: posef(&at), size, crop: Some(crop), solid: false });
             } else {
                 info.quads.push(super::render::PanelQuad { pose, size, crop: None, solid: false });
             }
         }
     }
+    // What the interface hangs on things in view (V.A.T.S.'s chances, a grenade's mark) goes
+    // where the eyes see them through the panel.
+    let there = state.to_world(&Transform { translation: Vec3::new(pose.position.x, pose.position.y, pose.position.z), rotation: Quat::from_xyzw(pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w), scale: Vec3::ONE });
+    let on_hand = split.is_some();
+    sight.0 = Some(nvf_play::panel_sight::Panel {
+        eye: state.to_world(&state.head).translation,
+        middle: there.translation,
+        facing: there.rotation,
+        size: size * super::UNITS_PER_METER,
+        moved: on_hand.then_some(hud.moved),
+        shown: if on_hand { hud.shown } else { 1.0 },
+    });
     // The menus' laser, over the panel as a layer of its own: a mesh in the eyes' picture lay
     // behind the panel's layer [owner 2026-12-22]. None on the Pip-Boy [owner 2026-12-22].
     if laser.beams != [None; 2] {
         let (at, _) = pose_size;
         let panel = Quat::from_xyzw(at.orientation.x, at.orientation.y, at.orientation.z, at.orientation.w);
-        for (origin, dir, hit) in laser.beams.into_iter().flatten() {
-            info.quads.extend(super::laser::quads(origin, dir, hit, state.head.translation, panel));
+        for (beam, lying) in laser.beams.into_iter().zip(laser.lying) {
+            let Some((origin, dir, hit)) = beam else { continue };
+            info.quads.extend(super::laser::quads(origin, dir, hit, state.head.translation, lying.unwrap_or(panel)));
         }
-        // The interface's colour, as the game's settings have it now.
-        let c = nvf_play::interface::amber(255.0).to_srgba();
-        let byte = |v: f32| (v * LASER_ALPHA * 255.0).round().clamp(0.0, 255.0) as u8;
-        info.laser_color = [byte(c.red), byte(c.green), byte(c.blue), byte(1.0)];
+        info.laser_color = laser_color();
     }
     // The crosshair, hung where the gun points (vr/hand_hud.rs).
     if let Some(at) = aim_point.0.filter(|_| playing && comfort.reticle != super::comfort::Reticle::Off) {
@@ -767,6 +804,13 @@ fn place_panel(
 
 /// How opaque the menus' laser is.
 const LASER_ALPHA: f32 = 0.85;
+
+/// The lasers' colour: the interface's, as the game's settings have it now.
+fn laser_color() -> [u8; 4] {
+    let c = nvf_play::interface::amber(255.0).to_srgba();
+    let byte = |v: f32| (v * LASER_ALPHA * 255.0).round().clamp(0.0, 255.0) as u8;
+    [byte(c.red), byte(c.green), byte(c.blue), byte(1.0)]
+}
 
 /// Steepest tilt of a conversation's panel towards the speaker's face (Reborn's
 /// `MaxSpeakerPanelPitch`, 45°).
@@ -793,6 +837,8 @@ pub struct PlacedPanel {
     /// Where the head was when it was placed, and how long it has been out of view.
     head: Vec3,
     lost_for: f32,
+    /// Placed over the Caravan table in the room.
+    table: bool,
     /// The conversation's speaker it was placed for, and whether towards their face.
     speaker: Option<u32>,
     towards: Option<()>,
@@ -820,6 +866,33 @@ fn panel_pose_towards(head: &Transform, target: Vec3, _distance: f32, max_pitch:
     let yaw = (-d.x).atan2(-d.z);
     let pitch = d.y.atan2(horizontal).clamp(-max_pitch, max_pitch);
     Transform { translation: head.translation, rotation: Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0), scale: Vec3::ONE }
+}
+
+/// The panel's lower edge over a table in the room is this far under the eyes (metres), and
+/// it is turned up to them by this much at most.
+const OVER_TABLE: f32 = 0.08;
+const MAX_TABLE_PITCH: f32 = 0.9;
+
+/// The head turned up to a panel `distance` ahead whose lower edge stands [`OVER_TABLE`] under
+/// the eyes: the words over the table, the cards under them.
+fn over_table(head: &Transform, size: UVec2, distance: f32, width: f32) -> Transform {
+    let half = 0.5 * width * size.y as f32 / size.x.max(1) as f32;
+    // distance * sin(p) - half * cos(p) = -OVER_TABLE
+    let (d, h) = (distance, half);
+    let pitch = ((-OVER_TABLE / d.hypot(h)).clamp(-1.0, 1.0).asin() + h.atan2(d)).clamp(0.0, MAX_TABLE_PITCH);
+    let level = level_head(head);
+    Transform { rotation: level.rotation * Quat::from_rotation_x(pitch), ..level }
+}
+
+#[cfg(test)]
+#[test]
+fn the_words_stand_over_the_caravan_table() {
+    let head = Transform::from_xyz(0.0, 1.6, 0.0).with_rotation(Quat::from_rotation_x(-0.6));
+    let size = UVec2::new(1600, 900);
+    let (pose, metres) = panel_pose(&over_table(&head, size, 2.0, 2.4), size, 2.0, 2.4);
+    let rot = Quat::from_xyzw(pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w);
+    let low = Vec3::new(pose.position.x, pose.position.y, pose.position.z) - rot * Vec3::Y * 0.5 * metres.y;
+    assert!((low.y - (1.6 - OVER_TABLE)).abs() < 0.01, "its lower edge just under the eyes, wherever they look: {low}");
 }
 
 /// The panel's pose (stage space, metres) and size (metres) for a head pose (stage space,
@@ -865,6 +938,22 @@ fn panel_order(order: isize) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_eye_goes_on_from_where_it_was_onto_a_seat() {
+        let mut e = EyeEase::default();
+        let (up, down) = (Vec3::new(0.0, 112.0, 0.0), Vec3::new(30.0, 70.0, 0.0));
+        assert_eq!(e.update(up, false, 0.011), up);
+        let first = e.update(down, true, 0.011);
+        assert!(first.distance(up) < 0.1 * up.distance(down), "{first}");
+        let mut at = first;
+        for _ in 0..200 {
+            at = e.update(down, true, 0.011);
+        }
+        assert_eq!(at, down);
+        // Standing still elsewhere after a load: there at once.
+        assert_eq!(e.update(Vec3::splat(900.0), false, 0.011), Vec3::splat(900.0));
+    }
 
     #[test]
     fn a_menu_left_behind_or_out_of_sight_is_lost() {

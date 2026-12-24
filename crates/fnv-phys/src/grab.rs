@@ -114,6 +114,14 @@ impl PhysWorld {
         }
     }
 
+    /// The centre of mass (game units) of the body a grab of `on` at `at` would hold: where a
+    /// thing pulled into a hand is held. Its origin may lie at its edge, as a bottle's does at
+    /// its foot.
+    pub fn grip_centre(&self, on: GripOn, at: [f32; 3]) -> Option<[f32; 3]> {
+        let (_, b) = self.grip_body(on, at)?;
+        Some(arr3(self.w.bodies.get(b)?.center_of_mass() / self.k))
+    }
+
     /// The mass (kg) of the body a grab of `on` at `at` would hold, `None` when there is
     /// nothing to hold (no dynamic body, no ragdoll). A ragdoll held at rest answers with
     /// its fixed bodies' stored mass.

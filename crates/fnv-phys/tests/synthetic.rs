@@ -2539,6 +2539,21 @@ fn the_landing_profile_needs_a_drop_above_the_step_height() {
 }
 
 #[test]
+fn a_body_is_gripped_by_its_centre_of_mass_not_its_origin() {
+    // A box standing on its origin, as a bottle's body does.
+    let points = (0..8).map(|i| [if i & 1 == 0 { -3.0 } else { 3.0 }, if i & 2 == 0 { -3.0 } else { 3.0 }, if i & 4 == 0 { 0.0 } else { 20.0 }]).collect();
+    let mut w = ground();
+    w.add_ref(&at(5, [60.0, 0.0, 0.5]), &[object(Shape::ConvexHull { points }, Motion::Dynamic)]);
+    for _ in 0..30 {
+        w.step();
+    }
+    let foot = w.ref_bodies(5)[0].translation;
+    let c = w.grip_centre(GripOn::Ref(5), foot).unwrap();
+    assert!((c[2] - foot[2] - 10.0).abs() < 0.5, "{c:?} over {foot:?}");
+    assert!(w.grip_centre(GripOn::Ref(6), foot).is_none());
+}
+
+#[test]
 fn a_held_box_follows_the_grip_target_and_falls_when_let_go() {
     let mut w = ground();
     w.add_ref(&at(5, [60.0, 0.0, 6.0]), &[object(boxed([6.0, 6.0, 6.0]), Motion::Dynamic)]);

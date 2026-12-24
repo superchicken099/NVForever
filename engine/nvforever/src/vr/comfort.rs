@@ -501,18 +501,58 @@ fn take_turning(w: &mut World, name: &str) -> bool {
     }
 }
 
-/// The turn (radians, to subtract from the stage's yaw) of the right stick's `x` this frame,
-/// and whether a snap is held (the stick must come back before the next one).
-pub fn turn(c: &VrComfort, x: f32, dt: f32, snapped: bool) -> (f32, bool) {
-    if c.smooth_turn {
-        // A dead zone, then the speed in proportion to the push beyond it.
-        let push = ((x.abs() - 0.2) / 0.8).clamp(0.0, 1.0) * x.signum();
-        return (c.smooth_speed.to_radians() * push * dt, false);
+/// A push of the stick past this turns by a snap [observed: the user's FNVVR fork,
+/// src/d3d9/vr/vr_turn_input.h, as the three below].
+const SNAP_PRESS: f32 = 0.7;
+/// The stick back under this makes the next snap ready.
+const SNAP_RELEASE: f32 = 0.3;
+/// The smooth turn's dead zone.
+const DEAD_ZONE: f32 = 0.15;
+/// A stick pushed in a menu turns nothing after it until it has been centred this long,
+/// seconds.
+const HELD_OVER_RELEASE: f32 = 0.1;
+
+/// The right stick's turning (Reborn's `VrTurnInput`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Turning {
+    /// A snap was made: the stick must come back before the next one.
+    snapped: bool,
+    /// The stick last served something else (a menu, the quick wheel): it turns nothing
+    /// until it has been centred for a moment.
+    held_over: bool,
+    centred: f32,
+}
+
+impl Turning {
+    /// While the stick serves something else.
+    pub fn reset(&mut self) {
+        *self = Turning { snapped: false, held_over: true, centred: 0.0 };
     }
-    if !snapped && x.abs() > 0.7 {
-        (c.snap_degrees.to_radians() * x.signum(), true)
-    } else {
-        (0.0, snapped && x.abs() >= 0.35)
+
+    /// The turn (radians, to subtract from the stage's yaw) of the stick's `x` this frame.
+    pub fn update(&mut self, c: &VrComfort, x: f32, dt: f32) -> f32 {
+        let centred = if c.smooth_turn { x.abs() <= DEAD_ZONE } else { x.abs() < SNAP_RELEASE };
+        if self.held_over {
+            self.centred = if centred { self.centred + dt } else { 0.0 };
+            if self.centred < HELD_OVER_RELEASE {
+                return 0.0;
+            }
+            self.held_over = false;
+        }
+        if c.smooth_turn {
+            // The speed in proportion to the push beyond the dead zone.
+            let push = ((x.abs() - DEAD_ZONE) / (1.0 - DEAD_ZONE)).clamp(0.0, 1.0) * x.signum();
+            self.snapped = false;
+            return c.smooth_speed.to_radians() * push * dt;
+        }
+        if centred {
+            self.snapped = false;
+        }
+        if self.snapped || x.abs() <= SNAP_PRESS {
+            return 0.0;
+        }
+        self.snapped = true;
+        c.snap_degrees.to_radians() * x.signum()
     }
 }
 
@@ -535,19 +575,39 @@ mod tests {
     #[test]
     fn snap_turns_once_a_push_and_smooth_turns_with_the_push() {
         let mut c = VrComfort::default();
-        let (d, held) = turn(&c, 1.0, 0.01, false);
-        assert!((d - 30f32.to_radians()).abs() < 1e-6 && held);
+        let mut t = Turning::default();
+        assert!((t.update(&c, 1.0, 0.01) - 30f32.to_radians()).abs() < 1e-6);
         // Held: no second step until the stick comes back.
-        assert_eq!(turn(&c, 1.0, 0.01, true), (0.0, true));
-        assert_eq!(turn(&c, 0.1, 0.01, true), (0.0, false));
-        let (d, _) = turn(&c, -0.9, 0.01, false);
-        assert!((d + 30f32.to_radians()).abs() < 1e-6);
+        assert_eq!(t.update(&c, 1.0, 0.01), 0.0);
+        assert_eq!(t.update(&c, 0.5, 0.01), 0.0);
+        assert_eq!(t.update(&c, 1.0, 0.01), 0.0, "not back far enough");
+        assert_eq!(t.update(&c, 0.1, 0.01), 0.0);
+        assert!((t.update(&c, -0.9, 0.01) + 30f32.to_radians()).abs() < 1e-6);
         c.smooth_turn = true;
         c.smooth_speed = 90.0;
-        let (d, held) = turn(&c, 1.0, 0.5, false);
-        assert!((d - 45f32.to_radians()).abs() < 1e-5 && !held);
-        assert_eq!(turn(&c, 0.15, 0.5, false).0, 0.0);
-        assert!(turn(&c, -0.6, 0.5, false).0 < 0.0);
+        assert!((t.update(&c, 1.0, 0.5) - 45f32.to_radians()).abs() < 1e-5);
+        assert_eq!(t.update(&c, 0.15, 0.5), 0.0);
+        assert!(t.update(&c, -0.6, 0.5) < 0.0);
+    }
+
+    #[test]
+    fn a_stick_pushed_in_a_menu_turns_nothing_until_it_was_let_go() {
+        let mut c = VrComfort::default();
+        for smooth in [false, true] {
+            c.smooth_turn = smooth;
+            let mut t = Turning::default();
+            t.reset();
+            for _ in 0..50 {
+                assert_eq!(t.update(&c, 1.0, 0.02), 0.0, "still pushed from the menu");
+            }
+            // Flicking through the middle is not letting go.
+            assert_eq!(t.update(&c, 0.0, 0.02), 0.0);
+            assert_eq!(t.update(&c, 1.0, 0.02), 0.0);
+            for _ in 0..6 {
+                assert_eq!(t.update(&c, 0.0, 0.02), 0.0);
+            }
+            assert!(t.update(&c, 1.0, 0.02) > 0.0);
+        }
     }
 
     #[test]

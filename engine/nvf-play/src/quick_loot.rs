@@ -950,7 +950,7 @@ pub struct QuickLootPlugin;
 // ---- drawing ----------------------------------------------------------------------------
 
 #[derive(Component)]
-struct Root;
+pub(crate) struct Root;
 
 #[derive(Component)]
 struct Panel;

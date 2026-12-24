@@ -2186,6 +2186,7 @@ fn step(
             // A code mod's root motion on the ground (Code Mods 0.4 `movement-control`,
             // docs/design/code-mods-0.4-animation.md §6.3) replaces the keys' speed.
             let [x, y] = root_motion.as_deref().and_then(|r| r.player).filter(|_| c.grounded).unwrap_or([x, y]);
+            let [x, y] = crate::codemod_p4a::braked([x, y], root_motion.as_deref().and_then(|r| r.player_brake));
             // An attack's clip carries the player (`Lunge`).
             if lunge.carrying && lunge.from.is_none() {
                 lunge.from = Some(c.feet);

@@ -1870,6 +1870,9 @@ struct Motion {
     /// (`crate::weapon_models`) draws the weapon again.
     weapon_models: [Option<String>; 2],
     prefix: &'static str,
+    /// The weapon's animation type is Thrown (a spear, a knife), not Grenade Throw: both
+    /// move as "1gt".
+    thrown: bool,
     /// The weapon's DNAM Hand Grip ([`Frame::grip`]).
     grip: Option<u8>,
     hands: WeaponHands,
@@ -1901,6 +1904,8 @@ struct Motion {
     seat_settled: bool,
     /// The same: the way the body faced last frame, to turn the view with it.
     seat_facing: Option<f32>,
+    /// On furniture in a headset: the body's turn the view follows ([`headset_seat_heading`]).
+    seat_turn: Option<SeatTurn>,
     /// Lying on a bed in first person: where the view looks in the body's own frame.
     lying: Option<LyingView>,
     /// Getting on or off a bed in first person: the eye was pulled clear of the bed last
@@ -2008,6 +2013,7 @@ impl Default for Motion {
             weapon_mods: 0,
             weapon_models: [None, None],
             prefix: UNARMED,
+            thrown: false,
             grip: None,
             hands: WeaponHands::default(),
             events: Vec::new(),
@@ -2026,6 +2032,7 @@ impl Default for Motion {
             log_elapsed: 0.0,
             seat_settled: false,
             seat_facing: None,
+            seat_turn: None,
             lying: None,
             bed_eye_pulled: false,
             attacks_seen: 0,
@@ -2069,6 +2076,21 @@ impl Default for Motion {
     }
 }
 
+/// How a thrown weapon lies in the right hand as its throw lets go of it
+/// ([`PlayerBody::thrown_grip`]).
+#[derive(Debug, Clone)]
+pub struct ThrownGrip {
+    /// The weapon's node in the hand bone's frame.
+    pub in_hand: Affine3A,
+    /// How far that, or a part of the weapon the clip moves, is turned in the hand from the
+    /// pose now, radians.
+    pub turn: f32,
+    /// When in the clip, seconds.
+    pub at: f32,
+    /// The parts of the weapon the clip moves, as they are then.
+    pub parts: Vec<(Entity, Transform)>,
+}
+
 /// The first-person rig as [`PlayerBody::first_person_held`] gives it.
 pub struct HeldRig {
     pub root: Entity,
@@ -2110,6 +2132,9 @@ pub struct PlayerBody {
     /// and arms came between it and the reels [observed 2026-11-11, test run]. The
     /// body still casts its shadow.
     pub out_of_view: bool,
+    /// The headset's first-person arms and weapon are not drawn now (vr/free_hands.rs: the
+    /// lasers point at a menu, or a script holds the player still).
+    pub hands_away: bool,
     /// What a conversation's close-up asks of the body this frame ([`TalkZoom`], set by
     /// [`sense_dialogue_zoom`]).
     talk: TalkZoom,
@@ -2194,7 +2219,6 @@ impl PlayerBody {
         }
     }
 
-    /// Whether the first-person rig is drawn (`pipboy_arm.rs`).
     /// VR (vr/input.rs `hold_weapon`): the first-person rig as posed this frame, while it has
     /// a weapon node: its root, the lens nodes above it, where [`pose_rig`] placed the root and
     /// the weapon node there (both game space).
@@ -2223,12 +2247,70 @@ impl PlayerBody {
         self.motion.attack_clip.clone()
     }
 
+    /// VR (vr/input.rs `hold_weapon`): how the attack clip's right hand holds a thrown weapon
+    /// as it lets go of it (its release key, else its hit key, else its end), every node on
+    /// the way to the root posed by its own track then (Reborn's `vrReadThrownGrip`).
+    #[cfg(windows)]
+    pub fn thrown_grip(&self) -> Option<ThrownGrip> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        let clip = self.motion.attack_clip.as_ref()?;
+        let a = &rig.animator;
+        let (hand, parent, weapon) = (*a.skel.by_name.get("Bip01 R Hand")?, rig.weapon_parent?, rig.weapon_node?);
+        let key = |name: &str| clip.text_keys.iter().find(|(_, k)| k.trim().eq_ignore_ascii_case(name)).map(|(t, _)| *t);
+        let at = key("release").or_else(|| key("hit")).unwrap_or(clip.stop);
+        let tracks: HashMap<String, &Arc<fnv_nif::anim::TransformTrack>> = clip.tracks.iter().map(|(n, t)| (n.to_ascii_lowercase(), t)).collect();
+        let posed = |name: &str, now: Transform| tracks.get(&name.to_ascii_lowercase()).map(|t| crate::vr::magazine::pose_at(t, at, now));
+        let names: HashMap<usize, &str> = a.skel.by_name.iter().map(|(n, &b)| (b, n.as_str())).collect();
+        let local = |b: usize| names.get(&b).and_then(|n| posed(n, a.locals[b])).unwrap_or(a.locals[b]);
+        let released = |bone: usize| {
+            let (mut m, mut cur) = (Affine3A::IDENTITY, Some(bone));
+            for _ in 0..256 {
+                let Some(b) = cur.filter(|&b| b > 0) else { break };
+                m = affine(local(b)) * m;
+                cur = a.skel.parents[b];
+            }
+            m
+        };
+        let in_hand = released(hand).inverse() * released(parent) * affine(local(weapon));
+        let now = a.model_space(hand).inverse() * a.model_space(parent) * affine(a.locals[weapon]);
+        let turn_of = |m: Affine3A| m.to_scale_rotation_translation().1;
+        let mut turn = turn_of(now).angle_between(turn_of(in_hand));
+        let mut parts = Vec::new();
+        for (k, x) in a.extra_nodes().iter().enumerate() {
+            let held = a.extra_local(k).unwrap_or(x.bind);
+            if let Some(p) = posed(&x.name, held) {
+                turn = turn.max((turn_of(now) * held.rotation).angle_between(turn_of(in_hand) * p.rotation));
+                parts.push((x.entity, p));
+            }
+        }
+        Some(ThrownGrip { in_hand, turn, at, parts })
+    }
+
+    /// The weapon held in the right hand as `grip`: its node's entity and its transform under
+    /// its parent as the arms are posed now, and the weapon's place (game space, as
+    /// [`HeldRig::weapon`]).
+    pub fn regripped(&self, grip: &ThrownGrip) -> Option<(Entity, Transform, Affine3A)> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        let a = &rig.animator;
+        let (hand, parent, weapon) = (*a.skel.by_name.get("Bip01 R Hand")?, rig.weapon_parent?, rig.weapon_node?);
+        let node = a.model_space(hand) * grip.in_hand;
+        let local = Transform::from_matrix(Mat4::from(a.model_space(parent).inverse() * node));
+        Some((*a.nodes.get(weapon)?, local, affine(rig.posed_root?) * node * affine(rig.weapon_root)))
+    }
+
     /// The equipped weapon's animation prefix, drawn or not ("h2h" with none; VR's holsters,
     /// vr/hands.rs).
     pub fn weapon_prefix(&self) -> &'static str {
         self.motion.prefix
     }
 
+    /// The equipped weapon is thrown as it is (a spear, a knife), not a grenade or a mine
+    /// (VR's vr/throw_arm.rs).
+    pub fn weapon_thrown(&self) -> bool {
+        self.motion.thrown
+    }
+
+    /// Whether the first-person rig is drawn (`pipboy_arm.rs`).
     pub fn first_person_drawn(&self) -> bool {
         self.body.as_ref().and_then(|b| b.first.as_ref()).is_some_and(|f| f.shown == Some(true))
     }
@@ -2243,14 +2325,6 @@ impl PlayerBody {
         let b = self.body.as_ref()?;
         let rig = if first_person { b.first.as_ref().unwrap_or(&b.third) } else { &b.third };
         rig.active_clip.as_ref().map(|(p, c)| (p.as_str(), c))
-    }
-
-    /// The first-person arms' bones `names`, in the arms' root's frame (the root entity's
-    /// space), as posed now: VR's Pip-Boy angle turns about the forearm (vr/pipboy.rs).
-    pub fn first_person_bones(&self, names: [&str; 2]) -> Option<[Vec3; 2]> {
-        let rig = self.body.as_ref()?.first.as_ref()?;
-        let at = |n: &str| rig.animator.skel.by_name.get(n).map(|&b| Vec3::from(rig.animator.model_space(b).translation));
-        Some([at(names[0])?, at(names[1])?])
     }
 
     /// The first-person arms' bone `name`'s entity (VR's finger curls, vr/fingers.rs).
@@ -2709,6 +2783,7 @@ impl Plugin for PlayerBodyPlugin {
             .add_message::<crate::anim_sounds::PlayerFootstep>()
             .add_systems(Update, (collect_blows, collect_footsteps).in_set(nvf_play::player::BodySet).before(drive_body))
             .init_resource::<crate::script_sequences::PlayerSequences>()
+            .init_resource::<HandFuse>()
             .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
             .add_systems(Update, toggle_iron_sights)
             .add_systems(PostUpdate, sync_dialogue_rig_visibility.before(VisibilitySystems::VisibilityPropagate))
@@ -3100,7 +3175,9 @@ fn ensure_body(
     m.weapon = weapon;
     m.weapon_mods = weapon_mods;
     m.weapon_models = drawn.map(|d| d.map(str::to_string));
-    m.prefix = w.and_then(|w| w.anim_type.as_deref()).and_then(AnimType::from_name).map_or(UNARMED, AnimType::prefix);
+    let anim_type = w.and_then(|w| w.anim_type.as_deref()).and_then(AnimType::from_name);
+    m.prefix = anim_type.map_or(UNARMED, AnimType::prefix);
+    m.thrown = anim_type == Some(AnimType::Thrown);
     m.grip = w.and_then(|w| w.grip);
     info!("player weapon: {}, animations {}", weapon.map_or("none (fists)".to_string(), |w| w.to_string()), m.prefix);
     if weapon.is_some() {
@@ -5241,9 +5318,21 @@ fn seated_heading(heading: f32, facing: f32, settled: &mut bool, dt: f32) -> (f3
 /// `heading`: the root's, turned by the bone's turn about the vertical since the bind
 /// pose (the clips of getting on furniture turn the body inside the rig).
 fn bone_heading(rig: &Rig, b: usize, heading: f32) -> f32 {
-    let a = &rig.animator;
-    let forward = a.model_space(b).matrix3 * a.skel.bind_world[b].matrix3.inverse() * Vec3A::Y;
+    let forward = bone_forward(rig, b);
     heading + forward.x.atan2(forward.y)
+}
+
+/// The way bone `b` faces in the rig, as the root faces +Y.
+fn bone_forward(rig: &Rig, b: usize) -> Vec3A {
+    let a = &rig.animator;
+    a.model_space(b).matrix3 * a.skel.bind_world[b].matrix3.inverse() * Vec3A::Y
+}
+
+/// [`bone_heading`], or none while the bone faces so far up or down that its heading says
+/// nothing (a body lying on its back).
+fn level_heading(rig: &Rig, b: usize, heading: f32) -> Option<f32> {
+    let forward = bone_forward(rig, b);
+    (forward.truncate().length() > 0.5).then(|| heading + forward.x.atan2(forward.y))
 }
 
 /// How bone `b` of the posed rig is turned in game space since the bind pose, the rig's
@@ -5482,7 +5571,7 @@ fn sync_dialogue_rig_visibility(body: Res<PlayerBody>, script: Option<Res<Script
     let Some([lens, _]) = body.body.as_ref().and_then(|b| b.first.as_ref()).and_then(|f| f.lens) else { return };
     let Ok(mut visible) = visibility.get_mut(lens) else { return };
     let talking = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.dialogue.is_some());
-    if visible.set_if_neq(if talking { Visibility::Hidden } else { Visibility::Inherited }) {
+    if visible.set_if_neq(if talking || body.hands_away { Visibility::Hidden } else { Visibility::Inherited }) {
         debug!("player body: dialogue {} first-person rig (weapon {:?})", if talking { "hides" } else { "releases" }, body.motion.hands.phase);
     }
 }
@@ -5583,6 +5672,43 @@ fn seated_view(heading: f32, pitch: f32, facing: f32, last: Option<f32>, settled
     };
     let (heading, within) = seated_heading(heading, facing, settled, dt);
     (heading, pitch.max(-NECK_DOWN), within)
+}
+
+/// How the view of a headset follows a body on furniture ([`headset_seat_heading`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SeatTurn {
+    /// The way the body faces, softened ([`SEAT_SOFTNESS`]).
+    facing: f32,
+    /// What the view still has to come round by.
+    left: f32,
+}
+
+/// In a headset the view on furniture turns with the body, this softly (seconds until about a
+/// third of a difference is left): the body's small movements are not turns [observed: the
+/// user's FNVVR fork, vr_body_view.cpp `BodySoftness`].
+const SEAT_SOFTNESS: f32 = 0.1;
+
+/// The view's heading on furniture in a headset, one frame: it takes the changes of the way
+/// the body faces and otherwise stays the wearer's, whose head turns as far as it likes and
+/// whose look up and down is their own [observed: the user's FNVVR fork, CHANGELOG "Sitting
+/// down": "the view turns with the body, wherever you stand in your room"; vr_game_space.h
+/// `VrViewHeading`]. `facing` is none while the body looks straight up (lying): nothing turns
+/// then. A view that starts further round than a neck turns ([`NECK_TURN`]; a chair used from
+/// behind) comes round to the body's front on the way down, instead of ending up before the
+/// chair's back [design; observed: rig 2026-12-24].
+fn headset_seat_heading(heading: f32, facing: Option<f32>, turn: &mut Option<SeatTurn>, dt: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let wrapped = |a: f32| (a + PI).rem_euclid(TAU) - PI;
+    let Some(facing) = facing else { return heading };
+    let t = turn.get_or_insert_with(|| {
+        let off = wrapped(heading - facing);
+        SeatTurn { facing, left: if off.abs() > NECK_TURN { off } else { 0.0 } }
+    });
+    let step = wrapped(facing - t.facing) * (1.0 - (-dt / SEAT_SOFTNESS).exp());
+    t.facing = (t.facing + step).rem_euclid(TAU);
+    let back = t.left.clamp(-NECK_RETURN_RATE * dt, NECK_RETURN_RATE * dt);
+    t.left -= back;
+    (heading + step - back).rem_euclid(TAU)
 }
 
 /// One frame of the view of a body on a bed ([`lying_view`]) for the player's heading and
@@ -5760,15 +5886,26 @@ fn apply_idle_view(player: &mut Player, idle_view: &mut Option<Quat>, view: Opti
     }
 }
 
-fn drive_weapon_emitters(state: Res<PlayerBody>, mut emitters: Query<&mut crate::particles::ModelEmitter>) {
+/// VR: the fuse of the dynamite in the first-person hand is the player's own to light
+/// (vr/throw_parts.rs), whatever the clips say: `None` for no such weapon, else out or
+/// sparking, so many a second.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq)]
+pub struct HandFuse(pub Option<Option<f32>>);
+
+fn drive_weapon_emitters(state: Res<PlayerBody>, fuse: Res<HandFuse>, mut emitters: Query<&mut crate::particles::ModelEmitter>) {
     let Some(body) = state.body.as_ref() else { return };
     let first_seen = body.first.as_ref().is_some_and(|f| f.shown == Some(true));
     let third_seen = body.third.seen.is_some_and(|s| s.body && s.weapon);
     for (rig, seen) in std::iter::once((&body.third, third_seen)).chain(body.first.as_ref().map(|f| (f, first_seen))) {
+        let by_hand = fuse.0.filter(|_| rig.view == View::First);
         let Some((holder, names)) = &rig.weapon_emitter else { continue };
         let Ok(mut em) = emitters.get_mut(*holder) else { continue };
         let mut on: HashMap<String, Option<f32>> = HashMap::new();
         for name in names.iter().filter(|_| seen) {
+            if let Some(lit) = by_hand {
+                on.extend(lit.map(|rate| (name.clone(), Some(rate))));
+                continue;
+            }
             if rig.animator.visible(name) == Some(false) {
                 continue;
             }
@@ -6008,7 +6145,20 @@ fn drive_body(
         let pelvis = body.third.animator.skel.by_name.get("Bip01 Pelvis").copied();
         // A body on a bed: the frame it lies in is its pelvis's.
         let lying = o.lying.then(|| pelvis.map_or(root.rotation, |b| bone_turn(&body.third, b, o.heading)));
-        let own_body = if let (Some(frame), false) = (lying, third_view) {
+        let own_body = if headset.is_some() && !third_view {
+            // In a headset the body is always seen on furniture, all but its head, and the
+            // eyes are its head's; the view turns with it and is the wearer's besides, level
+            // ([`headset_seat_heading`]).
+            m.seat_settled = false;
+            m.seat_facing = None;
+            m.lying = None;
+            let facing = pelvis.and_then(|b| level_heading(&body.third, b, o.heading));
+            if m.seat_turn.is_none() {
+                info!("player view: on furniture in the headset: the eyes are the body's, the view turns with it");
+            }
+            player.heading = headset_seat_heading(player.heading, facing, &mut m.seat_turn, dt);
+            true
+        } else if let (Some(frame), false) = (lying, third_view) {
             // Lying down: the view is the lying body's, drawn or not ([`lying_view`]),
             // but in a conversation's close-up ([`lying_frame`], [`TalkZoom::view`]).
             let third = &body.third;
@@ -6100,6 +6250,7 @@ fn drive_body(
     }
     m.seat_settled = false;
     m.seat_facing = None;
+    m.seat_turn = None;
     m.lying = None;
     // The weapon: draw and holster, timed by the clips of the rig in view.
     let prefix = m.prefix;
@@ -6938,7 +7089,7 @@ fn drive_body(
     // Nor while the classic VATS style chooses targets: the view is on the target alone
     // [observed: the owner's screenshots of the original's VATS, 2026-11-10, no arms or
     // weapon in the picture].
-    let targeting = vats.is_some_and(|v| v.classic_target().is_some());
+    let targeting = vats.is_some_and(|v| v.hides_arms());
     // Nor the body drawn in first person in a conversation's close-up ([`TalkZoom::hides`]).
     let own_hidden = talk.hides(frame.upright);
     note_own_hidden(&mut state.own_hidden, own_hidden);
@@ -8255,6 +8406,30 @@ mod tests {
         assert!((half.angle_between(body) - half.angle_between(plain)).abs() < 1e-3, "half way");
         assert!(body.slerp(plain, 0.25).angle_between(at(0.25).unwrap()) < 1e-3);
         assert_eq!(TalkZoom { aim: true, blend: 0.5 }.view(None, heading, pitch), None, "no body view: the heading and pitch's");
+    }
+
+    #[test]
+    fn in_a_headset_the_view_turns_with_the_body_on_furniture() {
+        let deg = |d: f32| d.to_radians();
+        let off = |a: f32, b: f32| ((a - b + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI).abs();
+        let dt = 1.0 / 90.0;
+        // Facing the chair, 20 degrees beside the body's front: the body turns half round to
+        // sit, and the view with it, the 20 degrees kept.
+        let (mut h, mut turn) = (deg(20.0), None);
+        for i in 0..270 {
+            h = headset_seat_heading(h, Some(deg((i as f32).min(180.0))), &mut turn, dt);
+        }
+        assert!(off(h, deg(200.0)) < deg(0.5), "{}", h.to_degrees());
+        // The head turned as far as it likes: nothing pulls it back.
+        assert!(off(headset_seat_heading(deg(80.0), Some(deg(180.0)), &mut turn, dt), deg(80.0)) < deg(0.5));
+        // The body looks straight up (lying): the view stays.
+        assert_eq!(headset_seat_heading(1.0, None, &mut turn, dt), 1.0);
+        // The chair used from behind: the view comes round to the body's front.
+        let (mut h, mut turn) = (deg(10.0), None);
+        for _ in 0..180 {
+            h = headset_seat_heading(h, Some(deg(190.0)), &mut turn, dt);
+        }
+        assert!(off(h, deg(190.0)) < deg(0.5), "{}", h.to_degrees());
     }
 
     #[test]

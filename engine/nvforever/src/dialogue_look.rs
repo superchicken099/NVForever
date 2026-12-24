@@ -666,7 +666,7 @@ pub(crate) fn turn_speaker(
     paused: Res<Paused>,
     script: Option<Res<ScriptState>>,
     sim: Res<SimState>,
-    player: Option<Res<Player>>,
+    (player, hands): (Option<Res<Player>>, Option<Res<nvf_play::HandAim>>),
     (combat, nav, residents, staged): (Option<Res<Combat>>, Option<Res<NavState>>, Option<Res<crate::residents::Residents>>, crate::world::StagedHold),
     mut looks: ResMut<Looks>,
     mut face: ResMut<SpeakerFace>,
@@ -680,6 +680,10 @@ pub(crate) fn turn_speaker(
     // An actor talking through an activator is not there to turn (`fnv_game::talking_activators`).
     let talking = game.and_then(|g| g.dialogue.as_ref()).filter(|c| c.through.is_none()).map(|c| c.actor.0).filter(|_| settings.enabled);
     let Some(player) = player else { return };
+    // In a headset the player's eyes are where it is, not over the game's feet: a speaker looked
+    // past a player who had stepped aside [observed: rig 2026-12-24; the user's FNVVR fork,
+    // vr_npc_gaze.h].
+    let player_eyes = hands.and_then(|h| h.head).unwrap_or_else(|| player.eye());
     let dt = time.delta_secs();
     // With `--menu-pause original` the picture stands still during a conversation, so a
     // turn could not be seen: it is completed at once. The pause menu holds everything
@@ -920,7 +924,7 @@ pub(crate) fn turn_speaker(
             head_m *= l.compute_affine();
         }
         let head_rot = rotation(&head_m);
-        let eye = root.inverse().transform_point3(space::to_bevy(player.eye()));
+        let eye = root.inverse().transform_point3(space::to_bevy(player_eyes));
         let to_eye = eye - Vec3::from(head_m.translation);
         let torso = torso_yaw(frame);
         look.torso = torso;

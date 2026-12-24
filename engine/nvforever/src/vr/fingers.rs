@@ -220,7 +220,7 @@ pub fn finger_curls(
     mut c: Local<Curls>,
     mut out: ResMut<HandCurls>,
     (grabs, mut phys, globals): (Option<Res<nvf_play::hand_grab::HandGrabs>>, Option<ResMut<nvf_play::phys::PhysState>>, Query<&GlobalTransform>),
-    reload: Option<Res<super::magazine::VrReload>>,
+    (reload, throw, consume): (Option<Res<super::magazine::VrReload>>, Res<super::throw_arm::ThrowArm>, Res<super::consume::ConsumeByHand>),
 ) {
     let dt = time.delta_secs();
     let pip_up = pip.is_some_and(|p| p.phase != nvf_play::pipboy::Phase::Down);
@@ -336,8 +336,9 @@ pub fn finger_curls(
         }
     }
     // A magazine in the left hand: its fingers as the reload clip holds it (Reborn's
-    // `placeOtherHand` with the held part's fingers), blended in over the grab's time.
-    let hold = reload.as_ref().and_then(|r| r.hold_fingers.as_ref());
+    // `placeOtherHand` with the held part's fingers), blended in over the grab's time; so is
+    // the lighter or a grenade's pin (vr/throw_parts.rs), and an item consumed (vr/consume.rs).
+    let hold = reload.as_ref().and_then(|r| r.hold_fingers.as_ref()).or(throw.hold_fingers.as_ref()).or(consume.hold_fingers.as_ref());
     let change = dt / GRAB_BLEND;
     c.hold_weight = if hold.is_some() { (c.hold_weight + change).min(1.0) } else { 0.0 };
     if let Some(fingers) = hold {

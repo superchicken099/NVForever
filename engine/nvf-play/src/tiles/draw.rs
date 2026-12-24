@@ -2510,7 +2510,11 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
                 continue;
             }
             slot.hud_size_shape = shape_key;
-            let wanted = crate::hud_readability::tile_part(&ui.path_of(*tile));
+            let path = ui.path_of(*tile);
+            if let Some(group) = super::vanilla::tile_group(&path) {
+                commands.entity(slot.node).insert(group);
+            }
+            let wanted = crate::hud_readability::tile_part(&path);
             if wanted != slot.hud_size {
                 if let Some(part) = wanted {
                     commands.entity(slot.node).insert(crate::hud_readability::HudSize(part));

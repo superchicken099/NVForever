@@ -421,6 +421,8 @@ pub struct VatsMode {
     /// VR: the weapon's line from the tracked hand this frame (`crate::HandAim::line`), which
     /// marking picks along in place of the view's crosshair ([`VatsMode::aim_ray`]).
     hand_line: Option<([f32; 3], [f32; 3])>,
+    /// A headset has the view (`crate::player::HeadsetView`).
+    headset: bool,
     queue: MarkQueue,
     spots: Vec<Spot>,
     run: Option<Run>,
@@ -664,6 +666,8 @@ struct ClassicState {
     /// Camera frustum captured on entering (used when a `PlayerCamera` viewport is active).
     entry_frustum: Option<EntryFrustum>,
     entry_view: Option<(f32, f32)>,
+    /// In a headset: the target the view was turned onto ([`turn_onto`]).
+    faced: Option<ClassicTarget>,
     /// Where the player stood then (feet, game space): the view is given back only there.
     entry_feet: [f32; 3],
     /// The view to go back to: set on leaving without firing, taken by the next frame.
@@ -769,6 +773,13 @@ impl VatsMode {
     /// neither moves nor turns the view, which is the mode's (vats-classic.md §5).
     pub fn holds_view(&self) -> bool {
         self.style == VatsStyle::Classic && (self.active() || self.classic.restore.is_some())
+    }
+
+    /// The arms and the weapon are left out while the classic style chooses targets, but not
+    /// in a headset, where they are the player's own hands [observed: FNVVR Reborn hides them
+    /// under a menu's lasers "except in V.A.T.S.", CHANGELOG].
+    pub fn hides_arms(&self) -> bool {
+        self.classic_target().is_some() && !self.headset
     }
 
     /// The queued attacks play (either style): the corner HUD is hidden meanwhile
@@ -1278,12 +1289,6 @@ impl VatsMode {
         }
     }
 
-    /// The clock's speed the mode's sounds follow (`audio_out::slowed_sound` of it): the
-    /// clock's own, but while targets are chosen no slower than firing's [design, #3784: at
-    /// marking's near stop every voice and shot played at the 0.4 floor for as long as the
-    /// player took, 17 s in a player's report, and read as broken sound; at
-    /// [`FIRE_SCALE`] they stay drawn out and lower, the owner's "like the base game",
-    /// and can still be made out].
     /// The line a mark and the preview pick along: in VR the weapon's, from the tracked hand
     /// [design, owner 2026-12-21: "make Mark and Fire in VR mark where the gun points";
     /// the view's centre was the head's, and a target low in front could not be marked];
@@ -1299,6 +1304,12 @@ impl VatsMode {
         self.bullet.player_scale()
     }
 
+    /// The clock's speed the mode's sounds follow (`audio_out::slowed_sound` of it): the
+    /// clock's own, but while targets are chosen no slower than firing's [design, #3784: at
+    /// marking's near stop every voice and shot played at the 0.4 floor for as long as the
+    /// player took, 17 s in a player's report, and read as broken sound; at
+    /// [`FIRE_SCALE`] they stay drawn out and lower, the owner's "like the base game",
+    /// and can still be made out].
     pub fn sound_scale(&self) -> f32 {
         let clock = self.time_scale();
         if self.phase == Phase::Marking {
@@ -1905,6 +1916,7 @@ fn update(
 ) {
     let ClassicIn { style, slowdown, kill_cam, cameras } = settings;
     vats.hand_line = hand_aim.as_deref().and_then(|h| h.line);
+    vats.headset = headset.is_some();
     let frustum = cameras.single().ok().and_then(|(c, t)| EntryFrustum::from_camera(c, t));
     let v = &mut *vats;
     let was_firing = v.phase == Phase::Firing;
@@ -1932,7 +1944,8 @@ fn update(
         v.classic.restore = None;
     }
     if let Some((heading, pitch)) = v.classic.restore {
-        let dt = real.delta_secs();
+        // A headset's wearer is not swung round: back at once ([`turn_onto`]).
+        let dt = if v.headset { f32::INFINITY } else { real.delta_secs() };
         player.heading = classic::ease_angle(player.heading, heading, classic::TURN_RATE, dt);
         player.pitch = classic::ease_angle(player.pitch, pitch, classic::TURN_RATE, dt);
         let off = |a: f32, b: f32| (a - b + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
@@ -3342,11 +3355,25 @@ fn classic_frame(
     // Keep a validated body contact under its finger until the terminal edge.
     // Ordinary selection resumes target follow (vats-classic.md §5).
     if let Some(p) = classic_target_point_of(phys, combat, mines, sim, target).filter(|_| follow_target) {
-        let (heading, pitch) = Crosshair::aim_at(control.crosshair.as_ref(), eye, p);
-        player.heading = classic::ease_angle(player.heading, heading, classic::TURN_RATE, real_dt);
-        player.pitch = classic::ease_angle(player.pitch, pitch, classic::TURN_RATE, real_dt);
+        turn_onto(v, player, target, Crosshair::aim_at(control.crosshair.as_ref(), eye, p), real_dt);
     }
     Some((target, v.classic.part))
+}
+
+/// The view turns onto the selected target, to (heading, pitch). A headset's wearer is turned
+/// once for each target and at once, as with a snap turn: a turn that went on would swing the
+/// room about them, and following the target as they lean would turn it with every move of the
+/// head [observed: FNVVR Reborn, vr_head_look.cpp `adjustVatsCamera`: the target is in front of
+/// the head as V.A.T.S. begins, and the head looks about from there].
+fn turn_onto(v: &mut VatsMode, player: &mut Player, target: ClassicTarget, (heading, pitch): (f32, f32), real_dt: f32) {
+    if v.headset {
+        if v.classic.faced.replace(target) != Some(target) {
+            (player.heading, player.pitch) = (heading, pitch);
+        }
+        return;
+    }
+    player.heading = classic::ease_angle(player.heading, heading, classic::TURN_RATE, real_dt);
+    player.pitch = classic::ease_angle(player.pitch, pitch, classic::TURN_RATE, real_dt);
 }
 
 /// The point to aim at on an actor: its part's capsule centre, the whole capsule's aim
@@ -4817,16 +4844,15 @@ fn spawn_marks(mut commands: Commands) {
 fn draw_marks(
     vats: Res<VatsMode>,
     windows: Query<&Window>,
-    cameras: Query<(&Camera, &GlobalTransform), With<PlayerCamera>>,
+    sight: crate::panel_sight::Sight,
     mut crosses: Query<(&MarkCross, &mut Node, &mut Visibility)>,
 ) {
     let width = windows.iter().next().map_or(1280.0, |w| w.width());
     // At the HUD's scale (`crate::interface::ui_scale`, #1631), as the labels are.
     let size = (MARK_SIZE * width * crate::interface::ui_scale()).max(6.0);
-    let camera = cameras.single().ok();
     let spots: Vec<[f32; 3]> = vats.drawn().into_iter().map(|(p, _)| p).collect();
     for (c, mut node, mut vis) in &mut crosses {
-        let at = spots.get(c.0).zip(camera).and_then(|(p, (cam, t))| cam.world_to_viewport(t, space::to_bevy(*p)).ok());
+        let at = spots.get(c.0).and_then(|p| sight.at(space::to_bevy(*p)));
         let want = if at.is_some() { Visibility::Inherited } else { Visibility::Hidden };
         if *vis != want {
             *vis = want;
@@ -4869,7 +4895,7 @@ fn draw_labels(
     mut commands: Commands,
     vats: Res<VatsMode>,
     windows: Query<&Window>,
-    cameras: Query<(&Camera, &GlobalTransform), With<PlayerCamera>>,
+    sight: crate::panel_sight::Sight,
     data: Option<Res<GameData>>,
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
@@ -4883,13 +4909,12 @@ fn draw_labels(
     let (width, height) = windows.iter().next().map_or((1280.0, 720.0), |w| (w.width(), w.height()));
     let size = (MARK_SIZE * width * scale).max(6.0);
     let tall = LABEL_HEIGHT / 960.0 * height * scale;
-    let camera = cameras.single().ok();
     let spots = vats.drawn();
     // New letters (`crate::vector_font::screen_face`): every label drawn again.
     let stale = face_.stale();
     for (e, mut label, mut node, mut vis) in &mut labels {
         let spot = spots.get(label.i);
-        let at = spot.zip(camera).and_then(|((p, _), (cam, t))| cam.world_to_viewport(t, space::to_bevy(*p)).ok());
+        let at = spot.and_then(|(p, _)| sight.at(space::to_bevy(*p)));
         let want = if at.is_some() { Visibility::Inherited } else { Visibility::Hidden };
         if *vis != want {
             *vis = want;
@@ -4996,7 +5021,7 @@ fn draw_previews(
     mut commands: Commands,
     vats: Res<VatsMode>,
     windows: Query<&Window>,
-    cameras: Query<(&Camera, &GlobalTransform), With<PlayerCamera>>,
+    sight: crate::panel_sight::Sight,
     data: Option<Res<GameData>>,
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
@@ -5021,7 +5046,6 @@ fn draw_previews(
     let (width, height) = windows.iter().next().map_or((1280.0, 720.0), |w| (w.width(), w.height()));
     let px = height / 960.0 * crate::interface::ui_scale();
     let tall = LABEL_HEIGHT * px;
-    let camera = cameras.single().ok();
     placed.clear();
     let mut shown = vats.previewed().filter(|_| !from_file);
     // The labels in their order (the query's is not theirs).
@@ -5034,7 +5058,7 @@ fn draw_previews(
     for e in order.into_iter().flatten() {
         let Ok((e, mut label, mut node, mut vis)) = labels.get_mut(e) else { continue };
         let next = shown.next();
-        let at = next.zip(camera).and_then(|((_, p), (cam, t))| cam.world_to_viewport(t, space::to_bevy(p)).ok());
+        let at = next.and_then(|(_, p)| sight.at(space::to_bevy(p)));
         let want = if at.is_some() { Visibility::Inherited } else { Visibility::Hidden };
         if *vis != want {
             *vis = want;
@@ -5634,6 +5658,26 @@ mod tests {
         // Dead Eye never holds the view.
         let d = VatsMode { phase: Phase::Marking, style: VatsStyle::DeadEye, ..Default::default() };
         assert!(!d.holds_view());
+    }
+
+    #[test]
+    fn a_headset_is_turned_onto_a_target_once() {
+        let mut player = Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+        let mut v = VatsMode { phase: Phase::Marking, style: VatsStyle::Classic, ..Default::default() };
+        v.classic.selected = Some(ClassicTarget::Actor(7));
+        // Flat: eased onto it, frame by frame, the arms away.
+        turn_onto(&mut v, &mut player, ClassicTarget::Actor(7), (1.0, 0.2), 0.016);
+        assert!(player.heading > 0.0 && player.heading < 1.0 && v.hides_arms());
+        // In a headset at once, the hands kept, and not again for the same target.
+        v.headset = true;
+        turn_onto(&mut v, &mut player, ClassicTarget::Actor(7), (1.0, 0.2), 0.016);
+        assert_eq!((player.heading, player.pitch), (1.0, 0.2));
+        assert!(!v.hides_arms());
+        player.heading = 0.6;
+        turn_onto(&mut v, &mut player, ClassicTarget::Actor(7), (1.1, 0.2), 0.016);
+        assert_eq!(player.heading, 0.6);
+        turn_onto(&mut v, &mut player, ClassicTarget::Actor(8), (-0.5, 0.0), 0.016);
+        assert_eq!(player.heading, -0.5);
     }
 
     #[test]

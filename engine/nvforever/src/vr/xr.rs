@@ -32,7 +32,6 @@ pub struct XrBoot {
     pub blend: xr::EnvironmentBlendMode,
     /// Recommended eye image size (pixels), the runtime's (SteamVR's render resolution).
     pub eye_size: UVec2,
-    pub runtime: String,
 }
 
 /// The session's swapchain of one eye: the runtime's images as wgpu texture views.
@@ -55,10 +54,12 @@ pub struct XrRenderParts {
     pub laser: EyeSwapchain,
     pub stage: xr::Space,
     pub blend: xr::EnvironmentBlendMode,
+    /// The most layers the runtime takes a frame (at least 16) [documented: OpenXR 1.0 §4.2,
+    /// XrSystemGraphicsProperties::maxLayerCount]: more, and it refuses the whole frame.
+    pub max_layers: usize,
     /// A frame was begun and not ended yet.
     pub begun: bool,
     pub frames_ended: u64,
-    pub format: wgpu::TextureFormat,
     pub wait_ms: (f64, f64, u32),
 }
 
@@ -67,8 +68,9 @@ pub struct XrRenderParts {
 // §2.3 "Threading Behavior"].
 unsafe impl Send for XrRenderParts {}
 
+/// None while a lost session is being made again (vr/mod.rs `recover`).
 #[derive(Resource, Clone)]
-pub struct XrShared(pub Arc<Mutex<XrRenderParts>>);
+pub struct XrShared(pub Arc<Mutex<Option<XrRenderParts>>>);
 
 /// Reads the active runtime's manifest path.
 fn runtime_manifest() -> Option<PathBuf> {
@@ -165,9 +167,9 @@ fn runtime_entry() -> Result<(xr::Entry, String), String> {
 /// runtime takes extension names).
 pub const FRAME_CONTROLLER: &[u8] = b"XR_VALVE_frame_controller_interaction\0";
 
-/// Makes the instance and finds the headset, before the renderer exists. Registers the Vulkan
-/// extensions the runtime needs with Bevy's raw Vulkan init.
-pub fn boot(app: &mut App) -> Result<XrBoot, String> {
+/// Makes the instance and finds the headset: before the renderer exists ([`boot`]), and again
+/// when the runtime went away and came back (vr/mod.rs `recover`).
+pub fn open() -> Result<XrBoot, String> {
     let (entry, runtime) = runtime_entry()?;
     let available = entry.enumerate_extensions().map_err(|e| format!("extensions: {e}"))?;
     if !available.khr_vulkan_enable {
@@ -215,16 +217,21 @@ pub fn boot(app: &mut App) -> Result<XrBoot, String> {
     if let Some(px) = std::env::var("NVF_VR_EYE").ok().and_then(|s| s.trim().parse::<u32>().ok()) {
         eye_size = UVec2::splat(px.clamp(256, v.max_image_rect_width.min(v.max_image_rect_height)));
     }
-    let inst_exts = instance.vulkan_legacy_instance_extensions(system).map_err(|e| format!("{e}"))?;
-    let dev_exts = instance.vulkan_legacy_device_extensions(system).map_err(|e| format!("{e}"))?;
+    info!("VR: OpenXR runtime {} {} via {runtime}; headset eye {}x{}", props.runtime_name, props.runtime_version, eye_size.x, eye_size.y);
+    Ok(XrBoot { instance, system, blend, eye_size })
+}
+
+/// [`open`], and registers the Vulkan extensions the runtime needs with Bevy's raw Vulkan
+/// init.
+pub fn boot(app: &mut App) -> Result<XrBoot, String> {
+    let boot = open()?;
+    let inst_exts = boot.instance.vulkan_legacy_instance_extensions(boot.system).map_err(|e| format!("{e}"))?;
+    let dev_exts = boot.instance.vulkan_legacy_device_extensions(boot.system).map_err(|e| format!("{e}"))?;
     let leak = |s: &str| -> Vec<&'static CStr> {
         s.split_whitespace().filter(|n| !n.is_empty()).map(|n| &*Box::leak(CString::new(n).unwrap().into_boxed_c_str())).collect()
     };
     let (inst_list, dev_list) = (leak(&inst_exts), leak(&dev_exts));
-    info!(
-        "VR: OpenXR runtime {} {} via {runtime}; headset eye {}x{}; Vulkan instance extensions [{inst_exts}], device extensions [{dev_exts}]",
-        props.runtime_name, props.runtime_version, eye_size.x, eye_size.y
-    );
+    info!("VR: the runtime wants the Vulkan instance extensions [{inst_exts}], device extensions [{dev_exts}]");
     {
         use bevy::render::renderer::raw_vulkan_init::RawVulkanInitSettings;
         let mut settings = app.world_mut().get_resource_or_init::<RawVulkanInitSettings>();
@@ -256,7 +263,7 @@ pub fn boot(app: &mut App) -> Result<XrBoot, String> {
             });
         }
     }
-    Ok(XrBoot { instance, system, blend, eye_size, runtime: format!("{} {}", props.runtime_name, props.runtime_version) })
+    Ok(boot)
 }
 
 /// The session as the main world keeps it.
@@ -275,7 +282,7 @@ unsafe impl Send for XrSession {}
 unsafe impl Sync for XrSession {}
 
 /// Creates the session on the renderer's Vulkan device, the stage space and the swapchains.
-pub fn create_session(boot: &XrBoot, device: &bevy::render::renderer::RenderDevice, panel_size: UVec2) -> Result<(XrSession, XrShared), String> {
+pub fn create_session(boot: &XrBoot, device: &bevy::render::renderer::RenderDevice, panel_size: UVec2) -> Result<(XrSession, XrRenderParts), String> {
     use wgpu::hal::api::Vulkan;
     let reqs = boot.instance.graphics_requirements::<xr::Vulkan>(boot.system).map_err(|e| format!("graphics requirements: {e}"))?;
     info!("VR: runtime accepts Vulkan {} to {}", reqs.min_api_version_supported, reqs.max_api_version_supported);
@@ -377,12 +384,10 @@ pub fn create_session(boot: &XrBoot, device: &bevy::render::renderer::RenderDevi
     let panel = make_swapchain("interface panel", panel_size)?;
     let laser = make_swapchain("laser", UVec2::splat(4))?;
     info!("VR: session created, swapchains {}x{} {:?}, {} images per eye; interface panel {}x{}", size.x, size.y, format, eyes[0].views.len(), panel_size.x, panel_size.y);
-    let parts = XrRenderParts { stream, eyes, panel, laser, stage: stage_render, blend: boot.blend, begun: false, frames_ended: 0, format, wait_ms: (0.0, 0.0, 0) };
+    let max_layers = boot.instance.system_properties(boot.system).map_or(16, |p| p.graphics_properties.max_layer_count as usize);
+    let parts = XrRenderParts { stream, eyes, panel, laser, stage: stage_render, blend: boot.blend, max_layers, begun: false, frames_ended: 0, wait_ms: (0.0, 0.0, 0) };
     let _ = super::EYE_FORMAT.set(format);
-    Ok((
-        XrSession { session, waiter, stage, view_space, running: false, state: xr::SessionState::IDLE },
-        XrShared(Arc::new(Mutex::new(parts))),
-    ))
+    Ok((XrSession { session, waiter, stage, view_space, running: false, state: xr::SessionState::IDLE }, parts))
 }
 
 /// The view of eye `eye` as Bevy's eye cameras want it, and as the projection layer is told.

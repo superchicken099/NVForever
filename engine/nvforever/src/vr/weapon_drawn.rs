@@ -26,6 +26,8 @@ use super::VrState;
 #[derive(Resource, Default, Debug)]
 pub struct WeaponDrawn {
     pub by_hand: bool,
+    /// Away for an aid item in the hands (vr/consume.rs), the fists too, until it is used.
+    pub for_item: bool,
     said: bool,
     /// The weapon in use last frame: another one equipped (a script, the quick wheel, the
     /// Pip-Boy) draws it.
@@ -58,6 +60,15 @@ pub fn keep_drawn(
         }
         w.weapon = weapon;
     }
+    // The character creator shows the player's face: they stand at ease, not in the fists' or
+    // the weapon's stance, turned aside with the head down [observed: rig 2026-12-24]. Drawn
+    // again when it closes.
+    if w.for_item || c.portrait.is_some() {
+        if c.weapon_out {
+            c.weapon_out = false;
+        }
+        return;
+    }
     if c.weapon_out {
         w.by_hand = false;
         return;
@@ -78,5 +89,91 @@ pub fn keep_drawn(
     if !w.said {
         w.said = true;
         info!("VR: the weapon is drawn again unless the hand holstered it (Reborn's kept-drawn weapon)");
+    }
+}
+
+/// Waits for the game to bring the right hand onto a weapon just drawn (Reborn's
+/// `VrDrawSettle`): the arms are placed so that the weapon lies at the controller, and with a
+/// minigun or a grenade machine gun the game first holds the hand still up to 1.65 m from it,
+/// which would show far ahead of the controller. Settled once the hand stayed within
+/// [`Settle::TOLERANCE`] for [`Settle::TIME`] within [`Settle::REACH`] of the weapon's node, or
+/// after [`Settle::MOST`]; once settled a reload that moves the hand hides nothing.
+#[derive(Default, Debug)]
+pub struct Settle {
+    weapon: Option<Entity>,
+    start: Option<Vec3>,
+    steady: f32,
+    waited: f32,
+    distance: f32,
+    settled: bool,
+    /// How long the hand was shown away from its controller, and how far at most, for the log.
+    pub away_time: f32,
+    pub farthest: f32,
+}
+
+impl Settle {
+    pub const TIME: f32 = 0.15;
+    pub const TOLERANCE: f32 = 0.01;
+    pub const MOST: f32 = 1.5;
+    pub const REACH: f32 = 0.5;
+    /// This near the weapon's node the hand shows close enough to its controller.
+    pub const NEAR: f32 = 0.1;
+
+    /// A frame with `weapon`'s model in the hand (none: put away) and the right hand's place in
+    /// the weapon node's frame, metres; whether it settled in this one.
+    pub fn update(&mut self, weapon: Option<Entity>, hand: Vec3, dt: f32) -> bool {
+        if weapon != self.weapon {
+            *self = Settle { weapon, ..Settle::default() };
+        }
+        if self.settled || weapon.is_none() {
+            return false;
+        }
+        self.distance = hand.length();
+        self.farthest = self.farthest.max(self.distance);
+        self.waited += dt;
+        match self.start {
+            Some(s) if s.distance(hand) <= Settle::TOLERANCE && self.distance <= Settle::REACH => self.steady += dt,
+            _ => (self.start, self.steady) = (Some(hand), 0.0),
+        }
+        self.settled = self.steady >= Settle::TIME || self.waited >= Settle::MOST;
+        if self.away() {
+            self.away_time += dt;
+        }
+        self.settled
+    }
+
+    /// Whether the hand would show away from its controller.
+    pub fn away(&self) -> bool {
+        self.weapon.is_some() && !self.settled && self.distance > Settle::NEAR
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_weapon_just_drawn_waits_for_the_hand_to_come_onto_it() {
+        const DT: f32 = 1.0 / 90.0;
+        let gun = Entity::from_raw_u32(1);
+        // Held still 1.65 m away, then brought in: hidden all the while.
+        let mut s = Settle::default();
+        for _ in 0..40 {
+            assert!(!s.update(gun, Vec3::X * 1.65, DT) && s.away(), "still, but far away");
+        }
+        let mut at = 1.65;
+        while at > 0.12 {
+            at -= 0.05;
+            s.update(gun, Vec3::X * at, DT);
+            assert_eq!(s.away(), at > Settle::NEAR);
+        }
+        assert!((0..20).any(|_| s.update(gun, Vec3::X * 0.09, DT)) && !s.away());
+        // A reload that takes the hand off hides nothing; another weapon waits again.
+        assert!(!s.update(gun, Vec3::X * 0.6, DT) && !s.away());
+        assert!(!s.update(Entity::from_raw_u32(2), Vec3::X * 0.6, DT) && s.away());
+        // Never longer than the longest wait.
+        let frames = (0..400).position(|i| s.update(Entity::from_raw_u32(2), Vec3::X * (0.6 + 0.02 * i as f32), DT)).unwrap();
+        assert!((frames as f32 * DT - Settle::MOST).abs() < 0.05 && !s.away(), "{frames}");
+        assert!(!s.update(None, Vec3::ZERO, DT) && !s.away(), "put away");
     }
 }

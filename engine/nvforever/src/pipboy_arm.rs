@@ -750,6 +750,23 @@ pub struct Posed {
 }
 
 impl Posed {
+    /// A flat one: `size` across x and y about the origin, its picture upright on it.
+    pub fn rectangle(size: Vec2) -> Posed {
+        let h = size / 2.0;
+        Posed {
+            points: vec![Vec3::new(-h.x, h.y, 0.0), Vec3::new(h.x, h.y, 0.0), Vec3::new(h.x, -h.y, 0.0), Vec3::new(-h.x, -h.y, 0.0)],
+            uvs: vec![Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y],
+            triangles: vec![[0, 2, 1], [0, 3, 2]],
+        }
+    }
+
+    /// A box about `centre`, `half` its half size, with no picture on it.
+    pub fn block(centre: Vec3, half: Vec3) -> Posed {
+        let points: Vec<Vec3> = (0..8).map(|k| centre + half * Vec3::new(if k & 1 == 0 { -1.0 } else { 1.0 }, if k & 2 == 0 { -1.0 } else { 1.0 }, if k & 4 == 0 { -1.0 } else { 1.0 })).collect();
+        let sides = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]];
+        Posed { uvs: vec![Vec2::ZERO; points.len()], triangles: sides.iter().flat_map(|[a, b, c, d]| [[*a, *b, *c], [*a, *c, *d]]).collect(), points }
+    }
+
     /// Pose `mesh`: skinned by `joints` (each joint's world matrix times its inverse bind
     /// pose, as Bevy's skinning does), else placed by `world`.
     pub fn new(mesh: &Mesh, joints: Option<&[Mat4]>, world: Mat4) -> Option<Posed> {

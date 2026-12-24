@@ -44,6 +44,8 @@ pub struct XrFrameInfo {
     /// carry a picture of the world along with the head: the runtime keeps the panel, a
     /// layer of the room, where it stands.
     pub world_hidden: bool,
+    /// Test aid (test_head.rs): what the quads' places are moved by for the runtime.
+    pub looked: Option<Transform>,
 }
 
 /// A quad layer showing the panel image or a part of it.
@@ -58,12 +60,25 @@ pub struct PanelQuad {
     pub solid: bool,
 }
 
+/// Which of `quads` fit in `room` layers: over it, the smallest parts of the panel's image are
+/// left out first, the last quad (the reticle, stereo.rs) never.
+fn fitting(quads: &[PanelQuad], room: usize) -> Vec<PanelQuad> {
+    let mut kept = quads.to_vec();
+    while kept.len() > room.max(1) {
+        let area = |q: &PanelQuad| q.crop.map_or(i64::MAX, |c| i64::from(c[2]) * i64::from(c[3]));
+        let least = (0..kept.len() - 1).min_by_key(|&i| area(&kept[i])).unwrap_or(0);
+        kept.remove(least);
+    }
+    kept
+}
+
 pub fn begin_frame(info: Option<Res<XrFrameInfo>>, shared: Option<Res<XrShared>>, mut manual: ResMut<ManualTextureViews>, queue: Res<bevy::render::renderer::RenderQueue>) {
     let (Some(info), Some(shared)) = (info, shared) else { return };
     if !info.active {
         return;
     }
-    let mut parts = shared.0.lock().unwrap();
+    let mut guard = shared.0.lock().unwrap();
+    let Some(parts) = guard.as_mut() else { return };
     if parts.begun {
         // The previous frame never ended (should not happen): end it empty.
         let blend = parts.blend;
@@ -146,7 +161,8 @@ pub fn end_frame(info: Option<Res<XrFrameInfo>>, shared: Option<Res<XrShared>>) 
     if !info.active {
         return;
     }
-    let mut parts = shared.0.lock().unwrap();
+    let mut guard = shared.0.lock().unwrap();
+    let Some(parts) = guard.as_mut() else { return };
     if !parts.begun {
         return;
     }
@@ -183,7 +199,6 @@ pub fn end_frame(info: Option<Res<XrFrameInfo>>, shared: Option<Res<XrShared>>) 
     let blend = parts.blend;
     let t_end = std::time::Instant::now();
     let result = if ready {
-        let parts = &mut *parts;
         let rect = |s: UVec2| xr::Rect2Di { offset: xr::Offset2Di { x: 0, y: 0 }, extent: xr::Extent2Di { width: s.x as i32, height: s.y as i32 } };
         let v = &info.views;
         let views = [
@@ -205,8 +220,13 @@ pub fn end_frame(info: Option<Res<XrFrameInfo>>, shared: Option<Res<XrShared>>) 
         // [documented: OpenXR 1.0 §10.6.1, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT].
         if panel_ready && !info.quads.is_empty() {
             let full = rect(parts.panel.size);
-            let quads: Vec<_> = info
-                .quads
+            let room = parts.max_layers.saturating_sub(1);
+            if info.quads.len() > room {
+                static TOLD: std::sync::Once = std::sync::Once::new();
+                TOLD.call_once(|| warn!("VR: {} parts of the interface to show, the runtime takes {room} besides the world: the smallest are left out", info.quads.len()));
+            }
+            let fit = fitting(&info.quads, room);
+            let quads: Vec<_> = fit
                 .iter()
                 .filter(|q| !q.solid || laser_ready)
                 .map(|q| {
@@ -217,7 +237,7 @@ pub fn end_frame(info: Option<Res<XrFrameInfo>>, shared: Option<Res<XrShared>>) 
                         .space(&parts.stage)
                         .eye_visibility(xr::EyeVisibility::BOTH)
                         .sub_image(xr::SwapchainSubImage::new().swapchain(swapchain).image_array_index(0).image_rect(r))
-                        .pose(q.pose)
+                        .pose(info.looked.map_or(q.pose, |l| super::hand_hud::posef(&(l * super::xr::pose_to_transform(&q.pose, 1.0)))))
                         .size(xr::Extent2Df { width: q.size.x, height: q.size.y })
                 })
                 .collect();
@@ -317,4 +337,18 @@ pub fn late_blit(
         pass.draw(0..3, 0..1);
     }
     span.end(encoder);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn over_the_runtimes_layers_the_smallest_parts_go_but_not_the_reticle() {
+        let quad = |w: i32| PanelQuad { pose: xr::Posef::IDENTITY, size: Vec2::ONE, crop: Some([0, 0, w, 10]), solid: false };
+        let quads: Vec<_> = [500, 20, 300, 40, 5].map(quad).to_vec();
+        let widths = |q: Vec<PanelQuad>| q.iter().map(|q| q.crop.unwrap()[2]).collect::<Vec<_>>();
+        assert_eq!(widths(fitting(&quads, 15)), [500, 20, 300, 40, 5]);
+        assert_eq!(widths(fitting(&quads, 3)), [500, 300, 5]);
+    }
 }

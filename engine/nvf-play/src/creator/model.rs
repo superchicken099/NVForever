@@ -93,7 +93,7 @@ pub struct Framing {
 /// point looked at 275 units off the view's middle on any aspect, near the 256 that is
 /// the clear part's middle; the size itself observed on the smoke run's screenshots at
 /// 16:10, with the panel on the other side].
-const SHIFT: f32 = -0.33;
+pub const SHIFT: f32 = -0.33;
 /// The face framing's distance and the whole body's, game units [design].
 pub const NEAR: f32 = 42.0;
 pub const FAR: f32 = 175.0;

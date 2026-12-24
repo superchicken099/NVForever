@@ -28,7 +28,6 @@
 use super::menus::{SizesWritten, Tiled};
 use crate::settings::SettingsFile;
 use crate::vats_mode::{ClassicView, VatsMode};
-use crate::PlayerCamera;
 use bevy::prelude::*;
 use fnv_install::ini_get;
 use fnv_ui::{Origin, TileId, Ui, Value};
@@ -452,7 +451,7 @@ pub fn write(ui: &mut Ui, shown: &Shown) {
     // the file's own again then.
     if shown.pad && !shown.bare {
         use bevy::prelude::GamepadButton as B;
-        let name = |b: B| format!("[{}]", crate::pad::pad_shown(crate::pad::PadInput::Button(b)));
+        let name = |b: B| format!("[{}]", crate::pad::pad_label_in_menu(crate::pad::PadInput::Button(b), crate::pad::pad_labels()));
         for (path, hint, visible) in [
             (ACCEPT, name(B::South), true),
             (RETURN, name(B::East), true),
@@ -854,7 +853,7 @@ pub(crate) fn write_system(
     vats: Option<Res<VatsMode>>,
     files: super::MenuFiles,
     mut fonts: super::draw::FontKit,
-    cameras: Query<(&Camera, &GlobalTransform), With<PlayerCamera>>,
+    sight: crate::panel_sight::Sight,
     mut st: ResMut<VatsTiles>,
 ) {
     let Some(rt) = script.rt.as_mut() else {
@@ -903,12 +902,10 @@ pub(crate) fn write_system(
     let pad = vats.as_ref().is_some_and(|v| v.pad());
     let window = files.window_size().unwrap_or((1280.0, 720.0));
     let scale = crate::interface::menu_scale();
-    let camera = cameras.single().ok();
     let shown = Shown::of(&view, |p| {
-        let (cam, t) = camera?;
         let world = crate::space::to_bevy(p);
-        let at = cam.world_to_viewport(t, world).ok()?;
-        Some((to_units((at.x, at.y), window, scale), f64::from(t.translation().distance(world))))
+        let at = sight.at(world)?;
+        Some((to_units((at.x, at.y), window, scale), f64::from(sight.view()?.translation().distance(world))))
     });
     let shown = Shown { pad, ..shown };
     let ui = &mut game.ui_tree;
@@ -945,7 +942,7 @@ pub(crate) fn write_system(
         st.buttons_told = kinds;
     }
     // The pointer's line into the world, for the part of the body under it.
-    st.ray = pointer.zip(camera).and_then(|(p, (cam, t))| cam.viewport_to_world(t, Vec2::new(p.0, p.1)).ok()).map(|ray| {
+    st.ray = pointer.and_then(|p| sight.ray(Vec2::new(p.0, p.1))).map(|ray| {
         let dir = crate::space::to_game(*ray.direction);
         let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-6);
         (crate::space::to_game(ray.origin), [dir[0] / len, dir[1] / len, dir[2] / len])

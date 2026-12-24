@@ -87,7 +87,7 @@ pub struct BlackjackViewPlugin;
 
 impl Plugin for BlackjackViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync));
+        app.add_systems(Update, show.in_set(crate::roulette_view::TablesDrawn).after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync));
     }
 }
 
@@ -190,6 +190,8 @@ struct Drawn {
     /// The table stands where the world's does (`nvf_play::blackjack::Session::table_ref`):
     /// the game's own camera looks from here (Bevy space) [design].
     camera_at: Option<Transform>,
+    /// The menu's table in the world then (its model space to the world's, game space).
+    placed: Option<Affine3A>,
     /// The world's own drawing of that table, hidden meanwhile (entity, visibility before).
     hidden: Vec<(Entity, Visibility)>,
 }
@@ -222,6 +224,7 @@ type InWorld<'w, 's> = (
     Query<'w, 's, Entity, With<crate::world::WorldRoot>>,
     Query<'w, 's, (Entity, &'static nvf_play::RefVisual)>,
     ResMut<'w, crate::roulette_view::TableCamera>,
+    ResMut<'w, crate::roulette_view::CasinoTable>,
 );
 
 /// The world's table the menu's stands on: the world root, the reference's place (game
@@ -229,6 +232,8 @@ type InWorld<'w, 's> = (
 struct WorldTable {
     root: Entity,
     place: Affine3A,
+    /// How the menu's table lies on it, where that is known (vr/minigame_seat.rs).
+    fit: Option<Affine3A>,
     bounds: (Vec3, Vec3),
     player: Vec3,
     twins: Vec<fnv_sim::FormId>,
@@ -313,7 +318,7 @@ fn show(
     mut visibility: Query<&mut Visibility>,
     mut mats: Query<&mut MeshMaterial3d<NifMaterial>>,
     mut drawn: Local<Drawn>,
-    (sim, play, world_root, refs, mut table_camera): InWorld,
+    (sim, play, world_root, refs, mut table_camera, mut casino): InWorld,
 ) {
     let Some(s) = screen.0.as_ref() else {
         if !drawn.entities.is_empty() || view.is_some() {
@@ -323,6 +328,7 @@ fn show(
             crate::roulette_view::unhide(&mut drawn.hidden, &mut visibility);
             if drawn.in_world() {
                 table_camera.set_if_neq(crate::roulette_view::TableCamera(None));
+                casino.set_if_neq(crate::roulette_view::CasinoTable(None));
             }
             *drawn = Drawn { warned: drawn.warned, ..default() };
             commands.remove_resource::<BlackjackView>();
@@ -339,8 +345,10 @@ fn show(
             let player = sim.world.peek(fnv_sim::FormId::PLAYER_REF).map(|p| Vec3::from(p.pos))?;
             let staff = crate::roulette_view::in_the_way(sim, play, &mut models, t);
             info!("blackjack view: at {t} ({path}); {} things at the table hidden: {staff:?}", staff.len());
-            let twins = nvf_play::roulette::table_twins(sim, Some(play), t, "blackjack").into_iter().chain(staff).collect();
-            Some(WorldTable { root, place, bounds, player: place.inverse().transform_point3(player), twins })
+            // The headset's felt lies on the world's table, which stays.
+            let fit = crate::vr::minigame_seat::table_fit(crate::vr::minigame_seat::Game::Blackjack, &path);
+            let twins = nvf_play::roulette::table_twins(sim, Some(play), t, "blackjack").into_iter().filter(|_| fit.is_none()).chain(staff).collect();
+            Some(WorldTable { root, place, fit, bounds, player: place.inverse().transform_point3(player), twins })
         });
         if !build(&mut commands, s, &mut models, &window, &mut drawn, world.as_ref()) {
             return;
@@ -353,6 +361,7 @@ fn show(
         }
     }
     if let Some(at) = drawn.camera_at {
+        casino.set_if_neq(crate::roulette_view::CasinoTable(drawn.placed));
         table_camera.set_if_neq(crate::roulette_view::TableCamera(Some((at, FOV_DEG))));
     }
     let now = time.elapsed_secs();
@@ -401,13 +410,14 @@ fn build(commands: &mut Commands, s: &Session, models: &mut ModelCtx, window: &Q
     // At the table in the world: the menu's table fitted onto the world's, under the world
     // root, seen by the game's own camera; else alone, far off, by a camera of its own.
     let fitted = world.zip(table_bounds).map(|(w, tb)| {
-        let f = crate::roulette_view::fit(tb, w.bounds, eye, w.player);
+        let f = w.fit.unwrap_or_else(|| crate::roulette_view::fit(tb, w.bounds, eye, w.player));
         info!("blackjack view: the menu's table fitted onto the world's: scale {:.3}, turned {:.0}°", f.matrix3.x_axis.length(), f.matrix3.x_axis.y.atan2(f.matrix3.x_axis.x).to_degrees());
         (w.root, w.place * f)
     });
     if let Some((_, a)) = fitted {
         let to = |p: Vec3| nvf_play::space::to_bevy(a.transform_point3(p).to_array());
         drawn.camera_at = Some(Transform::from_translation(to(eye)).looking_at(to(aim), Vec3::Y));
+        drawn.placed = Some(a);
     }
     let layer = drawn.layer();
     let (holder, to_bevy) = match fitted {

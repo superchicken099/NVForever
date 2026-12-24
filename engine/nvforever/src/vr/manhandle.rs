@@ -20,10 +20,11 @@
 //!   second, with 80 % of the player's own move at once, its speed eased over 0.1 s and no
 //!   faster than the grip allows (`vrNpcGripSpeedLimit`: 0.7 m/s and 0.7 more per point of
 //!   margin, at most 4; faster for a hurt actor and a companion, slower for a player out of
-//!   breath, at most 6). [design: the actor is moved by the residents as a code mod's root
-//!   motion moves one (nvf_play `codemod_p4a::RootMotionOverride`); its heading is left to
-//!   it, where Reborn turns it towards the move and with both hands' twist; the player is
-//!   not slowed down (`VrNpcPlayerBrake`).]
+//!   breath, at most 6). It turns to where it is dragged, its back to a move behind it, or
+//!   with both hands twisting it; one not fighting keeps its heading meanwhile. The player
+//!   goes no faster than that either, and gets its own pace back over 5 seconds after
+//!   letting go (`VrNpcPlayerBrake`). [design: the actor is moved and turned by the residents
+//!   as a code mod's root motion moves one (nvf_play `codemod_p4a::RootMotionOverride`).]
 //! - **Small creatures** (base Health under 6) are knocked down as soon as they are
 //!   grabbed (`vrNpcKnockedDownByGrip`), and the hand lets go.
 //! - **A yank** (`vrNpcYankIsFast`): a hand letting go faster than 4 m/s (its fastest of the
@@ -45,6 +46,7 @@
 use std::collections::HashMap;
 
 use bevy::prelude::*;
+use fnv_nav::follow::{heading_delta, heading_of, turn_towards};
 use fnv_phys::{layers, Filter, Owner};
 use fnv_sim::FormId;
 
@@ -61,7 +63,7 @@ pub struct Temper {
     pub confidence: f32,
     pub teammate: bool,
     pub in_combat: bool,
-    /// Has something to say when handled (a complaint topic exists here [design]).
+    /// Has a line of its own to say when handled ([`has_complaint`]).
     pub voiced_line: bool,
     pub idolized: bool,
     pub can_comment: bool,
@@ -94,6 +96,28 @@ pub fn response(t: &Temper) -> Response {
         return Response::Complain;
     }
     Response::None
+}
+
+/// Whether the player is idolized by a reputation at `fame` and `infamy` of its `scale`: the
+/// best level of the one and none of the other (Reborn's `factionIdolizesPlayer`; the levels:
+/// fnv_game `functions/reputation.rs` `LEVEL_FRACTIONS`, 1.0 and 0.15 of the scale).
+pub fn idolizes([infamy, fame]: [f64; 2], scale: f64) -> bool {
+    scale > 0.0 && fame >= scale && infamy < 0.15 * scale
+}
+
+/// Whether one of `actor`'s factions idolizes the player.
+fn idolized(g: &fnv_game::Game, actor: FormId) -> bool {
+    fnv_game::functions::reputations_of(g, actor).iter().any(|r| {
+        let scale = g.data.reputations.get(r).copied().unwrap_or(0.0) as f64;
+        idolizes(g.player.reputation.get(r).copied().unwrap_or([0.0; 2]), scale)
+    })
+}
+
+/// Whether `actor` has a line it can say now among the complaint `topics` (Reborn's
+/// `hasAnyVoicedLine` [design: that its recording is there is not checked]).
+fn has_complaint(g: &mut fnv_game::Game, actor: FormId, topics: &[FormId]) -> bool {
+    let data = g.data;
+    topics.iter().any(|&t| data.lines_tried(t).iter().any(|&i| g.can_say(actor, Some(FormId::PLAYER_REF), i)))
 }
 
 /// Each actor's silence after a complaint (Reborn's `VrNpcComplaintCooldown`).
@@ -137,12 +161,36 @@ pub fn drag_max_speed(margin: f32) -> f32 {
     (MIN_GRIP_SPEED + GRIP_SPEED_PER_POINT * margin.max(0.0)).min(MAX_GRIP_SPEED)
 }
 
-/// Walks an actor where the hands holding it take it (Reborn's `VrNpcDrag`, without its
-/// turns): ground vectors, game x and y.
+/// Radians a second of the turn to the move or with the hands' twist.
+const TURN_SPEED: f32 = 2.0;
+/// A move farther than this from the front turns the actor's back to it.
+const FRONT_ANGLE: f32 = 2.0;
+/// Both hands' twist that starts a turn, and the one that stops it.
+const START_TWIST: f32 = 0.7;
+const STOP_TWIST: f32 = 0.1;
+/// Hands (and the points they hold) nearer each other than this do not twist, game units.
+const MIN_TWIST_GRIP: f32 = 0.15 * UPM;
+/// Seconds the player takes to get its own pace back after letting go.
+const BRAKE_FADE: f32 = 5.0;
+
+/// The turn that brings the held points' line onto the hands' (`grip` and `hands`: from one
+/// hand's to the other's, on the ground); none too close together.
+pub fn twist_of(grip: Vec2, hands: Vec2) -> f32 {
+    if grip.length() < MIN_TWIST_GRIP || hands.length() < MIN_TWIST_GRIP {
+        return 0.0;
+    }
+    heading_delta(heading_of(grip.to_array()), heading_of(hands.to_array()))
+}
+
+/// Walks an actor where the hands holding it take it (Reborn's `VrNpcDrag`): ground
+/// vectors, game x and y, headings clockwise from north.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Drag {
     pub velocity: Vec2,
     pub translating: bool,
+    twisting: bool,
+    /// Its heading while held.
+    pub heading: Option<f32>,
 }
 
 impl Drag {
@@ -160,6 +208,28 @@ impl Drag {
         if !self.translating && self.velocity.length() < MIN_MOVE_SPEED {
             self.velocity = Vec2::ZERO;
         }
+    }
+
+    /// Turns it from `current`, its own heading now, by the hands' `twist` or towards the
+    /// move, after [`Drag::update`]; the heading to give it. One fighting faces its target
+    /// when the hands do not turn it.
+    pub fn turn(&mut self, current: f32, twist: f32, fighting: bool, dt: f32) -> Option<f32> {
+        let from = if fighting { current } else { self.heading.unwrap_or(current) };
+        if !self.twisting && twist.abs() >= START_TWIST {
+            self.twisting = true;
+        } else if self.twisting && twist.abs() < STOP_TWIST {
+            self.twisting = false;
+        }
+        let mut change = None;
+        if self.twisting {
+            change = Some(twist);
+        } else if self.velocity.length() >= MIN_MOVE_SPEED {
+            let to_move = heading_delta(from, heading_of(self.velocity.to_array()));
+            change = Some(if to_move.abs() >= FRONT_ANGLE { heading_delta(std::f32::consts::PI, to_move) } else { to_move });
+        }
+        let heading = change.map_or(from, |c| turn_towards(from, from + c, TURN_SPEED * dt));
+        self.heading = Some(heading);
+        (change.is_some() || !fighting).then_some(heading)
     }
 }
 
@@ -354,6 +424,8 @@ pub struct Manhandle {
     clock: f64,
     /// Action points owed for holding, spent a whole point at a time.
     owed: f32,
+    /// The player's brake: the speed it is kept to, and how much of that applies.
+    brake: [f32; 2],
     shove_wait: f32,
     /// A hand let go of an actor: when, its motion, for a yank with both hands.
     let_go: [Option<(u32, f32, Vec3)>; 2],
@@ -382,6 +454,7 @@ pub fn manhandle(
     ),
     (play, paused): (Option<Res<State<nvf_play::PlayState>>>, Option<Res<nvf_play::pause::Paused>>),
     mut knocks: MessageWriter<nvf_play::combat::Knockback>,
+    own: Res<super::hands::VrHands>,
 ) {
     let m = &mut *m;
     let dt = time.delta_secs();
@@ -492,13 +565,14 @@ pub fn manhandle(
             let g = &mut rt.game;
             let a = FormId(actor);
             let talking = g.is_talking(a);
+            let (voiced_line, idolized) = (has_complaint(g, a, &topics), idolized(g, a));
             Temper {
                 aggression: g.aggression_of(a) as f32,
                 confidence: fnv_game::functions::actor_value(g, a, fnv_game::actor_values::CONFIDENCE).unwrap_or(0.0) as f32,
                 teammate: h.teammate,
                 in_combat: h.fighting,
-                voiced_line: !topics.is_empty(),
-                idolized: false,
+                voiced_line,
+                idolized,
                 can_comment: !h.fighting && !g.extra.get(&a).is_some_and(|e| e.dead || e.out_cold()),
                 complaining: talking,
                 cooling_down: m.cooldown.cooling_down(actor, now),
@@ -537,6 +611,7 @@ pub fn manhandle(
     let (ap, ap_base) = ap_of(rt, &mut sim);
     let ap_share = if ap_base > 0.0 { ap / ap_base } else { 1.0 };
     let mut root = root;
+    let mut kept_to: Option<f32> = None;
     for actor in ids {
         let hands_on: Vec<usize> = (0..2).filter(|&i| held[i] == Some(actor)).collect();
         let is_held = !hands_on.is_empty();
@@ -564,12 +639,27 @@ pub fn manhandle(
             m.owed += grip_cost(h.fighting, h.health) * dt;
             // The drag, while the grip is the stronger.
             let margin = grip_margin(player_strength, h.strength, hands_on.len() as u32, 1.0);
+            for &i in &hands_on {
+                hold.kept[i] = margin > 0.0;
+            }
             if margin > 0.0 {
                 let gaps: Vec<Vec3> = hands_on.iter().filter_map(|&i| hold.gaps[i].filter(|g| g.0 == actor).map(|g| g.1)).collect();
                 let pull = if gaps.is_empty() { Vec3::ZERO } else { gaps.iter().sum::<Vec3>() / gaps.len() as f32 };
                 let limit = grip_speed_limit(margin, h.health, ap_share, h.teammate);
+                kept_to = Some(kept_to.map_or(limit, |k| k.min(limit)));
                 h.drag.update(Vec2::new(pull.x, pull.y), player_velocity, limit, dt);
+                let twist = match (hold.gaps[0], hold.gaps[1]) {
+                    (Some((a, ga)), Some((b, gb))) if a == actor && b == actor => {
+                        let hands = hold.targets[0] - hold.targets[1];
+                        twist_of((hands - (ga - gb)).truncate(), hands.truncate())
+                    }
+                    _ => 0.0,
+                };
+                let current = sim.world.peek(FormId(actor)).map(|r| r.rot[2]);
                 if let Some(root) = root.as_deref_mut() {
+                    if let Some(heading) = current.and_then(|c| h.drag.turn(c, twist, h.fighting, dt)) {
+                        root.headings.insert(actor, heading);
+                    }
                     let v = h.drag.velocity;
                     root.npcs.insert(actor, v.to_array());
                     if v != Vec2::ZERO {
@@ -587,6 +677,13 @@ pub fn manhandle(
         if is_held || h.anger.anger > 0.0 {
             m.actors.insert(actor, h);
         }
+    }
+    m.brake = match kept_to {
+        Some(limit) => [limit, 1.0],
+        None => [m.brake[0], (m.brake[1] - dt / BRAKE_FADE).max(0.0)],
+    };
+    if let Some(root) = root.as_deref_mut().filter(|_| m.brake[1] > 0.0) {
+        root.player_brake = Some(m.brake);
     }
     if m.owed >= 1.0 {
         let points = m.owed.floor();
@@ -643,13 +740,13 @@ pub fn manhandle(
     // Shoves: an open hand, the weapon holstered, moving fast into a living actor.
     m.shove_wait = (m.shove_wait - dt).max(0.0);
     let weapon_out = control.as_ref().is_some_and(|c| c.weapon_out);
-    if m.shove_wait <= 0.0 && !weapon_out {
+    if m.shove_wait <= 0.0 && !weapon_out && own.living() {
         if let Some(mut phys) = phys {
             for i in 0..2 {
                 let grip = if i == 0 { vr.grip_l } else { vr.grip_r };
                 let holds_object = grabs.as_ref().is_some_and(|g| g.held[i].is_some());
                 let Some(at) = hands[i] else { continue };
-                if held[i].is_some() || holds_object || grip > 0.4 {
+                if held[i].is_some() || holds_object || grip > 0.4 || !own.takes(i) {
                     continue;
                 }
                 let v = m.motion[i].average();
@@ -697,6 +794,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_best_fame_without_infamy_idolizes() {
+        assert!(idolizes([0.0, 100.0], 100.0));
+        assert!(idolizes([14.0, 100.0], 100.0));
+        assert!(!idolizes([15.0, 100.0], 100.0), "some infamy");
+        assert!(!idolizes([0.0, 99.0], 100.0), "liked, not idolized");
+        assert!(!idolizes([0.0, 0.0], 0.0), "no reputation at all");
+    }
+
+    #[test]
     fn a_foolhardy_aggressive_actor_with_nothing_to_say_attacks_others_complain() {
         let hot = Temper { aggression: 1.0, confidence: 4.0, can_comment: true, ..default() };
         assert_eq!(response(&hot), Response::Attack);
@@ -727,6 +833,42 @@ mod tests {
         }
         assert_eq!(d.velocity, Vec2::ZERO, "back within the band it stops");
         assert!(drag_max_speed(100.0) <= 4.0 * UPM + 1e-3);
+    }
+
+    #[test]
+    fn a_dragged_actor_turns_to_the_move_or_with_both_hands() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        // Dragged east, facing north: it turns right, 2 radians a second.
+        let mut d = Drag { velocity: Vec2::new(100.0, 0.0), ..default() };
+        let h = d.turn(0.0, 0.0, false, 0.1).unwrap();
+        assert!((h - 0.2).abs() < 1e-5, "{h}");
+        for _ in 0..20 {
+            d.turn(0.0, 0.0, false, 0.1);
+        }
+        assert!((d.heading.unwrap() - FRAC_PI_2).abs() < 1e-4);
+        // Dragged backwards: its back to the move, it does not turn round.
+        let mut d = Drag { velocity: Vec2::new(0.0, -100.0), ..default() };
+        assert!(d.turn(0.0, 0.0, false, 0.1).unwrap().abs() < 1e-4);
+        // Standing: held at its heading, a fighter left to face its target.
+        let mut d = Drag::default();
+        assert_eq!((d.turn(1.0, 0.0, false, 0.1), d.turn(2.0, 0.0, false, 0.1)), (Some(1.0), Some(1.0)));
+        assert_eq!(Drag::default().turn(1.0, 0.0, true, 0.1), None);
+        // Both hands: from side by side to one behind the other, a quarter turn right.
+        let twist = twist_of(Vec2::new(-20.0, 0.0), Vec2::new(0.0, 20.0));
+        assert!((twist - FRAC_PI_2).abs() < 1e-5);
+        assert_eq!(twist_of(Vec2::new(-2.0, 0.0), Vec2::new(0.0, 20.0)), 0.0);
+        assert!((Drag::default().turn(0.0, twist, true, 0.1).unwrap() - 0.2).abs() < 1e-5);
+        assert!(heading_delta(0.0, PI).abs() > 3.0);
+    }
+
+    #[test]
+    fn the_player_goes_no_faster_than_what_it_drags() {
+        use nvf_play::codemod_p4a::braked;
+        let near = |v: [f32; 2], want: f32| (v[0] - want).abs() < 1e-3 && v[1] == 0.0;
+        assert!(near(braked([300.0, 0.0], Some([100.0, 1.0])), 100.0));
+        assert!(near(braked([300.0, 0.0], Some([100.0, 0.5])), 200.0));
+        assert_eq!(braked([60.0, 0.0], Some([100.0, 1.0])), [60.0, 0.0]);
+        assert_eq!(braked([300.0, 0.0], None), [300.0, 0.0]);
     }
 
     #[test]

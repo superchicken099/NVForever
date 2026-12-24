@@ -549,6 +549,8 @@ impl From<&NifSurfaceBlendColour> for NifSurfaceBlendKey {
             facegen: false,
             depth_write: s.depth_write,
             first_person: s.first_person,
+            // The headset's room scenes (vr/room_scene.rs) have ordinary materials only.
+            over_world: false,
             add_linear: s.add_linear,
             pipboy_screen: s.pipboy_screen,
             anti_tiling: s.anti_tiling && crate::terrain_sampling::repeat_valid(s.terrain_repeat),

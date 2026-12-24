@@ -207,6 +207,14 @@ fn state_of(phase: nvf_play::pipboy::Phase) -> PipState {
     }
 }
 
+/// The right grip and the left stick for the Pip-Boy's hotkeys (nvf_play `hotkey_panel`).
+pub fn hotkey_hand(vr: Res<super::input::VrInput>, mut hold: ResMut<nvf_play::pipboy::hotkey_panel::HotkeyHold>) {
+    let hand = nvf_play::pipboy::hotkey_panel::HandWheel { grip: vr.grip_r > 0.4, stick: vr.move_stick };
+    if hold.hand != Some(hand) {
+        hold.hand = Some(hand);
+    }
+}
+
 /// Before the pad is fed: the gaze, the size, and the light (module notes).
 #[allow(clippy::too_many_arguments)]
 pub fn wrist(
@@ -216,7 +224,7 @@ pub fn wrist(
     pip: Option<Res<nvf_play::pipboy::PipBoy>>,
     play: Option<Res<State<nvf_play::PlayState>>>,
     paused: Option<Res<nvf_play::pause::Paused>>,
-    vats: Option<Res<nvf_play::vats_mode::VatsMode>>,
+    (vats, wheel): (Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::weapon_wheel::HandWheel>>),
     mut light: Option<ResMut<nvf_play::flashlight::Flashlight>>,
     time: Res<Time<Real>>,
     comfort: Res<super::comfort::VrComfort>,
@@ -236,7 +244,10 @@ pub fn wrist(
         _ => false,
     };
     let gripped = vr.grip_l > 0.6;
-    let can_open = playing && !gripped && !w.right_at_wrist;
+    // An aid item in the left hand is looked at, and its cap is near the wrist (Reborn's
+    // `m_consumables->busy()`): neither the screen nor the light.
+    let item = wheel.is_some_and(|w| w.in_hand.is_some());
+    let can_open = playing && !gripped && !w.right_at_wrist && !item;
     let can_close = pip.open();
     let request = w.gaze.update(head, screen, pip_state, can_open, can_close, dt);
     // It grows while it opens and is open, and goes back once the player looks away and it
@@ -266,7 +277,7 @@ pub fn wrist(
     }
     // The light: the right grip pressed at the left wrist while playing.
     let grip = vr.grip_r > 0.6;
-    if grip && !w.grip_was && w.right_at_wrist && playing {
+    if grip && !w.grip_was && w.right_at_wrist && playing && !item {
         if let Some(l) = light.as_deref_mut() {
             l.toggle();
             say(3, &mut w.said, "the right hand at the left wrist switches the Pip-Boy light");

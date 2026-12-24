@@ -83,12 +83,13 @@ pub(super) fn input(
     time: AidTime,
     mut pin: ResMut<PadPin>,
     mut out: MessageWriter<LockpickInput>,
+    hand: Option<Res<super::HandLock>>,
 ) {
     let session = screen.0.as_ref().map(|s| (s.reference.0, s.opened.to_bits()));
     if pin.session != session {
         *pin = PadPin { session, ..default() };
     }
-    let active = touch::picking(&screen) && controls.controller() && !controls.suppressed() && pads.iter().next().is_some();
+    let active = touch::picking(&screen) && !hand.is_some_and(|h| h.on) && controls.controller() && !controls.suppressed() && pads.iter().next().is_some();
     let stick = crate::pad::stick(&pads, false);
     let trigger = pads.iter().map(|p| p.get(GamepadButton::RightTrigger2).unwrap_or(0.0)).fold(0.0_f32, f32::max);
     let (turn, _) = frame(&mut pin, active, stick, trigger, time.delta_secs_f64() as f32);

@@ -779,7 +779,6 @@ fn write(
     mut menu_tiles: MenuTiles,
     mut mods_entry: ResMut<crate::pause::ModsEntry>,
     mut start_names: Local<mods::KeptNames>,
-    (head_meters, mut meters_told): (Option<Res<crate::hud::HeadHudMeters>>, Local<bool>),
 ) {
     let Some(rt) = script.rt.as_mut() else { return };
     let before = counts_on().then(|| rt.game.ui_tree.trait_write_counts());
@@ -886,15 +885,6 @@ fn write(
             // (`vanilla::write_breath`, hud.md §14.12).
             let used = hud.breath.as_ref().map_or(0.0, |b| 1.0 - f64::from(b.share()));
             vanilla::write_breath(&mut rt.game.ui_tree, shown.breath, used);
-            // VR with the HUD split between head and hand: the meters where the head panel
-            // shows them (`vanilla::write_meters_column`).
-            if head_meters.is_some_and(|m| m.on) {
-                let placed = vanilla::write_meters_column(&mut rt.game.ui_tree);
-                if !*meters_told && !placed.is_empty() {
-                    *meters_told = true;
-                    info!("VR: the HUD's {} moved to where the head panel shows them (radiation and XP in a column in the messages' row, sneak and breath below the middle)", placed.join(", "));
-                }
-            }
         }
     }
     tell_counts(before, &rt.game, &fonts, false);

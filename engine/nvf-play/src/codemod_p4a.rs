@@ -493,6 +493,23 @@ pub struct RootMotionOverride {
     /// attack clip's travel does (`nvforever::residents` `Core::carry`); one
     /// stays listed while the motion carries it, its character the mod's.
     pub carried: HashMap<u32, [f32; 2]>,
+    /// Actors turned this frame (radians, clockwise from north), whatever their walk or
+    /// their AI turns them to: held by VR's hands (nvforever vr/manhandle.rs).
+    pub headings: HashMap<u32, f32>,
+    /// The player held back by an actor VR's hands drag: the speed (game units per second)
+    /// it is kept to on foot, and how much of that applies, 1 to 0.
+    pub player_brake: Option<[f32; 2]>,
+}
+
+/// The player's speed `[x, y]` under [`RootMotionOverride::player_brake`] (FNVVR Reborn's
+/// `vrNpcPlayerMoveFactor`).
+pub fn braked([x, y]: [f32; 2], brake: Option<[f32; 2]>) -> [f32; 2] {
+    let speed = x.hypot(y);
+    let k = match brake {
+        Some([limit, share]) if share > 0.0 && speed > limit && speed > 0.0 => 1.0 - (1.0 - limit / speed) * share,
+        _ => 1.0,
+    };
+    [x * k, y * k]
 }
 
 /// The least speed (units/s) of a mod's root motion that carries an NPC
@@ -1399,6 +1416,8 @@ pub fn motion_prepare(
     root.player_view = None;
     root.npcs.clear();
     root.carried.clear();
+    root.headings.clear();
+    root.player_brake = None;
     let hits: Vec<_> = hits.read().copied().collect();
     let pushes: Vec<_> = pushes.read().copied().collect();
     let mut hit_events = hit_events(&hits, &pushes, &frame.death_holds);

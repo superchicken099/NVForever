@@ -7,8 +7,11 @@
 //!
 //! The actor gets the powered rig the code mods' physical rig builds (codemod_rig.rs: its
 //! ragdoll on the living hit layer, every body following its bone), held by the engine
-//! (`Phase4aBridge::hold_engine_rig`). The touched body and its joint parent go limp, and
-//! the touched body is pulled to where the hand holds it each frame (its velocity set
+//! (`Phase4aBridge::hold_engine_rig`). The touched body goes limp with what it hangs from, up
+//! to the first body other limbs hang from too: that one keeps its animation, so the rest of
+//! the actor keeps its pose (Reborn's `vrLimbLoosen` leaves it half its drive [design: here
+//! all of it]; limp, the chest folded over backwards by an arm held [observed: rig
+//! 2026-12-23]). The touched body is pulled to where the hand holds it each frame (its velocity set
 //! towards that place over [`PULL_TIME`]), as Reborn's stiffer spring on the held body with
 //! the limb's drive weights lowered. The actor's root body stays animated, so the actor is
 //! never knocked down by it. What the hands do to the actor beyond the limb (its temper,
@@ -34,6 +37,17 @@ const GRIP_OFF: f32 = 0.4;
 pub const PULL_TIME: f32 = 0.08;
 /// The fastest the pull moves it, game units a second.
 const PULL_MOST: f32 = 900.0;
+/// How far the held body gets from where the hand would have it before the actor has pulled
+/// free, metres (Reborn's `PullFreeStretch`): the player walked off from one the grip cannot
+/// drag, or it walked off itself. One the grip keeps in place follows from further
+/// (`MaxStretch`, 96 game units).
+const PULL_FREE: f32 = 0.6;
+const PULL_FREE_KEPT: f32 = 96.0 / UNITS_PER_METER;
+
+/// Whether a body held `gap` game units from its place in the hand is lost to it.
+pub fn pulled_free(gap: f32, kept: bool) -> bool {
+    gap > UNITS_PER_METER * if kept { PULL_FREE_KEPT } else { PULL_FREE }
+}
 /// Seconds the rig is kept after the limb is let go: its ease back into the animation.
 const KEEP_AFTER: f32 = 0.5;
 /// Seconds to wait for the rig to be built.
@@ -69,6 +83,10 @@ pub struct Hold {
     /// Per hand, the actor its limb is held of and how far the hand has taken the held body
     /// from where it is (game units), this frame.
     pub gaps: [Option<(u32, Vec3)>; 2],
+    /// Where that hand would have the held body (game space).
+    pub targets: [Vec3; 2],
+    /// Per hand, the grip is strong enough to keep the actor in place (vr/manhandle.rs).
+    pub kept: [bool; 2],
     /// Per hand, an actor let go of this frame.
     pub let_go: [Option<u32>; 2],
     force_off: [bool; 2],
@@ -91,7 +109,8 @@ impl Hold {
 }
 
 /// The body nearest `point` among `bodies` (game space), not the root (the body with no
-/// parent); with the limb that goes with it: it and its parent, unless that is the root.
+/// parent); with the limb that goes with it: it and what it hangs from, up to the root or a
+/// body with other limbs (the chest).
 pub fn limb_at(point: Vec3, bodies: &[Option<Vec3>], parents: &[i32]) -> Option<(u16, Vec<u16>)> {
     let (i, _) = bodies
         .iter()
@@ -100,10 +119,11 @@ pub fn limb_at(point: Vec3, bodies: &[Option<Vec3>], parents: &[i32]) -> Option<
         .map(|(i, b)| (i, b.unwrap().distance(point)))
         .min_by(|a, b| a.1.total_cmp(&b.1))?;
     let mut limp = vec![i as u16];
-    if let Some(&p) = parents.get(i).filter(|p| **p >= 0) {
-        if parents.get(p as usize).is_some_and(|pp| *pp >= 0) {
-            limp.push(p as u16);
-        }
+    let mut body = parents[i];
+    // No further than there are bodies, whatever the parents say.
+    while limp.len() < parents.len() && parents.get(body as usize).is_some_and(|p| *p >= 0) && parents.iter().filter(|p| **p == body).count() == 1 {
+        limp.push(body as u16);
+        body = parents[body as usize];
     }
     Some((i as u16, limp))
 }
@@ -118,17 +138,16 @@ pub fn pull(pos: Vec3, vel: Vec3, target: Vec3) -> Vec3 {
 pub fn limb_hold(
     vr: Res<VrInput>,
     state: Res<VrState>,
-    control: Option<Res<nvf_play::control::PlayerControl>>,
     (play, paused): (Option<Res<State<nvf_play::PlayState>>>, Option<Res<nvf_play::pause::Paused>>),
     (bridge, frame, phys): (Option<Res<Phase4aBridge>>, Option<ResMut<MotionFrame>>, Option<ResMut<PhysState>>),
     time: Res<Time<Real>>,
+    hands: Res<super::hands::VrHands>,
     mut h: ResMut<Hold>,
 ) {
     let (Some(bridge), Some(mut frame), Some(mut phys)) = (bridge, frame, phys) else { return };
     let dt = time.delta_secs();
     let now = time.elapsed_secs();
     let playing = play.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing) && !paused.is_some_and(|p| p.0);
-    let weapon_out = control.as_ref().is_some_and(|c| c.weapon_out);
     let h = &mut *h;
     h.gaps = [None; 2];
     h.let_go = [None; 2];
@@ -136,20 +155,28 @@ pub fn limb_hold(
         let grip = if i == 0 { vr.grip_l } else { vr.grip_r };
         let was = h.grip[i];
         h.grip[i] = if was { grip > GRIP_OFF } else { grip > GRIP_ON };
-        let pressed = h.grip[i] && !was;
         // Let go by vr/manhandle.rs: held off until the grip is let go and pressed again.
+        // Before the press is read: a grip still held is no new press, or the hand took hold
+        // again every other frame.
         if h.force_off[i] {
             h.force_off[i] = grip > GRIP_OFF;
             h.grip[i] = false;
         }
+        let pressed = h.grip[i] && !was;
         let pose = vr.frame(i).filter(|_| state.tracking && playing);
         let hand_world = pose.map(|p| state.to_world(&p));
         let hand_game = hand_world.map(|w| (Vec3::from(nvf_play::space::to_game(w.translation)), game_rotation(w.rotation)));
         // Let go: the grip, the hand lost, play stopped, or the rig gone (a corpse now).
         let gone = h.hands[i].actor().is_some_and(|a| bridge.rig_layout(a).is_none() && matches!(h.hands[i], Hand::Holding { .. }));
-        if h.hands[i].actor().is_some() && (!h.grip[i] || hand_game.is_none() || gone) {
-            if let Hand::Holding { actor, limp, .. } = std::mem::take(&mut h.hands[i]) {
+        // Or the hand no longer free for it, or the living not to be held.
+        let free = hands.takes(i) && hands.living();
+        if h.hands[i].actor().is_some() && (!h.grip[i] || hand_game.is_none() || gone || !free) {
+            if let Hand::Holding { actor, mut limp, .. } = std::mem::take(&mut h.hands[i]) {
                 h.let_go[i] = Some(actor);
+                // What the other hand holds too stays limp.
+                if let Hand::Holding { actor: other, limp: theirs, .. } = &h.hands[1 - i] {
+                    limp.retain(|b| *other != actor || !theirs.contains(b));
+                }
                 frame.rig.push((MOD_ID.into(), RigCommand::SetModes { actor, modes: limp.iter().map(|&b| (b, BodyMode::Kinematic)).collect() }));
                 info!("VR: the {} hand let go of actor {actor:08X}'s limb", side(i));
                 h.leaving.push((actor, now + KEEP_AFTER));
@@ -161,7 +188,8 @@ pub fn limb_hold(
         let Some((hand_at, hand_rot)) = hand_game else { continue };
         let fwd = hand_world.map_or(Vec3::NEG_Z, |w| w.rotation * Vec3::NEG_Z);
         match h.hands[i].clone() {
-            Hand::Free if pressed && !(i == 1 && weapon_out) => {
+            // A fist closing as it lands is a punch, not a grab (vr/hands.rs `may_take`).
+            Hand::Free if pressed && free => {
                 // The game's forward in game space from the hand's pointing.
                 let tip = Vec3::from(nvf_play::space::to_game(hand_world.unwrap().translation + fwd * (REACH * UNITS_PER_METER)));
                 let back = hand_at - (tip - hand_at) * (0.05 / REACH);
@@ -207,6 +235,7 @@ pub fn limb_hold(
                                     layout.bodies.get(body as usize).map_or("?", |s| s.as_str()),
                                     limp.len()
                                 );
+                                h.kept[i] = false;
                                 h.hands[i] = Hand::Holding { actor, body, limp, offset };
                             }
                             None => h.hands[i] = Hand::Free,
@@ -227,7 +256,13 @@ pub fn limb_hold(
                 let Some(n) = phys.world.ragdoll_nodes(actor).and_then(|n| n.get(body as usize).copied().flatten()) else { continue };
                 let mass = bridge.rig_layout(actor).and_then(|l| l.masses.get(body as usize).copied()).filter(|m| *m > 0.0).unwrap_or(5.0);
                 let pos = Vec3::from(n.translation);
+                if pulled_free(pos.distance(hand_at + hand_rot * offset), h.kept[i]) {
+                    info!("VR: actor {actor:08X} pulled free of the {} hand", side(i));
+                    h.release(i);
+                    continue;
+                }
                 h.gaps[i] = Some((actor, hand_at + hand_rot * offset - pos));
+                h.targets[i] = hand_at + hand_rot * offset;
                 let dv = pull(pos, Vec3::from(n.linvel), hand_at + hand_rot * offset);
                 frame.rig.push((MOD_ID.into(), RigCommand::Impulse { actor, body, point: n.translation, impulse: (dv * mass).to_array() }));
                 if !h.said[1] {
@@ -272,14 +307,32 @@ mod tests {
 
     #[test]
     fn the_hand_takes_the_nearest_limb_and_the_one_it_hangs_from_never_the_root() {
-        // 0 pelvis (root), 1 spine, 2 upper arm, 3 forearm.
-        let parents = [-1, 0, 1, 2];
-        let bodies = [Some(Vec3::ZERO), Some(Vec3::Z * 20.0), Some(Vec3::new(10.0, 0.0, 40.0)), Some(Vec3::new(25.0, 0.0, 40.0))];
+        // 0 pelvis (root), 1 spine, 2 upper arm, 3 forearm, 4 head.
+        let parents = [-1, 0, 1, 2, 1];
+        let bodies = [Some(Vec3::ZERO), Some(Vec3::Z * 20.0), Some(Vec3::new(10.0, 0.0, 40.0)), Some(Vec3::new(25.0, 0.0, 40.0)), Some(Vec3::Z * 60.0)];
         let (body, limp) = limb_at(Vec3::new(26.0, 0.0, 41.0), &bodies, &parents).unwrap();
         assert_eq!((body, limp), (3, vec![3, 2]));
         // At the pelvis: the spine, alone (its parent is the root).
         let (body, limp) = limb_at(Vec3::new(0.0, 0.0, 5.0), &bodies, &parents).unwrap();
         assert_eq!((body, limp), (1, vec![1]));
+    }
+
+    #[test]
+    fn the_limb_ends_at_the_chest_other_limbs_hang_from() {
+        // 0 pelvis (root), 1 chest, 2 upper arm, 3 forearm, 4 hand, 5 head.
+        let parents = [-1, 0, 1, 2, 3, 1];
+        let bodies: Vec<Option<Vec3>> = (0..6).map(|i| Some(Vec3::X * 10.0 * i as f32)).collect();
+        assert_eq!(limb_at(Vec3::X * 40.0, &bodies, &parents), Some((4, vec![4, 3, 2])), "a hand takes the whole arm along");
+        assert_eq!(limb_at(Vec3::X * 20.0, &bodies, &parents), Some((2, vec![2])), "an upper arm not the chest");
+        assert_eq!(limb_at(Vec3::X * 50.0, &bodies, &parents), Some((5, vec![5])));
+        assert_eq!(limb_at(Vec3::X * 10.0, &bodies, &parents), Some((1, vec![1])));
+    }
+
+    #[test]
+    fn an_actor_pulls_free_past_an_arm_s_length_unless_the_grip_keeps_it() {
+        let m = UNITS_PER_METER;
+        assert!(!pulled_free(0.55 * m, false) && pulled_free(0.65 * m, false));
+        assert!(!pulled_free(1.3 * m, true) && pulled_free(1.4 * m, true));
     }
 
     #[test]

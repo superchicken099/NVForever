@@ -15,10 +15,19 @@
 //! - The rest of the HUD (messages, the crosshair, the sneak state) stays on the panel in
 //!   front of the head, cut above the parts the hand shows; its upper half (the messages and
 //!   objectives in the top left corner) moved a sixth of the panel's width towards the
-//!   middle, so a corner is not too far to the side to read (Reborn's vr_head_hud.h).
+//!   middle, so a corner is not too far to the side to read, down to under the objectives
+//!   when they reach past the middle (Reborn's vr_head_hud.h, [`head_layout`]).
+//! - The radiation meter moves towards the middle from the other side, as far as the messages
+//!   leave room, and the experience meter stands under it instead of in the bottom right
+//!   corner; the sneak word and the breath meter stand just below the crosshair's square
+//!   instead of at the top (Reborn's vr_hud_meters.h). [design: Reborn moves the HUD's tiles;
+//!   here the panel shows their parts of the image elsewhere, the same for the hand-built HUD
+//!   and one drawn from a mod's HUD file.]
 //!
-//! - The prompt goes to the hand nearest what it names, moving to the other hand only once
-//!   that one is 5 cm nearer (Reborn's `VrPromptHand`, `SwitchMargin`); at the left hand the
+//! - The prompt goes to the hand whose ray named what it shows (nvf_play
+//!   `activate::TargetHand`: of two that reach something, the one pointing where the player
+//!   looks); without the hands' rays to the one nearest it, moving to the other hand only
+//!   once that one is 5 cm nearer (Reborn's `VrPromptHand`, `SwitchMargin`). At the left hand the
 //!   left hand's X activates and the prompt names it (`VrPromptIcon`, `VrActionFilter`;
 //!   nvf_play `activate::prompt_at_left`, vr/input.rs `feed_gamepad`).
 //! - The weapon wheel (the right stick held down, vr/hands.rs) stands where the right hand was
@@ -111,7 +120,7 @@ pub fn crop_of(r: Rect, margin: f32, size: UVec2) -> Option<[i32; 4]> {
     (r.width() >= 1.0 && r.height() >= 1.0).then(|| [r.min.x.floor() as i32, r.min.y.floor() as i32, r.width().ceil() as i32, r.height().ceil() as i32])
 }
 
-fn posef(t: &Transform) -> xr::Posef {
+pub(super) fn posef(t: &Transform) -> xr::Posef {
     xr::Posef {
         orientation: xr::Quaternionf { x: t.rotation.x, y: t.rotation.y, z: t.rotation.z, w: t.rotation.w },
         position: xr::Vector3f { x: t.translation.x, y: t.translation.y, z: t.translation.z },
@@ -137,6 +146,10 @@ pub struct HandHud {
     /// The prompt is at the left hand (Reborn's `VrPromptHand`), while it shows.
     pub prompt_left: bool,
     prompt_hand: usize,
+    /// How the head panel shows the picture, for what is hung on things in view
+    /// (`nvf_play::panel_sight::Panel::moved`, `shown`).
+    pub moved: (f32, f32),
+    pub shown: f32,
 }
 
 /// How much nearer the other hand must be before the prompt moves to it, metres (Reborn's
@@ -163,6 +176,12 @@ pub fn prompt_hand(hands: [Option<&Transform>; 2], target: Option<Vec3>, was: us
 /// fork, vr_head_hud.h `vrComputeHeadHudLayout`; vr_stereo_renderer.h `hudMessagesOffset`
 /// 0.25 m over `hudWidth` 1.5 m].
 pub const MESSAGES_SHIFT: f32 = 0.25 / 1.5;
+/// Between the messages or objectives and what stands beside or below them, interface units
+/// (Reborn's `HudCornerGap`).
+const CORNER_GAP: f32 = 10.0;
+/// The experience meter's top on the head panel, interface units: the messages' row (40) and
+/// the radiation meter's height (Reborn's `VrRadiationMeterHeight`, 120).
+const XP_TOP: f32 = 160.0;
 /// Half the side of the square in the panel's middle that is the crosshair's, interface
 /// units (of 960 high): it is cut out of the head panel and hung where the gun points
 /// [owner 2026-12-21: "move the reticle so that it follows where my gun points"].
@@ -192,6 +211,68 @@ pub fn around(crop: [i32; 4], hole: [i32; 4]) -> Vec<[i32; 4]> {
         .into_iter()
         .filter(|p| p[2] > 0 && p[3] > 0)
         .collect()
+}
+
+/// The parts of `crop` outside all of `holes`, in as few pieces as rows of them allow (each
+/// is a layer of its own to the headset, which takes a limited number).
+pub fn without(crop: [i32; 4], holes: &[[i32; 4]]) -> Vec<[i32; 4]> {
+    let [x, y, w, h] = crop;
+    let mut edges: Vec<i32> = holes.iter().flat_map(|o| [o[1], o[1] + o[3]]).filter(|e| (y + 1..y + h).contains(e)).chain([y, y + h]).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    // Each band of rows between two edges: its free stretches, from the left.
+    let mut bands: Vec<(i32, i32, Vec<(i32, i32)>)> = Vec::new();
+    for e in edges.windows(2) {
+        let mut cut: Vec<(i32, i32)> = holes.iter().filter(|o| o[1] < e[1] && o[1] + o[3] > e[0]).map(|o| (o[0].max(x), (o[0] + o[2]).min(x + w))).filter(|c| c.1 > c.0).collect();
+        cut.sort_unstable();
+        let mut free = Vec::new();
+        let mut from = x;
+        for (a, b) in cut {
+            if a > from {
+                free.push((from, a));
+            }
+            from = from.max(b);
+        }
+        if from < x + w {
+            free.push((from, x + w));
+        }
+        match bands.last_mut() {
+            Some(last) if last.2 == free => last.1 = e[1],
+            _ => bands.push((e[0], e[1], free)),
+        }
+    }
+    bands.into_iter().flat_map(|(top, bottom, free)| free.into_iter().map(move |(a, b)| [a, top, b - a, bottom - top])).collect()
+}
+
+/// Which parts of the image the head panel shows, and where on it (both pixels: x, y, width,
+/// height): Reborn's `vrComputeHeadHudLayout`, `VrHudMeters`. `cut`: the row the wrist's pieces
+/// begin at; `holes`: what is shown elsewhere or not at all. And the messages' move: the row
+/// above which they are, and how far right they go.
+fn head_layout(places: &nvf_play::hud::HudPlaces, image: UVec2, cut: i32, mut holes: Vec<[i32; 4]>) -> (Vec<([i32; 4], [i32; 4])>, (i32, i32)) {
+    let (w, h) = (image.x as i32, image.y as i32);
+    let unit = image.y.max(1) as f32 / 960.0;
+    let px = |units: f32| (units * unit).round() as i32;
+    let crop = |r: Option<Rect>| r.and_then(|r| crop_of(r, MARGIN * unit, image));
+    let (radiation, xp, sneak) = (crop(places.radiation), crop(places.xp), crop(places.sneak));
+    // Room between the messages and the meters, shared by both moves: the meters give theirs
+    // up first, then the messages.
+    let shift = ((MESSAGES_SHIFT * w as f32).round() as i32).clamp(0, w / 2);
+    let corner_right = places.corner.map_or(0, |c| c.max.x as i32 + px(CORNER_GAP));
+    let room = [radiation, xp].iter().flatten().map(|c| c[0]).min().map_or(shift, |left| (left - corner_right).max(0));
+    let corner_shift = shift.min(room);
+    let meters_shift = shift.min(room - corner_shift);
+    // The row above which the messages move: above the crosshair's square [design: Reborn's
+    // middle], or under the objectives when they reach further, never into the subtitles.
+    let middle = (h / 2 - px(CROSSHAIR_CLEAR)).clamp(0, cut);
+    let split = places.corner.map_or(middle, |c| middle.max(c.max.y as i32 + px(CORNER_GAP)));
+    let split = places.subtitles.map_or(split, |s| split.min(s.min.y as i32)).clamp(middle, cut);
+    holes.extend([radiation, xp, sneak].into_iter().flatten());
+    let mut out: Vec<_> = without([0, 0, w, split], &holes).into_iter().map(|c| (c, [c[0] + corner_shift, c[1], c[2], c[3]])).collect();
+    out.extend(without([0, split, w, cut - split], &holes).into_iter().map(|c| (c, c)));
+    out.extend(radiation.map(|c| (c, [c[0] - meters_shift, c[1], c[2], c[3]])));
+    out.extend(xp.map(|c| (c, [c[0] - meters_shift, px(XP_TOP), c[2], c[3]])));
+    out.extend(sneak.map(|c| (c, [c[0], h / 2 + px(CROSSHAIR_CLEAR), c[2], c[3]])));
+    (out, (split, corner_shift))
 }
 
 /// The whole panel but the crosshair's square (the HUD not split over the hand).
@@ -229,7 +310,7 @@ pub fn quads(
     image: UVec2,
     hands: [Option<&Transform>; 2],
     head: &Transform,
-    (wheel_at, target): (Option<Vec3>, Option<Vec3>),
+    (wheel_at, target, picked): (Option<Vec3>, Option<Vec3>, Option<usize>),
     dt: f32,
 ) -> Vec<PanelQuad> {
     let right = hands[1];
@@ -240,34 +321,31 @@ pub fn quads(
     let action = places.action.and_then(|r| crop_of(r, margin, image));
     let prompt = places.prompt.and_then(|r| crop_of(r, margin, image));
     let wheel = places.wheel.filter(|_| wheel_at.is_some()).and_then(|r| crop_of(r, 0.0, image));
-    // The head panel: above everything the hand shows, without the wheel's rows.
+    // The head panel: above the wrist's pieces (the bottom corners'), without the wheel's rows
+    // and without the prompt's and the ammunition label's own places: what stands under those,
+    // the subtitles, stays.
     let label = places.label.and_then(|r| crop_of(r, 0.0, image));
-    let cut = [health, action, prompt, label].iter().flatten().map(|c| c[1]).min().unwrap_or(image.y as i32).clamp(0, image.y as i32);
-    let rows: Vec<(i32, i32)> = match wheel {
-        Some(c) => vec![(0, c[1].min(cut)), ((c[1] + c[3]).max(0), cut)],
-        None => vec![(0, cut)],
+    let cut = [health, action].iter().flatten().map(|c| c[1]).min().unwrap_or(image.y as i32).clamp(0, image.y as i32);
+    // The hand the prompt goes to: with neither tracked it stays on the head panel.
+    let prompt_at = prompt.and_then(|_| picked.filter(|&i| hands[i].is_some()).or_else(|| prompt_hand(hands, target, hud.prompt_hand)));
+    let square = crosshair_square(image, places.prompt);
+    let mut holes: Vec<[i32; 4]> = match prompt.filter(|_| prompt_at.is_some()) {
+        // The prompt stands right under the crosshair's square: one hole, fewer parts.
+        Some(p) if p[1] <= square[1] + square[3] + (CROSSHAIR_CLEAR * unit) as i32 && p[0] < square[0] + square[2] && p[0] + p[2] > square[0] => {
+            let (left, right) = (p[0].min(square[0]), (p[0] + p[2]).max(square[0] + square[2]));
+            vec![[left, square[1], right - left, p[1] + p[3] - square[1]]]
+        }
+        p => [Some(square), p].into_iter().flatten().collect(),
     };
-    let (w, h) = (image.x as i32, image.y as i32);
-    // Above the crosshair's square in the middle [design].
-    let split = ((h as f32 / 2.0 - CROSSHAIR_CLEAR * unit) as i32).clamp(0, cut);
-    let shift = ((MESSAGES_SHIFT * w as f32).round() as i32).clamp(0, w / 2);
-    for (a, b) in rows.into_iter().filter(|(a, b)| b > a) {
-        // The top left corner's messages and objectives move towards the middle (Reborn's
-        // head HUD): the image's upper half is drawn [`MESSAGES_SHIFT`] of the panel's width
-        // to the right, the rest where it is.
-        let top_end = b.min(split);
-        if top_end > a && w > shift {
-            let from = [0, a, w - shift, top_end - a];
-            let (pose, size) = panel_part(head_panel.0, head_panel.1, image, [shift, a, w - shift, top_end - a]);
-            out.push(PanelQuad { pose: posef(&pose), size, crop: Some(from), solid: false });
-        }
-        let low = a.max(split);
-        if b > low {
-            for crop in around([0, low, w, b - low], crosshair_square(image, places.prompt)) {
-                let (pose, size) = panel_part(head_panel.0, head_panel.1, image, crop);
-                out.push(PanelQuad { pose: posef(&pose), size, crop: Some(crop), solid: false });
-            }
-        }
+    holes.extend(label.filter(|_| hands[0].is_some()));
+    // The wheel's rows are not shown on the head panel.
+    holes.extend(wheel.map(|c| [0, c[1], image.x as i32, c[3]]));
+    let (parts, (split, shift)) = head_layout(places, image, cut, holes);
+    let whole = image.max(UVec2::ONE).as_vec2();
+    (hud.moved, hud.shown) = ((split as f32 / whole.y, shift as f32 / whole.x), cut as f32 / whole.y);
+    for (crop, at) in parts {
+        let (pose, size) = panel_part(head_panel.0, head_panel.1, image, at);
+        out.push(PanelQuad { pose: posef(&pose), size, crop: Some(crop), solid: false });
     }
     // The wheel where the hand opened it, facing the head.
     if let (Some(c), Some(at)) = (wheel, wheel_at) {
@@ -286,7 +364,7 @@ pub fn quads(
     // head.
     hud.prompt_left = false;
     if let Some(c) = prompt {
-        if let Some(i) = prompt_hand(hands, target, hud.prompt_hand) {
+        if let Some(i) = prompt_at {
             hud.prompt_hand = i;
             hud.prompt_left = i == 0;
             let hand = hands[i].expect("a tracked hand");
@@ -396,22 +474,95 @@ mod tests {
     #[test]
     fn playing_cuts_the_head_panel_above_the_hand_parts() {
         let places = nvf_play::hud::HudPlaces {
-            label: None,
             health: Some(Rect::new(40.0, 800.0, 400.0, 880.0)),
             action: Some(Rect::new(1200.0, 790.0, 1560.0, 880.0)),
             prompt: Some(Rect::new(700.0, 500.0, 900.0, 560.0)),
-            wheel: None,
+            ..default()
         };
         let head = Transform::from_translation(Vec3::new(0.0, 1.6, 0.0)).looking_to(Vec3::new(0.0, -1.0, -1.0), Vec3::Y);
         let pose = Transform::from_translation(Vec3::new(0.0, 1.6, -1.6));
         let right = Transform::from_translation(Vec3::new(0.2, 1.1, -0.3));
         let mut hud = HandHud::default();
-        let q = quads(&mut hud, &places, (&pose, Vec2::new(1.6, 0.9)), UVec2::new(1600, 900), [None, Some(&right)], &head, (None, None), 0.016);
+        let q = quads(&mut hud, &places, (&pose, Vec2::new(1.6, 0.9)), UVec2::new(1600, 900), [None, Some(&right)], &head, (None, None, None), 0.016);
         let top = q[0].crop.unwrap();
         assert_eq!(top[1], 0);
         assert!(top[3] < 500, "cut above the prompt: {top:?}");
         // The prompt follows the hand.
         assert!(q.iter().any(|p| p.crop.is_some_and(|c| c[1] >= 490 && c[1] < 500)));
+        // The subtitles' rows (y 605 to 720 of 960, 800 wide in the middle) stay on the head
+        // panel under it, whole, and nothing of the wrist's does.
+        let subtitles = |q: &[PanelQuad]| q.iter().filter_map(|p| p.crop).any(|c| c[1] <= 567 && c[1] + c[3] >= 675 && c[0] <= 400 && c[0] + c[2] >= 1200);
+        assert!(subtitles(&q), "{:?}", q.iter().map(|p| p.crop).collect::<Vec<_>>());
+        assert!(q.iter().filter_map(|p| p.crop).filter(|c| c[2] == 1600).all(|c| c[1] + c[3] <= 790));
+        // The headset takes 16 layers at least: these, the world's and a few more.
+        assert!(q.len() <= 10, "{} quads", q.len());
+        // The label over the left hand is another hole.
+        let places = nvf_play::hud::HudPlaces { label: Some(Rect::new(650.0, 700.0, 950.0, 740.0)), ..places };
+        let left = Transform::from_translation(Vec3::new(-0.2, 1.1, -0.3));
+        let q = quads(&mut hud, &places, (&pose, Vec2::new(1.6, 0.9)), UVec2::new(1600, 900), [Some(&left), Some(&right)], &head, (None, None, None), 0.016);
+        assert!(subtitles(&q) && q.len() <= 13, "{} quads", q.len());
+    }
+
+    #[test]
+    fn the_head_panel_brings_the_meters_and_the_messages_towards_the_middle() {
+        let image = UVec2::new(1600, 960);
+        let at = |parts: &[([i32; 4], [i32; 4])], y: i32, x: i32| parts.iter().find(|(c, _)| c[0] <= x && c[0] + c[2] > x && c[1] <= y && c[1] + c[3] > y).map(|(c, t)| [t[0] - c[0], t[1] - c[1]]);
+        let places = nvf_play::hud::HudPlaces { corner: Some(Rect::new(40.0, 40.0, 450.0, 200.0)), radiation: Some(Rect::new(1100.0, 30.0, 1590.0, 100.0)), ..default() };
+        let shift = (MESSAGES_SHIFT * 1600.0).round() as i32;
+        // Room enough for both: the messages go right, the meter left.
+        let parts = head_layout(&places, image, 960, vec![]).0;
+        assert_eq!(at(&parts, 100, 100), Some([shift, 0]));
+        assert_eq!(at(&parts, 60, 1300), Some([-shift, 0]));
+        assert_eq!(at(&parts, 700, 100), Some([0, 0]), "the lower half stays");
+        // A long quest name: the meter stays, the messages go as far as they may.
+        let long = nvf_play::hud::HudPlaces { corner: Some(Rect::new(40.0, 40.0, 900.0, 200.0)), ..places };
+        let parts = head_layout(&long, image, 960, vec![]).0;
+        let margin = MARGIN as i32;
+        assert_eq!(at(&parts, 60, 1300), Some([0, 0]));
+        assert_eq!(at(&parts, 100, 100), Some([1100 - margin - 910, 0]));
+        // Objectives past the middle are not torn, but the subtitles stay.
+        let tall = nvf_play::hud::HudPlaces { corner: Some(Rect::new(40.0, 40.0, 450.0, 560.0)), ..default() };
+        assert_eq!(at(&head_layout(&tall, image, 960, vec![]).0, 550, 100), Some([shift, 0]));
+        let tall = nvf_play::hud::HudPlaces { subtitles: Some(Rect::new(400.0, 500.0, 1200.0, 600.0)), ..tall };
+        assert_eq!(at(&head_layout(&tall, image, 960, vec![]).0, 550, 800), Some([0, 0]));
+        // The experience meter goes up under the radiation meter, the sneak word down under
+        // the crosshair's square.
+        let more = nvf_play::hud::HudPlaces { xp: Some(Rect::new(1180.0, 640.0, 1548.0, 778.0)), sneak: Some(Rect::new(720.0, 20.0, 880.0, 60.0)), ..default() };
+        let parts = head_layout(&more, image, 960, vec![]).0;
+        assert_eq!(at(&parts, 700, 1300), Some([-shift, 160 - (640 - margin)]));
+        assert_eq!(at(&parts, 40, 800), Some([0, 576 - (20 - margin)]));
+    }
+
+    #[test]
+    fn holes_leave_the_rest_whole_without_overlap() {
+        let holes = [[704, 384, 192, 116], [690, 496, 220, 70], [100, 700, 50, 50]];
+        let parts = without([0, 384, 1600, 416], &holes);
+        let hole_area = 192 * 112 + 220 * 70 + 50 * 50;
+        assert_eq!(parts.iter().map(|p| p[2] * p[3]).sum::<i32>(), 1600 * 416 - hole_area);
+        for (i, p) in parts.iter().enumerate() {
+            assert!(holes.iter().all(|o| around(*p, *o) == [*p]), "{p:?}");
+            assert!(parts[i + 1..].iter().all(|o| around(*p, *o) == [*p]), "{p:?}");
+        }
+        assert_eq!(parts.len(), 8);
+        assert_eq!(without([0, 0, 100, 100], &[]), [[0, 0, 100, 100]]);
+        assert_eq!(without([0, 0, 100, 100], &[[-5, -5, 200, 200]]), Vec::<[i32; 4]>::new());
+    }
+
+    #[test]
+    fn the_prompt_goes_to_the_hand_that_points_at_its_target() {
+        let places = nvf_play::hud::HudPlaces { prompt: Some(Rect::new(700.0, 500.0, 900.0, 560.0)), ..default() };
+        let head = Transform::from_translation(Vec3::new(0.0, 1.6, 0.0));
+        let pose = Transform::from_translation(Vec3::new(0.0, 1.6, -1.6));
+        let (l, r) = (Transform::from_xyz(-0.2, 1.1, -0.3), Transform::from_xyz(0.2, 1.1, -0.3));
+        let mut hud = HandHud::default();
+        // Nearer the right hand, named by the left one's ray.
+        let mut left = |picked| {
+            quads(&mut hud, &places, (&pose, Vec2::new(1.6, 0.9)), UVec2::new(1600, 900), [Some(&l), Some(&r)], &head, (None, Some(Vec3::new(0.3, 1.1, -0.5)), picked), 0.016);
+            hud.prompt_left
+        };
+        assert!(left(Some(0)));
+        assert!(!left(Some(1)));
+        assert!(!left(None));
     }
 
     #[test]
@@ -433,7 +584,7 @@ mod tests {
         let pose = Transform::from_translation(Vec3::new(0.0, 1.6, -1.6));
         let at = Vec3::new(0.2, 1.2, -0.4);
         let mut hud = HandHud::default();
-        let q = quads(&mut hud, &places, (&pose, Vec2::new(1.6, 0.9)), UVec2::new(1600, 900), [None, None], &head, (Some(at), None), 0.016);
+        let q = quads(&mut hud, &places, (&pose, Vec2::new(1.6, 0.9)), UVec2::new(1600, 900), [None, None], &head, (Some(at), None, None), 0.016);
         let w = q.iter().find(|p| p.crop == Some([400, 50, 800, 800])).expect("the wheel's quad");
         assert!((w.size.x - WHEEL_WIDTH).abs() < 1e-5);
         let p = w.pose.position;
@@ -446,7 +597,7 @@ mod tests {
             assert!(c[1] + c[3] <= 50 || c[1] >= 850, "{c:?}");
         }
         // Without the hand's wheel it stays on the head panel.
-        let q = quads(&mut hud, &places, (&pose, Vec2::new(1.6, 0.9)), UVec2::new(1600, 900), [None, None], &head, (None, None), 0.016);
+        let q = quads(&mut hud, &places, (&pose, Vec2::new(1.6, 0.9)), UVec2::new(1600, 900), [None, None], &head, (None, None, None), 0.016);
         assert!(q.iter().all(|p| p.crop != Some([400, 50, 800, 800])));
     }
 }

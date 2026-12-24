@@ -25,7 +25,10 @@
 //!   OpenXR's grip pose [design: Reborn takes it from the finger bones]). It blends on and
 //!   off over 0.12 s.
 //!
-//! Not in menus (the lasers point), nor without a drawn first-person rig. While the Pip-Boy
+//! In menus the lasers point and the arms and the weapon are not drawn, but for V.A.T.S., the
+//! Caravan table and the slot machine, whose cards and lever the hands hold; nor while a
+//! script holds the player still, moving and fighting both locked (Reborn's
+//! `VrFirstPersonMode::Hidden`, `playerHeldStill`). While the Pip-Boy
 //! is up both hands stay at their controllers, free, its device on the left wrist
 //! (vr/pipboy.rs).
 
@@ -85,6 +88,11 @@ pub struct FreeHands {
     /// (placed here, on the weapon, at the Pip-Boy), so the stand-in blocks stay hidden
     /// (vr/input.rs `place_hands`; Reborn draws no hands of its own).
     pub body_drawn: bool,
+    /// The body's hands are left out on purpose: a menu the lasers point at ([`arms_away`]), or
+    /// the view from behind while the player eats, or the body on furniture, seen with its own.
+    /// The stand-in blocks stay hidden then too [observed: rig 2026-12-24, grey blocks before
+    /// the Reflectron, beside the meal and over a chair].
+    pub none_wanted: bool,
     /// The left hand bone placed at its controller this frame (game space, the rig's
     /// parent's frame): a magazine it holds is drawn in it (vr/magazine.rs).
     pub left_hand: Option<Affine3A>,
@@ -101,13 +109,65 @@ fn rotation(a: &Affine3A) -> Quat {
     a.to_scale_rotation_translation().1
 }
 
+/// Whether the arms and the weapon are left out this frame: the lasers point at a menu
+/// (`menu`), except where the hands are drawn in one (`shown`: the Pip-Boy, V.A.T.S., the
+/// Caravan table, the slot machine), or a script holds the player still.
+fn away(menu: bool, shown: bool, locks: Option<&nvf_play::control::ControlLocks>) -> bool {
+    if menu { !shown } else { !shown && locks.is_some_and(|l| l.movement && l.fighting) }
+}
+
+/// Before the arms are drawn: whether they are ([`away`]).
+#[allow(clippy::type_complexity)]
+pub fn arms_away(
+    state: Res<VrState>,
+    body: Option<ResMut<crate::player_body::PlayerBody>>,
+    (play, pip, vats): (Option<Res<State<nvf_play::PlayState>>>, Option<Res<nvf_play::pipboy::PipBoy>>, Option<Res<nvf_play::vats_mode::VatsMode>>),
+    (table, seat, locks): (Res<super::caravan_table::RoomTable>, Res<super::minigame_seat::MinigameSeat>, Option<Res<nvf_play::control::ControlLocks>>),
+    paused: Option<Res<nvf_play::pause::Paused>>,
+    (control, time): (Option<Res<nvf_play::control::PlayerControl>>, Res<Time>),
+    (mut said, mut settle): (Local<Option<bool>>, Local<super::weapon_drawn::Settle>),
+) {
+    let Some(mut body) = body else { return };
+    // A weapon just drawn that the game has not yet brought into the hand; one worn on the
+    // fist, or none, is where the hand is.
+    let held = body.first_person_held().filter(|h| h.prefix != "h2h" && control.is_some_and(|c| c.weapon_out)).zip(body.first_person_bone("Bip01 R Hand"));
+    let weapon = held.as_ref().and_then(|_| body.first_person_placed()).and_then(|p| p.3);
+    let hand = held.map_or(Vec3::ZERO, |(rig, (_, bone, _))| Vec3::from(rig.weapon.inverse().transform_point3a((rig.posed_root.compute_affine() * bone).translation)) / super::UNITS_PER_METER);
+    if settle.update(weapon, hand, time.delta_secs()) && settle.away_time > 0.0 {
+        info!("VR: the weapon just drawn was hidden for {:.2} s, while the game held the right hand up to {:.2} m from it", settle.away_time, settle.farthest);
+    }
+    let menu = play.is_some_and(|s| *s.get() != nvf_play::PlayState::Playing) || paused.is_some_and(|p| p.0);
+    let shown = pip.is_some_and(|p| p.phase != nvf_play::pipboy::Phase::Down)
+        || vats.is_some_and(|v| v.active())
+        || table.stands()
+        || seat.game() == Some(super::minigame_seat::Game::Slots);
+    let by_menu = away(menu, shown, locks.as_deref());
+    let hide = state.tracking && (by_menu || settle.away());
+    if body.hands_away != hide {
+        body.hands_away = hide;
+        if by_menu && hide && *said != Some(menu) {
+            *said = Some(menu);
+            info!("VR: the arms and the weapon are not drawn while {}", if menu { "the lasers point at a menu" } else { "a script holds the player still" });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn free_hands(
     state: Res<VrState>,
     vr: Res<VrInput>,
     held: Res<RightHandHolds>,
     body: Option<Res<crate::player_body::PlayerBody>>,
-    (control, play, pip): (Option<Res<nvf_play::control::PlayerControl>>, Option<Res<State<nvf_play::PlayState>>>, Option<Res<nvf_play::pipboy::PipBoy>>),
+    (control, play, pip, table, seat, lever, furniture, combat): (
+        Option<Res<nvf_play::control::PlayerControl>>,
+        Option<Res<State<nvf_play::PlayState>>>,
+        Option<Res<nvf_play::pipboy::PipBoy>>,
+        Res<super::caravan_table::RoomTable>,
+        Res<super::minigame_seat::MinigameSeat>,
+        Res<super::slot_lever::LeverHands>,
+        Option<Res<nvf_play::furniture::PlayerSeat>>,
+        Option<Res<nvf_play::combat::Combat>>,
+    ),
     mut out: ResMut<FreeHands>,
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
@@ -122,9 +182,15 @@ pub fn free_hands(
     // and vr/input.rs `hold_weapon` holds none): it is on the left wrist, as Reborn's
     // (vr/pipboy.rs).
     let pip_up = pip.is_some_and(|p| p.phase != nvf_play::pipboy::Phase::Down);
-    let weapon_out = control.as_ref().is_some_and(|c| c.weapon_out) && !pip_up;
+    // At the Caravan table the hands hold cards and point, at the slot machine they pull its
+    // lever: the arms follow them, no weapon.
+    let at_table = table.stands() || seat.game() == Some(super::minigame_seat::Game::Slots);
+    let weapon_out = control.as_ref().is_some_and(|c| c.weapon_out) && !pip_up && !at_table;
     let placed = body.as_ref().filter(|b| b.first_person_drawn()).and_then(|b| b.first_person_placed());
     out.body_drawn = placed.is_some();
+    // On furniture the body is seen with its own hands (player_body.rs `Seen::on_furniture`).
+    let on_furniture = furniture.is_some_and(|f| f.hold.is_some());
+    out.none_wanted = !playing || on_furniture || state.behind.is_some() || body.as_ref().is_some_and(|b| b.hands_away);
     // What holds the arms while the Pip-Boy is up, told as it changes.
     let now = pip_up.then(|| (body.as_ref().is_some_and(|b| b.first_person_drawn()), placed.is_some(), state.tracking && playing));
     if now != *pip_told {
@@ -136,7 +202,7 @@ pub fn free_hands(
     // The Pip-Boy is a menu (`PlayState::Menu`) but stays on the wrist: the arms keep to the
     // controllers [observed: rig 2026-12-20, in the Menu state the arms played the game's
     // raise clip and the device stood still in front of the eyes].
-    let on = state.tracking && (playing || pip_up);
+    let on = state.tracking && (playing || pip_up || at_table);
     // The holstered weapon comes back as soon as the hands are not free.
     let keep_hidden = on && !weapon_out && placed.is_some();
     if !keep_hidden {
@@ -161,9 +227,10 @@ pub fn free_hands(
                 let aim = state.to_world(&aim);
                 let palm = palm.map_or(aim, |p| state.to_world(&p));
                 if h.fresh || glue[i].palm.is_none_or(|(id, _)| id != h.on.form_id()) {
-                    let touched = to_game.inverse() * Vec3::from_array(h.touched);
+                    // Only towards a thing it touched [observed: rig 2026-12-24, a bottle pulled
+                    // in turned the drawn fist 12 cm away from it].
                     let facing = aim.rotation * if i == 0 { Vec3::X } else { Vec3::NEG_X };
-                    let turn = palm_turn(facing, palm.translation, touched, MAX_PALM_TURN);
+                    let turn = h.touched.map_or(Vec3::ZERO, |t| palm_turn(facing, palm.translation, to_game.inverse() * Vec3::from_array(t), MAX_PALM_TURN));
                     glue[i].palm = Some((h.on.form_id(), aim.rotation.inverse() * turn));
                 }
                 Some(correction(&h, aim.rotation, palm, glue[i].palm.map_or(Vec3::ZERO, |p| p.1), super::UNITS_PER_METER))
@@ -177,7 +244,7 @@ pub fn free_hands(
     }
     let controller = |i: usize, aim: Option<Transform>, palm: Option<Transform>| -> Option<(Quat, Vec3)> {
         let aim = state.to_world(&aim?);
-        let at = palm.map_or(aim.translation, |p| state.to_world(&p).translation);
+        let at = palm.map_or(aim.translation, |p| state.to_world(&p).translation) + lever.shift[i];
         let (rot, at) = correct_hand(aim.rotation, at, &glue[i].last);
         Some((to_game * rot, to_game * at))
     };
@@ -189,6 +256,22 @@ pub fn free_hands(
         Ok(t) if weapon_out => Affine3A::from_scale_rotation_translation(t.scale, t.rotation, t.translation),
         _ => posed,
     };
+    // Bare fists raised, or a weapon worn on the fist: the hand itself takes the free pose at
+    // its controller, the rest of the rig with it as the game holds it (Reborn's `fist` in
+    // `placeModel`); the weapon's node, which vr/input.rs `hold_weapon` put there, is not
+    // where the hand is [observed: rig 2026-12-24, 10 cm above it].
+    if weapon_out && held.0.is_some() && body.weapon_prefix() == "h2h" {
+        let hand = body.first_person_bone(&names(true)[1]).map(|(_, h, _)| posed * h);
+        if let (Some((rot, at)), Some(h)) = (right_c, hand) {
+            root_now = rig_to_hand(&h, hand_target(rot, at, true)) * posed;
+            if let Ok(mut t) = transforms.get_mut(root) {
+                let (s, r, p) = root_now.to_scale_rotation_translation();
+                *t = Transform { translation: p, rotation: r, scale: s };
+            }
+            // With no weapon at all the fingers are the player's, else the game's on its grip.
+            out.placed[1] = !combat.is_some_and(|c| c.has_weapon());
+        }
+    }
     let wrist_m = |right: bool| side(WRIST, right);
     // The right hand, the weapon holstered: the rig moved so the right forearm carries the hand
     // onto its target at the free wrist's rotation (Reborn's `placeFreeHands`).
@@ -243,29 +326,10 @@ pub fn free_hands(
     // placed so the hand, at the free wrist's rotation, lands on its target.
     let on_weapon = weapon_out && (held.1.holding || held.1.braced);
     if !on_weapon && (!weapon_out || held.0.is_some()) {
-        let [fa, hd, tw] = names(false);
-        if let (Some((rot, at)), Some((fa_e, f, parent)), Some((hand_e, h, _))) = (left_c, body.first_person_bone(&fa), body.first_person_bone(&hd)) {
+        let [fa, hd, _] = names(false);
+        if let Some((rot, at)) = left_c.filter(|_| body.first_person_bone(&fa).is_some() && body.first_person_bone(&hd).is_some()) {
             let (target_rot, target_at) = hand_target(rot, at, false);
-            let (f_scale, f_q, f_at) = (posed * f).to_scale_rotation_translation();
-            let h_world = posed * h;
-            let wrist = Mat3::from_quat(f_q).transpose() * (Vec3::from(h_world.translation) - f_at);
-            let world_rot = target_rot * wrist_m(false).transpose();
-            let world_at = target_at - world_rot * wrist;
-            let desired = Affine3A::from_scale_rotation_translation(f_scale, Quat::from_mat3(&world_rot), world_at);
-            let local = (root_now * parent).inverse() * desired;
-            if let Ok(mut t) = transforms.get_mut(fa_e) {
-                let (s, r, p) = local.to_scale_rotation_translation();
-                *t = Transform { translation: p, rotation: r, scale: s };
-            }
-            if let Ok(mut t) = transforms.get_mut(hand_e) {
-                t.rotation = Quat::from_mat3(&wrist_m(false));
-                out.left_hand = Some(Affine3A::from_scale_rotation_translation(f_scale * t.scale, Quat::from_mat3(&target_rot), target_at));
-            }
-            if let Some((twist_e, _, _)) = body.first_person_bone(&tw) {
-                if let Ok(mut t) = transforms.get_mut(twist_e) {
-                    t.rotation = Quat::from_mat3(&side(TWIST, false));
-                }
-            }
+            out.left_hand = place_left_hand(&body, &mut transforms, root_now, posed, target_rot, target_at);
             out.placed[0] = true;
             if !said[0] {
                 said[0] = true;
@@ -275,9 +339,62 @@ pub fn free_hands(
     }
 }
 
+/// The move of the whole rig that brings its hand bone, now at `hand`, to a target's turn and
+/// place.
+pub fn rig_to_hand(hand: &Affine3A, (rot, at): (Mat3, Vec3)) -> Affine3A {
+    let turn = rot * Mat3::from_quat(rotation(hand)).transpose();
+    Affine3A::from_mat3_translation(turn, at - turn * Vec3::from(hand.translation))
+}
+
+/// The left forearm placed so the hand bone, at the free wrist's rotation, lands at
+/// `target_at` turned `target_rot` (game space), the rig's root standing at `root_now` and
+/// the bones as posed under `posed`; the hand bone's place.
+pub fn place_left_hand(body: &crate::player_body::PlayerBody, transforms: &mut Query<&mut Transform>, root_now: Affine3A, posed: Affine3A, target_rot: Mat3, target_at: Vec3) -> Option<Affine3A> {
+    let [fa, hd, tw] = names(false);
+    let ((fa_e, f, parent), (hand_e, h, _)) = body.first_person_bone(&fa).zip(body.first_person_bone(&hd))?;
+    let wrist_m = side(WRIST, false);
+    let (f_scale, f_q, f_at) = (posed * f).to_scale_rotation_translation();
+    let h_world = posed * h;
+    let wrist = Mat3::from_quat(f_q).transpose() * (Vec3::from(h_world.translation) - f_at);
+    let world_rot = target_rot * wrist_m.transpose();
+    let world_at = target_at - world_rot * wrist;
+    let desired = Affine3A::from_scale_rotation_translation(f_scale, Quat::from_mat3(&world_rot), world_at);
+    let local = (root_now * parent).inverse() * desired;
+    if let Ok(mut t) = transforms.get_mut(fa_e) {
+        let (s, r, p) = local.to_scale_rotation_translation();
+        *t = Transform { translation: p, rotation: r, scale: s };
+    }
+    if let Some((twist_e, _, _)) = body.first_person_bone(&tw) {
+        if let Ok(mut t) = transforms.get_mut(twist_e) {
+            t.rotation = Quat::from_mat3(&side(TWIST, false));
+        }
+    }
+    let mut t = transforms.get_mut(hand_e).ok()?;
+    t.rotation = Quat::from_mat3(&wrist_m);
+    Some(Affine3A::from_scale_rotation_translation(f_scale * t.scale, Quat::from_mat3(&target_rot), target_at))
+}
+
+/// The free left hand's turn in its controller's frame (x ahead, y up, z right).
+pub fn left_hand_in_controller() -> Quat {
+    Quat::from_mat3(&side(POSE_ROT, false))
+}
+
 /// The bones whose vertices stay drawn on the first-person arms: the forearms down.
 fn kept_bone(name: &str) -> bool {
     ["Forearm", "ForeTwist", "Hand", "Finger", "Thumb", "Weapon"].iter().any(|k| name.contains(k))
+}
+
+/// Whether a mesh skinned to bones of these names lies on the body's bones alone, none of
+/// them a forearm's or a hand's (nor the weapon's).
+fn above_forearms<'a>(names: impl Iterator<Item = &'a str>) -> bool {
+    let mut any = false;
+    for n in names {
+        if !n.starts_with("Bip01") || kept_bone(n) {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 /// Game units per metre [observed: the user's FNVVR fork, vr_game_space.h
@@ -615,7 +732,7 @@ pub fn gather_arms(
         posed.insert(e, p);
     }
     let cut = sleeve_cut(furthest, units);
-    let mut cut_meshes = 0;
+    let (mut cut_meshes, mut hidden) = (0, 0);
     for (e, shape, _) in &shapes {
         // Sleeves: the shapes with joints above the forearms (gathered above), not the
         // Pip-Boy.
@@ -623,6 +740,16 @@ pub fn gather_arms(
             continue;
         }
         let Ok((_, skin)) = meshes.get(e) else { continue };
+        // A short sleeve, a shoulder: nothing of it is on a forearm or a hand (Reborn's
+        // `isArmMesh`, `isBodyMesh`). Left alone it hung in the air where the moved arm's
+        // upper part would be [observed: rig 2026-12-23].
+        if above_forearms(skin.joints.iter().filter_map(|j| name_of(*j))) {
+            if let Ok((_, mut vis)) = drawn.get_mut(e) {
+                *vis = Visibility::Hidden;
+                hidden += 1;
+            }
+            continue;
+        }
         if !skin.joints.iter().any(|j| *j == points[0] || *j == points[1]) {
             continue;
         }
@@ -661,6 +788,9 @@ pub fn gather_arms(
         cut_meshes += 1;
     }
     g.cut_for = g.shapes.clone();
+    if hidden > 0 {
+        info!("VR: {hidden} first-person mesh(es) of the upper arms and the body are not drawn");
+    }
     let under = furthest.is_some();
     let pipboy_shapes = shapes.iter().filter(|(_, s, _)| s.pipboy).count();
     debug!("VR: sleeve cut over {} first-person shape(s), {pipboy_shapes} of the Pip-Boy, {} posed", g.shapes.len(), posed.len());
@@ -789,6 +919,29 @@ pub fn correct_hand(rot: Quat, at: Vec3, c: &Correction) -> (Quat, Vec3) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meshes_of_the_upper_arms_alone_are_told_from_sleeves() {
+        let above = |n: &[&str]| above_forearms(n.iter().copied());
+        assert!(above(&["Bip01 L UpperArm", "Bip01 L UpArmTwist", "Bip01 Spine2"]), "a short sleeve");
+        assert!(!above(&["Bip01 R UpperArm", "Bip01 R Forearm"]), "a long sleeve is cut");
+        assert!(!above(&["Bip01 L Hand"]) && !above(&["Weapon"]) && !above(&["VR elbow", "Bip01 L UpperArm"]));
+        assert!(!above(&[]), "nothing known of it: left alone");
+    }
+
+    #[test]
+    fn a_fist_brings_the_rig_so_that_the_hand_not_the_weapon_s_node_is_at_the_controller() {
+        let posed = Affine3A::from_scale_rotation_translation(Vec3::ONE, Quat::from_rotation_z(0.7), Vec3::new(30.0, -4.0, 110.0));
+        let bone = Affine3A::from_scale_rotation_translation(Vec3::ONE, Quat::from_rotation_x(1.1), Vec3::new(3.0, 12.0, -9.0));
+        let controller = (Quat::from_rotation_y(0.4), Vec3::new(5.0, 6.0, 7.0));
+        let (rot, at) = hand_target(controller.0, controller.1, true);
+        let hand = rig_to_hand(&(posed * bone), (rot, at)) * posed * bone;
+        assert!((Vec3::from(hand.translation) - at).length() < 1e-3);
+        assert!((rotation(&hand) * Vec3::X - rot * Vec3::X).length() < 1e-4);
+        // Reborn's free hand: 8.8 units behind the controller, 1.2 under it.
+        let local = controller.0.inverse() * (at - controller.1);
+        assert!((local.z - 8.81553).abs() < 1e-3 && (local.y + 1.23918).abs() < 1e-3, "{local}");
+    }
 
     #[test]
     fn the_sleeves_are_cut_inside_the_band_or_at_the_wrists() {

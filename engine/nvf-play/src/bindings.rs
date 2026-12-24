@@ -630,6 +630,12 @@ pub struct Bindings {
     pub invert_y: bool,
     pub mouse_sensitivity: f32,
     pub device: InputDevice,
+    /// In a headset, the device flat play works the controls with: `device` is then the
+    /// headset's controllers for the whole run, whatever is chosen or pressed, and this one
+    /// is what the INI keeps, so a run in VR leaves the flat game's choice alone. `None`: no
+    /// headset [design, owner 2026-12-23: "when the game is started in VR you cannot interact
+    /// with the game via mouse and keyboard at all, while preserving the flat experience"].
+    pub flat_device: Option<InputDevice>,
     /// Switch the saved device on use [design, #2200; `crate::pad`].
     pub automatic_input_switching: bool,
     /// Right-stick look speeds (see [`LOOK_SPEED_HORIZONTAL`]).
@@ -712,6 +718,7 @@ impl Bindings {
             invert_y: INVERT_Y,
             mouse_sensitivity: MOUSE_SENSITIVITY * look_sens,
             device: InputDevice::KeyboardMouse,
+            flat_device: None,
             automatic_input_switching: AUTOMATIC_INPUT_SWITCHING,
             look_speed: [LOOK_SPEED_HORIZONTAL, LOOK_SPEED_VERTICAL],
             rumble: RUMBLE,
@@ -721,6 +728,29 @@ impl Bindings {
             aim: [1.0, 1.0],
             aim_pixel_velocity: [false, false],
         }
+    }
+
+    /// The device the INI keeps: the flat game's, also in a headset ([`Bindings::flat_device`]).
+    pub fn saved_device(&self) -> InputDevice {
+        self.flat_device.unwrap_or(self.device)
+    }
+
+    /// Choose the device: in a headset the controllers stay ([`Bindings::flat_device`]).
+    pub fn choose_device(&mut self, d: InputDevice) {
+        if self.flat_device.is_none() {
+            self.device = d;
+        }
+    }
+
+    /// A headset's controllers work the controls from here on ([`Bindings::flat_device`]).
+    /// True when something changed.
+    pub fn headset_controls(&mut self) -> bool {
+        if self.flat_device.is_some() && self.device == InputDevice::Controller {
+            return false;
+        }
+        self.flat_device = Some(self.device);
+        self.device = InputDevice::Controller;
+        true
     }
 
     /// The control's controller input: the button its binding is worked by (a combo's
@@ -1206,7 +1236,7 @@ pub fn with_controls(text: &str, b: &Bindings) -> String {
     t = ini_set(&t, SECTION, ALWAYS_RUN_KEY, bit(b.always_run_by_default));
     t = ini_set(&t, SECTION, INVERT_Y_KEY, bit(b.invert_y));
     t = ini_set(&t, SECTION, SENSITIVITY_KEY, &mouse_sensitivity_text(b.mouse_sensitivity));
-    t = ini_set(&t, SECTION, DEVICE_KEY, b.device.name());
+    t = ini_set(&t, SECTION, DEVICE_KEY, b.saved_device().name());
     t = ini_set(&t, SECTION, AUTOMATIC_INPUT_KEY, bit(b.automatic_input_switching));
     t = ini_set(&t, PAD_SECTION, KINDS_KEY, "1");
     t = b.all().fold(t, |t, (c, _)| ini_set(&t, PAD_SECTION, Bindings::name(c), &b.pad_text_of(c)));
@@ -1650,6 +1680,10 @@ pub fn overlap_note(b: &Bindings, c: Control) -> Option<String> {
 /// Switch the device that works the controls (the Controls tab's first row).
 pub fn set_device(world: &mut World, d: InputDevice) {
     let Some(mut b) = world.get_resource_mut::<Bindings>() else { return };
+    if b.flat_device.is_some() {
+        info!("controls: input device not changed: a headset's controllers work the controls");
+        return;
+    }
     let changed = b.device != d;
     b.device = d;
     // Cancel pending release actions before readers can interpret the device change
@@ -1873,7 +1907,7 @@ pub fn changed_controls(b: &Bindings) -> Vec<crate::settings_view::ControlRow> {
     use crate::settings_view::ControlRow as R;
     let d = Bindings::game_defaults();
     let same = |row: R| match row {
-        R::Device => b.device == d.device,
+        R::Device => b.saved_device() == d.device,
         R::AutomaticInput => b.automatic_input_switching == d.automatic_input_switching,
         R::Binding(c, InputDevice::KeyboardMouse) => b.get(c) == d.get(c),
         R::Binding(c, InputDevice::Controller) => b.pad_binding(c) == d.pad_binding(c),
@@ -1904,7 +1938,7 @@ pub fn restore_rows(world: &mut World, rows: &[crate::settings_view::ControlRow]
     let d = Bindings::game_defaults();
     for row in rows {
         match *row {
-            R::Device => b.device = d.device,
+            R::Device => b.choose_device(d.device),
             R::AutomaticInput => b.automatic_input_switching = d.automatic_input_switching,
             R::Binding(c, InputDevice::KeyboardMouse) => b.set(c, d.get(c)),
             R::Binding(c, InputDevice::Controller) => b.set_pad_binding(c, d.pad_binding(c)),

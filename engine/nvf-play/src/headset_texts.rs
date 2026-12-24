@@ -39,13 +39,14 @@ const GENERAL: &str = "Left stick: Move, where you are looking
 Right stick: Turn
 Right stick pushed down and held: Your hotkeys, at your right hand
 
-Right trigger: Attack. Swing a melee weapon or your fists with your arm; hold the trigger to charge a power attack
-Left trigger: Aim; with a melee weapon held still before your face, block
-Left grip at the weapon: Hold it with both hands
+Right trigger: Attack. Swing a melee weapon with your arm; hold the trigger to charge a power attack
+A melee weapon held level before your face: Block
+A closed fist, swung: Punch
+Left grip at the weapon: Hold it with both hands, which steadies your aim
 
 A: Activate what your hand points at
-Left trigger at the magazine: Take it out; left trigger behind your left shoulder: Take a new one, then bring it to the weapon
-X: Reload
+Left trigger at the magazine: Take it out; left trigger behind your left shoulder: Take ammunition, then bring it to the weapon
+X: Reload; with ammunition in your left hand, next ammunition type
 
 Look at your left forearm, or the menu button: Pip-Boy 3000
 Right grip at your left wrist: Pip-Boy light
@@ -53,13 +54,13 @@ Right grip at your right hip or behind your right shoulder: Holster or draw your
 
 Left stick (click): Sneak
 B: Jump
-Right grip: Grab
+Either grip, with a free hand: Grab
 Right stick (click): Vault-Tec Assisted Targeting System
 Y: Wait; held, pause menu";
 
 const HOTKEYS: &str = "You can hotkey inventory items, then use or equip them without opening your Pip-Boy.
 
-To hotkey an item, highlight it in your Pip-Boy, press the right grip and choose a slot.
+To hotkey an item, highlight it in your Pip-Boy, hold the right grip and push the left stick towards a slot.
 
 When the Pip-Boy is closed, push the right stick down and hold it: the wheel of your hotkeys appears at your right hand. Move your hand towards a slot and let go of the stick to use or equip its item. An aid item comes to your hand: bring it to your mouth to use it.";
 
@@ -81,7 +82,7 @@ pub const MESSAGES: &[(u32, &str)] = &[
     (0x000A_BF9A, "For more information, hold the Y button and select Help."),
     (0x000A_BF9B, "For more information, hold the Y button and select Help."),
     // CGTutorialFireWeapon2
-    (0x000A_BF9D, "To aim, pull the left trigger. Bring your left hand to the weapon and hold the left grip to hold it with both hands."),
+    (0x000A_BF9D, "To aim, raise your weapon to your eye and look along its sights. Bring your left hand to the weapon and hold the left grip to hold it with both hands, which steadies your aim."),
     // VCGTutorialGrab, VCGTutorialGrabSuccess, VCGTutorialGrab2 (Doc Mitchell's garden)
     (0x0010_4C20, "To grab the Brahmin skull, reach for it or point at it with a free hand and hold that hand's grip. Your right hand is free once your weapon is holstered."),
     (0x0010_4C21, "Good! Now let go of the grip to drop the skull."),

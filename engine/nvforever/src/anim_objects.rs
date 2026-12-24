@@ -65,6 +65,13 @@ pub struct HeldObjects {
     entities: Vec<Entity>,
 }
 
+impl HeldObjects {
+    /// The attachments' roots.
+    pub(crate) fn roots(&self) -> &[Entity] {
+        &self.entities
+    }
+}
+
 /// [design, #2685] Sample the exact end as well as the start of a held CLAMP idle.
 fn clip_time(p: &Playing<Arc<BoundClip>>) -> f32 {
     p.clip.clip.start + p.play.time().min(p.play.keys.length)

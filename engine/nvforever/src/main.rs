@@ -1504,8 +1504,6 @@ const MODE_ARGS: [&str; 26] = [
     "--benchmark-sweep",
 ];
 
-/// The command line (program name first) with `--play --menu` added when none of its
-/// arguments chooses a world or a mode (`MODE_ARGS`, as `--flag value` or `--flag=value`).
 /// `-vr` (one dash, any case), as games take their switches, is `--vr` [design, owner
 /// 2026-12-21: "it takes the -vr arg to boot in VR"]. Clap would read one dash as the short
 /// switches `-v -r`. Arguments after a bare `--` are left as they are.
@@ -1518,6 +1516,8 @@ fn with_vr_spelling(mut args: Vec<String>) -> Vec<String> {
     args
 }
 
+/// The command line (program name first) with `--play --menu` added when none of its
+/// arguments chooses a world or a mode (`MODE_ARGS`, as `--flag value` or `--flag=value`).
 fn with_default_mode(mut args: Vec<String>) -> Vec<String> {
     let chosen = args.iter().skip(1).any(|a| MODE_ARGS.contains(&a.split('=').next().unwrap_or(a)));
     if !chosen {

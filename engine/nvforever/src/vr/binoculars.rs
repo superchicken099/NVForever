@@ -1,21 +1,29 @@
 //! Binoculars brought to the eyes, as FNVVR Reborn has them [observed: the user's FNVVR
-//! fork, README "Binoculars: raise them to your eyes"; src/d3d9/vr/vr_binoculars.h
-//! `vrBinocularsRaised`, `BinocularsApparentTangent` 0.55]: held in the right hand and
+//! fork, README "Binoculars: raise them to your eyes"; vr_scope_lens.cpp `vrRaiseBinoculars`,
+//! `vrComputeBinocularsEyeLens`, `vrComputeScopeGlass`]: held in the right hand and
 //! brought up to the eyes, their two eyepieces merge into one round magnified view about
 //! 58° across that follows the head. How raised they are is how near (the eyepieces within
 //! 9 to 20 game units of the head) times how much they face the way the head looks (the
-//! cosine from 0.766 to 0.94, smoothed); raised, the view looks the head's way, and as
-//! they come up it fades in.
+//! cosine from 0.766 to 0.94, smoothed). As they come up the opening grows to its whole
+//! width, the picture brightens (full at 0.7 raised) and the dark inside of the barrels
+//! closes around it, fading back into the world from 1.7 to 2.6 of the opening's radius.
 //!
 //! The view is a camera of its own on the world, at the head, magnified as the weapon's
-//! sights zoom (nvf_play `AimZoom`), drawn into an image shown on a disc in front of the
-//! eyes on the headset's overlay layer. [design: the eyepieces are taken at the right
-//! controller's grip, 5 cm up; with no sight zoom known the magnification is 4.]
+//! sights zoom (nvf_play `AimZoom`), drawn into an image shown before each eye, straight
+//! ahead of it (so the two see one view, far away) and over everything nearer
+//! (`binoculars.wesl`). [design: the eyepieces are taken at the right controller's grip,
+//! 5 cm up; with no sight zoom known the magnification is 4; the opening starts from
+//! [`EYEPIECE_TANGENT`] straight ahead, not from where each eyepiece is.]
 
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::NoFrustumCulling;
 use bevy::camera::{ImageRenderTarget, RenderTarget};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use bevy::mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology};
+use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
+use bevy::render::render_resource::{AsBindGroup, CompareFunction, Extent3d, RenderPipelineDescriptor, SpecializedMeshPipelineError, TextureDimension, TextureFormat, TextureUsages};
+use bevy::shader::ShaderRef;
 
 use super::input::VrInput;
 use super::{UNITS_PER_METER, VrState};
@@ -26,8 +34,13 @@ pub const APPARENT_TANGENT: f32 = 0.55;
 pub const NEAR: (f32, f32) = (9.0, 20.0);
 /// Facing: the cosine between their forward and the head's, from none to fully.
 pub const FACING: (f32, f32) = (0.766, 0.94);
-/// The disc's distance in front of the eyes, metres.
-const DISC_AT: f32 = 0.5;
+/// An eyepiece's angular radius as a tangent, before the eyes are at it [design: a glass of
+/// 4 cm some 17 cm away].
+const EYEPIECE_TANGENT: f32 = 0.12;
+/// How raised they are when the picture starts to come up and is at its full light.
+const SETTLED: (f32, f32) = (0.15, 0.7);
+/// The dark around the opening reaches this far, in radii of it.
+const SURROUND: f32 = 2.6;
 const PX: u32 = 1024;
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -50,16 +63,73 @@ pub struct BinocularCamera;
 #[derive(Default)]
 pub struct Glasses {
     camera: Option<Entity>,
-    disc: Option<(Entity, Handle<StandardMaterial>)>,
+    view: Option<(Entity, Handle<GlassesMaterial>)>,
     said: [bool; 2],
-    /// The first-person rig hidden while the binoculars are at the eyes.
-    hid: Option<Entity>,
 }
 
-/// How raised the binoculars must be before their view shows, and before the arms and the
-/// binoculars' own model are hidden behind it [design].
-const SHOW_FROM: f32 = 0.3;
-const HIDE_ARMS_FROM: f32 = 0.5;
+const SHADER: &str = "embedded://nvforever/vr/binoculars.wesl";
+
+/// The view before the eyes (`binoculars.wesl`).
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+pub struct GlassesMaterial {
+    /// x: how raised, 0 to 1; y: the picture's light, 0 to 1; z: the opening's radius now, as
+    /// a tangent; w: the whole view's.
+    #[uniform(0)]
+    state: Vec4,
+    #[texture(1)]
+    #[sampler(2)]
+    picture: Handle<Image>,
+}
+
+impl Material for GlassesMaterial {
+    fn vertex_shader() -> ShaderRef {
+        SHADER.into()
+    }
+    fn fragment_shader() -> ShaderRef {
+        SHADER.into()
+    }
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Blend
+    }
+    fn enable_prepass() -> bool {
+        false
+    }
+    fn enable_shadows() -> bool {
+        false
+    }
+    fn specialize(_: &MaterialPipeline, descriptor: &mut RenderPipelineDescriptor, _: &MeshVertexBufferLayoutRef, _: MaterialPipelineKey<Self>) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.primitive.cull_mode = None;
+        // Over the binoculars' own model and the hand that holds them: they are at the eyes.
+        if let Some(d) = descriptor.depth_stencil.as_mut() {
+            d.depth_compare = Some(CompareFunction::Always);
+            d.depth_write_enabled = Some(false);
+        }
+        Ok(())
+    }
+}
+
+/// The view's shader and material.
+pub struct GlassesPlugin;
+
+impl Plugin for GlassesPlugin {
+    fn build(&self, app: &mut App) {
+        bevy::asset::embedded_asset!(app, "binoculars.wesl");
+        app.add_plugins(MaterialPlugin::<GlassesMaterial>::default());
+    }
+}
+
+/// What the shader is told of binoculars this far raised ([`GlassesMaterial::state`]).
+pub fn glasses_state(raised: f32) -> Vec4 {
+    Vec4::new(raised, smoothstep(SETTLED.0, SETTLED.1, raised), EYEPIECE_TANGENT + (APPARENT_TANGENT - EYEPIECE_TANGENT) * raised, APPARENT_TANGENT)
+}
+
+/// The square the view is drawn on, one ahead: its corners in radii of the opening.
+fn square() -> Mesh {
+    let s = SURROUND;
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[-s, -s, -1.0], [s, -s, -1.0], [s, s, -1.0], [-s, s, -1.0]])
+        .with_inserted_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]))
+}
 
 /// The binoculars' view while they are raised.
 #[allow(clippy::too_many_arguments)]
@@ -67,11 +137,10 @@ pub fn binoculars(
     vr: Res<VrInput>,
     state: Res<VrState>,
     (combat, control, zoom): (Option<Res<nvf_play::combat::Combat>>, Option<Res<nvf_play::control::PlayerControl>>, Option<Res<nvf_play::aim_zoom::AimZoom>>),
-    body: Option<Res<crate::player_body::PlayerBody>>,
     main_fog: Query<&DistanceFog, (With<nvf_play::PlayerCamera>, Without<BinocularCamera>)>,
     mut cams: Query<(&mut Camera, &mut Transform, &mut Projection, &mut DistanceFog), With<BinocularCamera>>,
-    mut discs: Query<(&mut Transform, &mut Visibility), Without<BinocularCamera>>,
-    (mut commands, mut images, mut meshes, mut materials): (Commands, ResMut<Assets<Image>>, ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>),
+    mut views: Query<(&mut Transform, &mut Visibility), Without<BinocularCamera>>,
+    (mut commands, mut images, mut meshes, mut materials): (Commands, ResMut<Assets<Image>>, ResMut<Assets<Mesh>>, ResMut<Assets<GlassesMaterial>>),
     mut g: Local<Glasses>,
 ) {
     let held = control.as_ref().is_some_and(|c| c.weapon_out) && combat.as_ref().and_then(|c| c.weapon_edid()).is_some_and(|e| e.to_ascii_lowercase().contains("binocular"));
@@ -114,25 +183,25 @@ pub fn binoculars(
                 Transform::IDENTITY,
             ))
             .id();
-        // Opaque: the picture's own alpha is not coverage (the sky can leave it 0); the
-        // view fades in from black instead, as an eyepiece's dark rim [design].
-        let mat = materials.add(StandardMaterial { base_color: Color::BLACK, base_color_texture: Some(image), unlit: true, fog_enabled: false, alpha_mode: AlphaMode::Opaque, cull_mode: None, ..default() });
-        let disc = commands
+        let mat = materials.add(GlassesMaterial { state: glasses_state(0.0), picture: image });
+        let view = commands
             .spawn((
                 Name::new("VR binoculars view"),
-                Mesh3d(meshes.add(Circle::new(DISC_AT * APPARENT_TANGENT * UNITS_PER_METER))),
+                Mesh3d(meshes.add(square())),
                 MeshMaterial3d(mat.clone()),
                 Transform::default(),
                 Visibility::Hidden,
+                // Placed by the shader before each eye: its own bounds say nothing.
+                NoFrustumCulling,
                 bevy::camera::visibility::RenderLayers::layer(super::stereo::HUD_LAYER),
                 bevy::light::NotShadowCaster,
             ))
             .id();
         g.camera = Some(cam);
-        g.disc = Some((disc, mat));
+        g.view = Some((view, mat));
     }
-    let (Some(cam), Some((disc, mat))) = (g.camera, g.disc.clone()) else { return };
-    let on = up > SHOW_FROM;
+    let (Some(cam), Some((view, mat))) = (g.camera, g.view.clone()) else { return };
+    let on = up > 0.0;
     let head_world = state.to_world(&head);
     if let Ok((mut c, mut t, mut proj, mut fog)) = cams.get_mut(cam) {
         if c.is_active != on {
@@ -157,44 +226,34 @@ pub fn binoculars(
             }
         }
     }
-    if let Ok((mut t, mut v)) = discs.get_mut(disc) {
+    if let Ok((mut t, mut v)) = views.get_mut(view) {
+        v.set_if_neq(if on { Visibility::Visible } else { Visibility::Hidden });
         if on {
-            *t = Transform::from_translation(head_world.translation + head_world.rotation * Vec3::new(0.0, 0.0, -DISC_AT * UNITS_PER_METER)).with_rotation(head_world.rotation);
-            *v = Visibility::Visible;
-        } else {
-            *v = Visibility::Hidden;
+            // Just ahead of the head, so it is drawn last of what is seen through; the shader
+            // takes its turn alone.
+            *t = Transform::from_translation(head_world.translation + head_world.rotation * Vec3::NEG_Z).with_rotation(head_world.rotation);
         }
     }
-    if let Some(mut m) = materials.get_mut(&mat) {
-        let a = smoothstep(SHOW_FROM, 1.0, up);
-        if (m.base_color.to_linear().red - a).abs() > 0.01 {
-            m.base_color = Color::linear_rgb(a, a, a);
+    let told = glasses_state(up);
+    if materials.get(&mat).is_some_and(|m| m.state != told) {
+        if let Some(mut m) = materials.get_mut(&mat) {
+            m.state = told;
         }
-    }
-    // At the eyes the arms and the binoculars' model would stand in front of the view (it is
-    // farther than they are): they are hidden then, as Reborn's eyepiece covers them.
-    let arms = body.as_ref().and_then(|b| b.first_person_held()).map(|r| r.root);
-    let hide = up > HIDE_ARMS_FROM;
-    match (hide, arms, g.hid) {
-        (true, Some(root), _) => {
-            if let Ok((_, mut v)) = discs.get_mut(root) {
-                v.set_if_neq(Visibility::Hidden);
-                g.hid = Some(root);
-            }
-        }
-        (_, _, Some(root)) if !hide || arms != Some(root) => {
-            if let Ok((_, mut v)) = discs.get_mut(root) {
-                v.set_if_neq(Visibility::Inherited);
-            }
-            g.hid = None;
-        }
-        _ => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_view_opens_and_brightens_as_they_come_up() {
+        assert_eq!(glasses_state(0.0), Vec4::new(0.0, 0.0, EYEPIECE_TANGENT, APPARENT_TANGENT));
+        assert!((glasses_state(1.0) - Vec4::new(1.0, 1.0, APPARENT_TANGENT, APPARENT_TANGENT)).length() < 1e-6);
+        // Its full light well before they are at the eyes, its whole width only there.
+        let near = glasses_state(0.7);
+        assert!(near.y == 1.0 && near.z < 0.45, "{near}");
+    }
 
     #[test]
     fn raised_is_near_times_facing() {

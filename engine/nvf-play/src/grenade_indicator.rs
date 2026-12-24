@@ -31,7 +31,7 @@ use crate::hud::{HudSet, HudView};
 use crate::interface::{bc_supported, texture, u};
 use crate::script::ScriptState;
 use crate::sim::SimState;
-use crate::{space, PlayerCamera, PlaySet};
+use crate::{space, PlaySet};
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
 use fnv_sim::FormId;
@@ -141,7 +141,7 @@ fn draw(
     data: Option<Res<GameData>>,
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<PlayerCamera>>,
+    sight: crate::panel_sight::Sight,
     mut marks: Query<(Entity, &Mark, &mut Node, &mut UiTransform, &mut Visibility)>,
     mut read: Local<Option<Read>>,
     (mut last, mut rebuild): (Local<usize>, crate::interface::HudRebuild),
@@ -188,14 +188,13 @@ fn draw(
         return;
     }
     let Some(Read::Pool) = read.as_ref() else { return };
-    let camera = cameras.single().ok();
     let mut shown = 0;
     for (_, mark, mut node, mut turn, mut vis) in &mut marks {
-        let place = places.get(mark.0).zip(camera).and_then(|(p, (cam, t))| {
-            let size = cam.logical_viewport_size()?;
+        let place = places.get(mark.0).and_then(|p| {
+            let (size, t) = (sight.size()?, sight.view()?);
             let world = space::to_bevy(*p);
             let local = t.affine().inverse().transform_point3(world);
-            let on_screen = (local.z < 0.0).then(|| cam.world_to_viewport(t, world).ok()).flatten();
+            let on_screen = (local.z < 0.0).then(|| sight.at(world)).flatten();
             Some(mark_place(on_screen, Vec2::new(local.x, -local.y), size))
         });
         let Some((at, angle)) = place else {

@@ -732,12 +732,49 @@ pub(crate) fn set_script_value(d: &mut ParticleSystemDef, id: usize, v: f32) {
     }
 }
 
+/// VR: where the player's real hand holds the first-person weapon. The game's clips pose the
+/// first-person rig before the eyes, and it is moved into the hand only before it is drawn
+/// (vr/input.rs `hold_weapon`), after what leaves the weapon this frame was given its place:
+/// without this a lit fuse sparked a forearm's length from the fuse [observed: rig 2026-12-23].
+/// Told by the last frame's hold; nothing outside VR.
+#[derive(Resource, Default, Debug)]
+pub struct HandHeld(pub Option<HeldRoot>);
+
+/// The first-person rig's root as the clips posed it and as it was drawn (game space).
+#[derive(Debug, Clone, Copy)]
+pub struct HeldRoot {
+    pub root: Entity,
+    pub posed: Affine3A,
+    pub drawn: Affine3A,
+}
+
+impl HeldRoot {
+    /// The rig's root in the hand, for the clips having posed it at `posed_now` this frame. Held
+    /// as far from the posed rig as in the last frame: the player's steps and turns are followed
+    /// at once, the hand's own motion a frame later [design].
+    pub fn root_now(&self, posed_now: Affine3A) -> Affine3A {
+        posed_now * self.posed.inverse() * self.drawn
+    }
+
+    /// Where something at `place` in the world is in the hand, the rig's root standing at
+    /// `chain` above it. That is not `posed_now` alone: until the rig is moved into the hand it
+    /// hangs under the lens nodes of the monitor's narrower view (`player_body::place_lens`),
+    /// which spread it about the eye and stand still in VR.
+    pub fn in_hand(&self, place: Affine3A, chain: Affine3A, posed_now: Affine3A) -> Affine3A {
+        if chain.abs_diff_eq(self.drawn, 1e-3) {
+            return place; // not posed again since it was drawn
+        }
+        self.root_now(posed_now) * chain.inverse() * place
+    }
+}
+
 pub struct ParticlesPlugin;
 
 impl Plugin for ParticlesPlugin {
     fn build(&self, app: &mut App) {
         configure_draw_set(app);
         app.init_resource::<Particles>()
+            .init_resource::<HandHeld>()
             .add_systems(Update, (script_drawn, script_drawn_rig, dropped_addons, staged_addons, emit.after(crate::effect_shaders::sync_player_effects).run_if(nvf_play::photo_mode::view_live), simulate.run_if(nvf_play::photo_mode::view_live), take_basis).chain().after(crate::shot_fx::ShotFxSet))
             .add_systems(PostUpdate, draw.in_set(ParticleDrawSet))
             .add_systems(Last, report);
@@ -967,7 +1004,7 @@ fn emit(
     idle_rigs: Query<&IdleParticleRig>,
     transforms: Query<&Transform>,
     parents: Query<&ChildOf>,
-    body: Option<Res<crate::player_body::PlayerBody>>,
+    (body, held): (Option<Res<crate::player_body::PlayerBody>>, Option<Res<HandHeld>>),
     staged_root: Query<Entity, (With<crate::world::StagedRoot>, With<Children>)>,
     mut scratch: Local<EmitScratch>,
 ) {
@@ -1060,7 +1097,15 @@ fn emit(
     places.clear();
     places.extend(sources.iter().map(|(e, .., space_root)| {
         let sr = space_root.or_else(|| world_root.map(|(r, _)| r)).expect("source root");
-        game_affine(*e, &transforms, &parents, sr)
+        let place = game_affine(*e, &transforms, &parents, sr);
+        // On the weapon in the player's hand: from there.
+        match held.as_ref().and_then(|h| h.0).filter(|h| space_root.is_none() && under(*e, &parents, h.root)) {
+            Some(h) => {
+                let posed = body.as_ref().and_then(|b| b.posed_root(true)).map_or(h.posed, |t| t.compute_affine());
+                h.in_hand(place, game_affine(h.root, &transforms, &parents, sr), posed)
+            }
+            None => place,
+        }
     }));
     order.clear();
     order.extend(0..sources.len());
@@ -1596,6 +1641,24 @@ mod tests {
             alpha_keys: None,
             soft: 0.0,
         }
+    }
+
+    #[test]
+    fn what_leaves_the_weapon_in_the_hand_leaves_from_the_hand() {
+        let at = |x: f32, y: f32, turn: f32| Affine3A::from_rotation_translation(Quat::from_rotation_z(turn), Vec3::new(x, y, 0.0));
+        let held = HeldRoot { root: Entity::PLACEHOLDER, posed: at(0.0, 0.0, 0.0), drawn: at(30.0, 5.0, 0.4) };
+        // A fuse 12 units ahead on the rig is drawn 12 units ahead in the hand.
+        let fuse = Affine3A::from_translation(Vec3::new(0.0, 12.0, 0.0));
+        assert!(held.in_hand(held.posed * fuse, held.posed, held.posed).abs_diff_eq(held.drawn * fuse, 1e-3));
+        // The player has walked and turned since: the hand went along.
+        let now = at(100.0, 200.0, 1.0);
+        assert!(held.in_hand(now * fuse, now, now).abs_diff_eq(now * held.drawn * fuse, 1e-3));
+        // The monitor's lens above the rig, 1.4 times as wide about an eye beside it, changes nothing.
+        let eye = Affine3A::from_translation(Vec3::new(90.0, 190.0, 60.0));
+        let lens = eye * Affine3A::from_scale(Vec3::new(1.4, 1.0, 1.4)) * eye.inverse();
+        assert!(held.in_hand(lens * now * fuse, lens * now, now).abs_diff_eq(now * held.drawn * fuse, 1e-2));
+        // Not posed again yet: it is in the hand already.
+        assert_eq!(held.in_hand(held.drawn * fuse, held.drawn, held.posed), held.drawn * fuse);
     }
 
     #[test]

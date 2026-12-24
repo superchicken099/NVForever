@@ -559,7 +559,9 @@ fn open(
     // At the machine first: on its stool, or standing in front of it.
     // The placed machine: the reference whose script asked, else the nearest (test aid).
     let machine = machine_near(&sim, play.as_deref(), asked.machine);
-    let stance = machine.and_then(|m| seat::stance_for(&sim, m.0));
+    // In VR the head goes to the machine by itself and the hands stay free (nvforever
+    // vr/minigame_seat.rs): the body takes no stool.
+    let stance = machine.filter(|_| !crate::headset_texts::is_run()).and_then(|m| seat::stance_for(&sim, m.0));
     if let (Some(m), Some((frame, st))) = (machine.map(|m| m.0), stance) {
         match st {
             Stance::Seated { stool } => {

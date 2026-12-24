@@ -785,6 +785,11 @@ impl Animator {
         self.locals.get(self.skel.locals.len() + k).copied()
     }
 
+    /// The extra nodes ([`Self::set_extra`]), in [`Self::extra_local`]'s order.
+    pub fn extra_nodes(&self) -> &[ExtraNode] {
+        &self.extra
+    }
+
     /// The extra nodes the last [`Self::pose`] left away from their place in their
     /// model, with how far: units moved and degrees turned (for reports).
     pub fn extra_moved(&self) -> impl Iterator<Item = (&str, f32, f32)> {

@@ -201,7 +201,7 @@ pub fn draw(
     let view_w = view_width(window.single().ok());
     // The view's pixels too: the help box's whole-pixel lines and Sharp drawings are made
     // for them (`crate::lockpick::help`).
-    let key = screen.0.as_ref().map(|s| format!("{}:{:?}", view_key(s, view.is_some(), view_w), crate::interface::view_px()));
+    let key = screen.0.as_ref().map(|s| format!("{}:{}:{:?}", view_key(s, view.is_some(), view_w), super::in_room(), crate::interface::view_px()));
     if key == *shown {
         return;
     }
@@ -337,6 +337,8 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&LockVi
                 r.spawn((full.clone(), ImageNode { color: Color::srgb(light, light, light), ..ImageNode::new(v.image.clone()) }));
             });
         }
+        // In the room before the player (VR).
+        None if super::in_room() => {}
         None => {
             root.insert(BackgroundColor(Color::srgba(0.0, 0.0, 0.0, SHADE)));
         }
@@ -380,7 +382,9 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&LockVi
             let force_hint = crate::pad::game_hint(&s.words.force_hint, &[KeyCode::KeyF], hint_at);
             let exit_hint = crate::pad::game_hint(&s.words.exit_hint, &[KeyCode::KeyE, KeyCode::Escape], hint_at);
             let buttons = [(s.force_label(), &force_hint, LockpickInput::Force(None), force_on), (s.words.exit.clone(), &exit_hint, LockpickInput::Exit, true)];
-            let first = Node { position_type: PositionType::Absolute, right: u(BUTTONS_RIGHT), bottom: u(INFO_IN + INFO.y - BUTTONS_DOWN - 2.0 * BUTTON_H), width: u(0.0), height: u(2.0 * BUTTON_H), ..default() };
+            let keys = c.text_width(FontKind::Menu, &force_hint).max(c.text_width(FontKind::Menu, &exit_hint));
+            let right = crate::casino_hud::column_right(BUTTONS_RIGHT, HINT_GAP + keys);
+            let first = Node { position_type: PositionType::Absolute, right: u(right), bottom: u(INFO_IN + INFO.y - BUTTONS_DOWN - 2.0 * BUTTON_H), width: u(0.0), height: u(2.0 * BUTTON_H), ..default() };
             m.spawn(first).with_children(|b| {
                 for (i, (label, hint, cmd, on)) in buttons.into_iter().enumerate() {
                     let color = amber(if on { 255.0 } else { DIM });

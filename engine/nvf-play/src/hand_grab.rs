@@ -67,8 +67,9 @@ pub struct HandHeld {
     pub pulled: bool,
     /// Taken this frame.
     pub fresh: bool,
-    /// The point touched when taken (game space), for the palm's turn.
-    pub touched: [f32; 3],
+    /// The point touched when taken (game space), for the palm's turn. None for a thing
+    /// pulled into the hand: it comes to the hand's centre as the hand is.
+    pub touched: Option<[f32; 3]>,
     /// The hand's rotation on the body now (x, y, z, w; game space): where the hand would be
     /// for the body to sit in it as when taken. None while both hands hold it.
     pub on_body: Option<[f32; 4]>,
@@ -309,10 +310,15 @@ pub fn hand_grab(
                 let (on, point, pulled) = match touched {
                     Some((on, point)) => (on, point, false),
                     None => {
-                        // The target this hand named, pulled by its centre of mass.
+                        // The target this hand named, pulled by its centre of mass (its
+                        // origin put a bottle's foot in the hand, the bottle above it), not
+                        // out of the other hand.
                         let Some(t) = target.0.as_ref().filter(|_| target_hand.0 == Some(i)) else { continue };
                         let on = GripOn::Ref(t.form_id);
-                        let Some(centre) = phys.world.ref_bodies(t.form_id).first().map(|b| Vec3::from_array(b.translation)) else { continue };
+                        if g.held[1 - i].is_some_and(|o| o.on == on) {
+                            continue;
+                        }
+                        let Some(centre) = phys.world.grip_centre(on, p.0.to_array()).map(Vec3::from_array) else { continue };
                         if holdable(&phys, Owner::Ref { form_id: t.form_id, object: 0, layer: 0 }, centre, max_walk).is_none() {
                             continue;
                         }
@@ -329,7 +335,7 @@ pub fn hand_grab(
                     g.hands[i].hold(p, point);
                 }
                 g.hands[i].body_in_hand = p.1.inverse() * quat(body_rot);
-                g.held[i] = Some(HandHeld { on, offset: g.hands[i].offset.to_array(), point: point.to_array(), pulled, fresh: true, touched: point.to_array(), on_body: None });
+                g.held[i] = Some(HandHeld { on, offset: g.hands[i].offset.to_array(), point: point.to_array(), pulled, fresh: true, touched: (!pulled).then(|| point.to_array()), on_body: None });
                 if g.logged < 50 {
                     g.logged += 1;
                     info!(

@@ -213,6 +213,7 @@ pub fn room(
     play: Option<Res<State<nvf_play::PlayState>>>,
     follow: Option<ResMut<nvf_play::head_follow::HeadFollow>>,
     time: Res<Time<Real>>,
+    script: Option<Res<nvf_play::script::ScriptState>>,
 ) {
     let body = &mut *body;
     let dt = time.delta_secs();
@@ -240,7 +241,7 @@ pub fn room(
             *c += yaw.inverse() * world;
         }
     }
-    if !comfort.roomscale || !playing || !state.tracking {
+    if !comfort.roomscale || !playing || !state.tracking || eating(script.as_deref()) {
         follow.stand();
         return;
     }
@@ -278,6 +279,12 @@ pub fn recentre(state: &mut VrState, body: &mut VrBody) {
     body.crouch.reset();
     body.camera.reset();
     info!("VR: the runtime moved its tracking space: recentred on the head");
+}
+
+/// Whether the player eats a corpse: neither the stick nor the room moves them meanwhile
+/// (Reborn's `VrBodyView::holdsMove`).
+pub fn eating(script: Option<&nvf_play::script::ScriptState>) -> bool {
+    script.and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.in_perk_act(fnv_sim::FormId::PLAYER_REF, fnv_game::activate_choices::Act::Cannibal))
 }
 
 #[cfg(test)]

@@ -24,8 +24,8 @@
 //! - **Break actions** ([`BreakHand`]): the trigger pressed within 10 cm of the barrel, up to
 //!   35 cm from the breech, opens or closes it; opening throws the shells out (the magazine
 //!   emptied, no round lost, a jam cleared). New shells go in as a magazine does.
-//! - **Revolvers** ([`FlickHand`]): a flick of the right wrist about the barrel, 0.8 rad within
-//!   0.2 s and more than the barrel itself turns, swings the cylinder out (the other way
+//! - **Revolvers** ([`FlickHand`]): a flick of the right wrist about the barrel, 60° within
+//!   0.15 s and more than the barrel itself turns, swings the cylinder out (the other way
 //!   closes it); its speed loader goes in as a magazine does. A revolver loaded round by round
 //!   opens its loading gate instead.
 //! - **Locks** ([`LockHand`]): the minigun's and grenade machineguns' lock over the box is
@@ -755,8 +755,10 @@ pub struct FlickInput {
     pub dt: f32,
 }
 
-pub const FLICK_ANGLE: f32 = 0.8;
-pub const FLICK_WINDOW: f32 = 0.2;
+/// How far the wrist rolls for a flick, radians (60°; Reborn's `vrRevolverFlickAngle`).
+pub const FLICK_ANGLE: f32 = 1.05;
+/// The time it has for that, seconds.
+pub const FLICK_WINDOW: f32 = 0.15;
 pub const FLICK_SWEEP: f32 = 1.0;
 pub const FLICK_REST: f32 = 0.5;
 
@@ -772,7 +774,9 @@ pub struct FlickHand {
 impl FlickHand {
     pub fn update(&mut self, i: &FlickInput) -> BreakEvent {
         self.wait = (self.wait - i.dt).max(0.0);
-        if !i.active || i.blocked || self.wait > 0.0 {
+        // Nor is a turn over a frame longer than the window a flick: the hand was not seen
+        // meanwhile (a hitch), and any slow turn would count.
+        if !i.active || i.blocked || self.wait > 0.0 || i.dt > FLICK_WINDOW {
             self.turns.clear();
             return BreakEvent::None;
         }
@@ -897,6 +901,52 @@ pub fn find_round_timing(s: &[Sample]) -> Option<(MagazineTiming, usize)> {
         }
     }
     None
+}
+
+/// Reborn's `vrFindLoaderTiming`: a revolver's speed loader is home at its place in the
+/// model, which `from_rest` measures (metres, for each sample), neither at the clip's start
+/// nor at its end: it is brought in and taken away. The round's way of [`find_round_timing`]
+/// took the loader lying still in the hand for its place.
+pub fn find_loader_timing(s: &[Sample], from_rest: &[f32]) -> Option<(MagazineTiming, usize)> {
+    const SEATED: f32 = 0.01;
+    let last = s.len().min(from_rest.len()).checked_sub(1)?;
+    let nearest = (1..last).min_by(|&a, &b| from_rest[a].total_cmp(&from_rest[b]))?;
+    if from_rest[nearest] > SEATED {
+        return None;
+    }
+    let far = s[..nearest].iter().map(|x| (x.offset - s[nearest].offset).length()).fold(0.0, f32::max);
+    time_from_place(s, nearest, far).map(|t| (t, nearest))
+}
+
+/// Whether the clip swings the magazine in from the side (its way out in the weapon's
+/// frame, x along the barrel, y up): in the hand it comes straight down instead (Reborn's
+/// `vrMagazineSwingsIn`).
+pub fn magazine_swings_in(axis: Vec3) -> bool {
+    axis.y < 0.0 && axis.y > -0.85 * axis.length()
+}
+
+/// A magazine the clip's hand never carries is held as the hand pushes it in, which may be
+/// upside down: the turn in the hand bone's frame that brings the end that goes in
+/// (`insertion`, that frame) up in the controller's, when it points down (Reborn's
+/// `vrUprightMagazineHold`). `hand` is the hand bone's turn in the controller's frame (y up).
+pub fn upright_turn(hand: Quat, insertion: Vec3) -> Option<Quat> {
+    let top = (hand * insertion).try_normalize()?;
+    (top.y < 0.0).then(|| hand.inverse() * Quat::from_rotation_arc(top, Vec3::Y) * hand)
+}
+
+/// A round on its way from the fingers into its place, `along` 0 to 1 of the way to the time
+/// the loading loop puts it there: first to the port's mouth (`out` before the place), eased,
+/// then straight in (Reborn's `RoundEntranceShare`).
+pub fn round_on_its_way(held: Transform, place: Transform, out: Vec3, along: f32) -> Transform {
+    const ENTRANCE: f32 = 0.5;
+    if along < ENTRANCE {
+        let t = (along / ENTRANCE).max(0.0);
+        let t = t * t * (3.0 - 2.0 * t);
+        Transform { translation: held.translation.lerp(place.translation + out, t), rotation: held.rotation.slerp(place.rotation, t), scale: held.scale.lerp(place.scale, t) }
+    } else {
+        let t = ((along - ENTRANCE) / (1.0 - ENTRANCE)).min(1.0);
+        Transform { translation: place.translation + out * (1.0 - t), ..place }
+    }
 }
 
 fn time_from_place(s: &[Sample], place: usize, far: f32) -> Option<MagazineTiming> {
@@ -1049,6 +1099,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_speed_loader_is_home_where_the_model_has_it_not_where_the_hand_holds_it_still() {
+        // Held still 20 cm away for 0.3 s, then brought home at 0.5 s and taken away.
+        let at = |t: f32| if t < 0.3 { 0.2 } else if t < 0.5 { 0.2 * (0.5 - t) / 0.2 } else { (t - 0.5) * 0.4 };
+        let s: Vec<Sample> = (0..60).map(|i| i as f32 / 60.0).map(|t| Sample { time: t, offset: Vec3::new(-at(t), 0.0, 0.0) }).collect();
+        let rest: Vec<f32> = s.iter().map(|x| x.offset.length()).collect();
+        let (t, place) = find_loader_timing(&s, &rest).unwrap();
+        assert!((t.r#in - 0.5).abs() < 0.02 && s[place].offset.length() < 0.01, "{t:?}");
+        assert!((t.axis - Vec3::NEG_X).length() < 1e-4);
+        assert!(find_loader_timing(&s, &vec![0.05; 60]).is_none(), "never home");
+    }
+
+    #[test]
+    fn a_magazine_swung_in_from_the_side_and_one_held_upside_down() {
+        assert!(magazine_swings_in(Vec3::new(0.7, -0.7, 0.0)) && !magazine_swings_in(Vec3::new(0.1, -0.99, 0.0)));
+        assert!(!magazine_swings_in(Vec3::new(1.0, 0.1, 0.0)), "it comes out upwards");
+        let hand = Quat::from_rotation_x(0.7);
+        assert!(upright_turn(hand, hand.inverse() * Vec3::new(0.2, 0.9, 0.0)).is_none());
+        let down = hand.inverse() * Vec3::new(0.2, -0.9, 0.1);
+        let turn = upright_turn(hand, down).unwrap();
+        assert!((hand * (turn * down)).normalize().abs_diff_eq(Vec3::Y, 1e-4));
+    }
+
+    #[test]
+    fn a_round_goes_to_the_ports_mouth_and_then_straight_in() {
+        let held = Transform::from_xyz(-10.0, 0.0, 0.0);
+        let place = Transform::from_xyz(5.0, 1.0, 0.0).with_rotation(Quat::from_rotation_y(1.0));
+        let out = Vec3::new(0.0, -3.0, 0.0);
+        assert_eq!(round_on_its_way(held, place, out, 0.0).translation, held.translation);
+        let mouth = round_on_its_way(held, place, out, 0.5);
+        assert!((mouth.translation - Vec3::new(5.0, -2.0, 0.0)).length() < 1e-5 && mouth.rotation == place.rotation);
+        assert!((round_on_its_way(held, place, out, 0.75).translation - Vec3::new(5.0, -0.5, 0.0)).length() < 1e-5);
+        assert_eq!(round_on_its_way(held, place, out, 1.0).translation, place.translation);
+    }
+
+    #[test]
     fn parts_are_told_by_name_as_reborn_tells_them() {
         for (n, k) in [
             ("##Clip", PartKind::Magazine),
@@ -1109,8 +1194,8 @@ mod tests {
         let well = Vec3::new(0.2 * M, 1.0 * M, -0.4 * M);
         let geometry = Geometry { well, axis: Vec3::NEG_Y, ..default() };
         let right = Transform::from_translation(well + Vec3::Y * (0.05 * M));
-        let mut frame = |hand: Vec3, grip: bool| Frame { enabled: true, head: Some(head), right: Some(right), left: Some(Transform::from_translation(hand)), held: hand, left_on_weapon: false, grip, geometry: Some(geometry), press_button: false, dt: 1.0 / 90.0, rate: 1.0 };
-        let mut step = |m: &mut ManualReload, game: &mut nvf_play::HandReload, hand: Vec3, grip: bool| {
+        let frame = |hand: Vec3, grip: bool| Frame { enabled: true, head: Some(head), right: Some(right), left: Some(Transform::from_translation(hand)), held: hand, left_on_weapon: false, grip, geometry: Some(geometry), press_button: false, dt: 1.0 / 90.0, rate: 1.0 };
+        let step = |m: &mut ManualReload, game: &mut nvf_play::HandReload, hand: Vec3, grip: bool| {
             let ev = m.update(&frame(hand, grip), game);
             if let Some(n) = game.empty_to.take() {
                 game.clip = n;
@@ -1192,7 +1277,7 @@ mod tests {
         let dt = 1.0 / 90.0;
         let mut opened = false;
         for _ in 0..18 {
-            if f.update(&FlickInput { active: true, roll: 6.0, sweep: 0.5, dt, ..default() }) == BreakEvent::Opened {
+            if f.update(&FlickInput { active: true, roll: 8.0, sweep: 0.5, dt, ..default() }) == BreakEvent::Opened {
                 opened = true;
             }
         }
@@ -1200,7 +1285,7 @@ mod tests {
         // An arm swung (the barrel turns as much) is no flick.
         let mut g = FlickHand::default();
         for _ in 0..18 {
-            assert_eq!(g.update(&FlickInput { active: true, roll: 6.0, sweep: 7.0, dt, ..default() }), BreakEvent::None);
+            assert_eq!(g.update(&FlickInput { active: true, roll: 8.0, sweep: 9.0, dt, ..default() }), BreakEvent::None);
         }
     }
 

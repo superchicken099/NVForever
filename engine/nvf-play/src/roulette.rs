@@ -505,10 +505,12 @@ pub fn table_twins(sim: &SimState, play: Option<&crate::PlayWorld>, table: FormI
 
 /// Whether a world model is a table of `game`: its path names the game and a table; a
 /// blackjack table may be a card table [observed: FalloutNV.esm ACTI
-/// `BlackjackTableUltraLuxe`: `clutter\casino\CardTable01.NIF`].
+/// `BlackjackTableUltraLuxe`: `clutter\casino\CardTable01.NIF`]. The furniture named after a
+/// table is no table: the gamblers' stools and the dealer's place [observed: FURN
+/// `TheTopsBlackjackTable01Stool`: `furniture\nv_blackjacktablegambler.nif`].
 pub fn table_model(path: &str, game: &str) -> bool {
     let m = path.to_ascii_lowercase();
-    m.contains("table") && (m.contains(game) || (game == "blackjack" && m.contains("cardtable")))
+    m.contains("table") && !m.contains("furniture\\") && (m.contains(game) || (game == "blackjack" && m.contains("cardtable")))
 }
 
 /// How near another table reference must stand to be the same table, game units [design].
@@ -833,6 +835,15 @@ pub fn report_progress_fixture(step: usize) -> RouletteScreen {
 mod tests {
     use super::*;
     use fnv_game::casino::Closed;
+
+    #[test]
+    fn a_stool_named_after_its_table_is_no_table() {
+        assert!(table_model("clutter\\casino\\CardTable01.NIF", "blackjack"));
+        assert!(table_model("meshes\\clutter\\casino\\roulettetable01.nif", "roulette"));
+        assert!(!table_model("furniture\\nv_blackjacktablegambler.nif", "blackjack"));
+        assert!(!table_model("meshes\\furniture\\NV_RouletteTable01.nif", "roulette"));
+        assert!(!table_model("clutter\\casino\\roulettetable01.nif", "blackjack"));
+    }
 
     #[test]
     fn the_aid_reads_its_steps() {

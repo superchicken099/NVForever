@@ -82,14 +82,14 @@ const FADE_AHEAD: f32 = 0.1;
 /// [observed: the user's FNVVR fork, src/d3d9/vr/vr_fader_overlay.h]: on the interface's
 /// panel alone the world stayed visible around it.
 pub fn place_fade(
-    state: Res<VrState>,
+    (state, table): (Res<VrState>, Res<super::caravan_table::RoomTable>),
     fades: Query<(&BackgroundColor, &InheritedVisibility), With<nvf_play::fade::ViewFade>>,
     mut commands: Commands,
     (mut meshes, mut materials): (ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>),
     mut squares: Query<(&mut Transform, &mut Visibility), With<VrFade>>,
     mut quad: Local<Option<(Entity, Handle<StandardMaterial>)>>,
 ) {
-    let alpha = fades.iter().filter(|(_, v)| v.get()).map(|(c, _)| c.0.alpha()).fold(0.0, f32::max);
+    let alpha = fades.iter().filter(|(_, v)| v.get()).map(|(c, _)| c.0.alpha()).fold(table.fade, f32::max);
     let alpha = if state.tracking { alpha } else { 0.0 };
     let Some((e, material)) = quad.as_ref() else {
         if alpha > 0.0 {

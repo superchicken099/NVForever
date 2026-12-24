@@ -244,6 +244,15 @@ pub fn pad_shown_in_play(p: PadInput) -> &'static str {
     }
 }
 
+/// [`pad_label`] for a menu's own words: in VR the control that presses it in menus, also in
+/// the frame the menu opens, which still counts as playing ([`headset_names`]).
+pub fn pad_label_in_menu(p: PadInput, l: Labels) -> &'static str {
+    match (p, headset_names()) {
+        (PadInput::Button(b), Some(false)) => headset_name(b, true).unwrap_or_else(|| pad_name(p)),
+        _ => pad_label(p, l),
+    }
+}
+
 /// The VR control that presses the pad's button `b` (nvforever vr/input.rs `pad_buttons`,
 /// the controllers' layout as FNVVR Reborn's): while playing (`menus` false) B is the
 /// pad's Y (Jump), the right stick's click its RB (V.A.T.S.), the right grip its right
@@ -1644,7 +1653,7 @@ pub fn hint_name_as(keys: &[KeyCode], at: MenuAt, l: Labels) -> String {
     let key = || keys.first().map_or_else(|| "?".into(), |k| key_hint_name(*k));
     match l {
         Labels::Keys => key(),
-        Labels::Xbox | Labels::PlayStation => keys.iter().find_map(|k| button_for(*k, at)).map_or_else(key, |b| pad_label(PadInput::Button(b), l).to_string()),
+        Labels::Xbox | Labels::PlayStation => keys.iter().find_map(|k| button_for(*k, at)).map_or_else(key, |b| pad_label_in_menu(PadInput::Button(b), l).to_string()),
     }
 }
 
@@ -2171,6 +2180,12 @@ mod tests {
         // …but a text teaching play names what plays.
         assert_eq!(pad_shown_in_play(PadInput::Button(North)), "B");
         assert_eq!(pad_shown_in_play(PadInput::Button(RightTrigger)), "Right Stick Click");
+        // A menu's hints, drawn in the frame it opens, name what presses them in it.
+        let bet = MenuAt { code: Some(crate::caravan::MENU_CARAVAN), tab: CARAVAN_BET };
+        let names = || [hint_as(&[KeyCode::Escape], HELP_AT, Labels::Xbox), hint_as(&[KeyCode::KeyA], bet, Labels::Xbox), pad_label_in_menu(PadInput::Button(North), Labels::Xbox).to_string()];
+        assert_eq!(names(), ["[B]", "[Right Trigger]", "Y"]);
+        set_headset_names(Some(false));
+        assert_eq!(names(), ["[B]", "[Right Trigger]", "Y"]);
         set_headset_names(None);
         assert_eq!(pad_shown(PadInput::Button(North)), "Y");
         assert_eq!(pad_shown_in_play(PadInput::Button(North)), "Y");

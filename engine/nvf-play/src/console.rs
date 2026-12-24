@@ -120,6 +120,11 @@ impl Default for ReadFocusModifiers {
 
 #[cfg(windows)]
 fn focus_modifiers() -> ModifierState {
+    // A game that ignores the keyboard (split screen's second player, a headset) takes no
+    // held key from it either.
+    if bevy::winit::hardware_input::ignored() {
+        return ModifierState::default();
+    }
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
         VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
@@ -425,6 +430,13 @@ pub struct Console {
     /// Modifier-state resets at keyboard-event boundaries within the current frame
     /// (`Some(restored)` on focus gain, `None` on focus loss).
     tab_focus_resets: Vec<(usize, Option<ModifierState>)>,
+    /// In a headset the console is on a terminal in the room (nvforever vr/console_terminal.rs):
+    /// the flat panel is hidden, and the lines wrap and page by the terminal's screen
+    /// ([`Console::terminal_page`]).
+    pub on_terminal: bool,
+    /// A pick asked for by a headset's laser (Bevy space: from, direction), as a click in the
+    /// world is; taken by [`click`].
+    pub pick_ray: Option<(Vec3, Vec3)>,
     /// The pause menu's Console entry asked for it (the player's Replace Help With Console
     /// tweak): it opens as soon as the world is played again.
     pub open_asked: bool,
@@ -586,7 +598,37 @@ impl Console {
         self.scroll = self.scroll.min(self.max_scroll());
     }
 
+    /// What a terminal's screen shows of the console ([`Console::on_terminal`]).
+    pub fn terminal_page(&self) -> crate::terminal::console_page::ConsolePage {
+        use crate::terminal::console_page::{command_line, wrapped, COLUMNS, PROMPT, ROWS};
+        let end = self.lines.len().saturating_sub(self.scroll);
+        let mut output: Vec<String> = Vec::new();
+        // From the newest line shown upwards, until the screen is full.
+        for line in self.lines[..end].iter().rev() {
+            let rows = wrapped(line, COLUMNS);
+            output.splice(0..0, rows);
+            if output.len() >= ROWS {
+                output.drain(..output.len() - ROWS);
+                break;
+            }
+        }
+        let prompt = if self.repl_mode { REPL_PROMPT_TEXT } else { PROMPT };
+        let at = self.input[..self.cursor_pos()].chars().count();
+        let (command, cursor) = command_line(prompt, &self.input, at, COLUMNS);
+        crate::terminal::console_page::ConsolePage { output, command, cursor }
+    }
+
     fn visible_lines(&self) -> usize {
+        if self.on_terminal {
+            use crate::terminal::console_page::{wrapped, COLUMNS, ROWS};
+            let end = self.lines.len().saturating_sub(self.scroll);
+            let mut rows = 0;
+            let whole = self.lines[..end].iter().rev().take_while(|l| {
+                rows += wrapped(l, COLUMNS).len();
+                rows <= ROWS
+            });
+            return whole.count().max(1);
+        }
         let avail = (self.panel_height() - PANEL_CHROME_PX).max(SCROLL_LINE_PX);
         ((avail / SCROLL_LINE_PX).floor() as usize).max(3)
     }
@@ -2757,7 +2799,8 @@ fn click(
     if mouse.just_pressed(MouseButton::Left) && !over_panel {
         at.extend(window.cursor_position());
     }
-    let Some(at) = at.last().copied() else {
+    let laser = c.pick_ray.take();
+    let Some(at) = at.last().copied().or(laser.map(|_| Vec2::ZERO)) else {
         // The wheel: up selects the next reference further along the last click's ray,
         // down the next nearer, round to the other end past the last.
         if let Some(id) = c.selected.filter(|_| steps != 0).and_then(|cur| step_along(&c.along, cur, steps)) {
@@ -2770,8 +2813,13 @@ fn click(
         return;
     };
     let Ok((cam, cam_t)) = camera.single() else { return };
-    let Ok(ray) = cam.viewport_to_world(cam_t, at) else { return };
-    let (o, d) = (ray.origin, *ray.direction);
+    let (o, d) = match laser {
+        Some(r) => r,
+        None => {
+            let Ok(ray) = cam.viewport_to_world(cam_t, at) else { return };
+            (ray.origin, *ray.direction)
+        }
+    };
     if free_cam.on {
         // The camera is the free camera (`crate::free_cam`): the ray starts there.
         let g = space::to_game(o);
@@ -3025,7 +3073,7 @@ fn spawn(commands: &mut Commands, shadow: bool, panel_height_px: f32, repl_mode:
 fn draw(
     c: Res<Console>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    mut roots: Query<&mut Node, (With<ConsoleRoot>, Without<ScrollbarThumb>)>,
+    mut roots: Query<(&mut Node, &mut Visibility), (With<ConsoleRoot>, Without<ScrollbarThumb>)>,
     mut resize_bars: Query<&mut BackgroundColor, With<ResizeHandle>>,
     mut thumbs: Query<(&mut Node, &mut Visibility), (With<ScrollbarThumb>, Without<ConsoleRoot>)>,
     mut selected_texts: Query<(&Part, &mut Text)>,
@@ -3036,6 +3084,9 @@ fn draw(
     if !c.open {
         return;
     }
+    for (_, mut vis) in &mut roots {
+        vis.set_if_neq(if c.on_terminal { Visibility::Hidden } else { Visibility::Inherited });
+    }
     if !cfg!(target_os = "android") {
         let mut h = c.panel_height();
         if let Ok(w) = windows.single() {
@@ -3044,7 +3095,7 @@ fn draw(
                 h = h.clamp(PANEL_MIN_PX, max_h);
             }
         }
-        for mut node in &mut roots {
+        for (mut node, _) in &mut roots {
             let want = Val::Px(h);
             if node.height != want {
                 node.height = want;

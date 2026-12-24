@@ -268,6 +268,27 @@ impl Session {
     }
 }
 
+/// VR: the lock stands in the room before the player (nvforever `lockpick_view.rs`), so the
+/// menu draws only its words, on nothing.
+static IN_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn in_room() -> bool {
+    IN_ROOM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_in_room(on: bool) {
+    IN_ROOM.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// VR: the player's hands on the lock (nvforever `vr/lock_hands.rs`). While `on` they alone
+/// turn it, with `tension` (0 none, 1 the keys' full force): the controllers' sticks and
+/// triggers do nothing of their own in the menu.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq)]
+pub struct HandLock {
+    pub on: bool,
+    pub tension: f32,
+}
+
 /// Whether the mouse pointer is over the lock, where the menu hides it [documented: the
 /// menu file's `LPM_DetectArea`, "Cursor is invisible in this area"]; read by
 /// `player::grab_cursor`.
@@ -373,6 +394,7 @@ impl Plugin for LockpickPlugin {
             .init_resource::<LockpickStats>()
             .init_resource::<PointerOverLock>()
             .init_resource::<stick::PadPin>()
+            .init_resource::<HandLock>()
             .insert_resource(LockpickDebug(debug))
             .insert_resource(LockpickAid { steps, skill: None })
             .add_message::<OpenLockpick>()
@@ -814,7 +836,7 @@ fn crime_hook(out: &mut MessageWriter<LockOpened>, reference: FormId, owner: Opt
 fn step(
     input: ControlInput,
     held: Option<Res<touch::HeldTorque>>,
-    pad: Option<Res<stick::PadPin>>,
+    (pad, hand): (Option<Res<stick::PadPin>>, Option<Res<HandLock>>),
     time: AidTime,
     mut screen: ResMut<LockpickScreen>,
     mut next: ResMut<NextState<PlayState>>,
@@ -873,6 +895,9 @@ fn step(
         // The right trigger (`stick`), off the Android build.
         physical || aid || pad.is_some_and(|p| p.torque)
     };
+    // VR's hands: turned gently, the lock goes round slower and strains the pin less.
+    let hand = hand.filter(|h| h.on).map(|h| h.tension.clamp(0.0, 1.0));
+    let (torque, dt) = hand.map_or((torque, dt), |t| (t > 0.0 || aid, if t > 0.0 && !aid { dt * t } else { dt }));
     let strained = s.game.stopped;
     let reference = s.reference;
     let events = s.game.step(dt, torque);

@@ -148,6 +148,7 @@ pub mod grenade_indicator;
 pub mod hud_needs;
 pub mod hud_probe;
 pub mod hud_target;
+pub mod panel_sight;
 pub mod aim_assist;
 pub mod knockouts;
 pub mod loading;
@@ -357,6 +358,9 @@ pub struct HandAim {
     /// The weapon's muzzle where the hand holds it (game space), once the drawn weapon is
     /// placed in the hand; the shots' effects leave from it.
     pub muzzle: Option<[f32; 3]>,
+    /// The weapon is held with both hands: its shots spread as when the game aims it, without
+    /// the slower walk (`combat`'s stance, FNVVR Reborn's "two hands are steadier").
+    pub steady: bool,
     /// The right hand's ray (game space: origin, unit direction) while it is tracked and the
     /// player plays, weapon out or not: what the grab picks and holds along (`grab`), as
     /// FNVVR Reborn holds objects in the hand.
@@ -372,10 +376,18 @@ pub struct HandAim {
     /// What they touch takes the Fists' blow, whatever is in the other hand (`combat::melee`,
     /// FNVVR Reborn's `VrBareHand`).
     pub bare: [Option<hand_melee::BladeSweep>; 2],
-    /// The hand's swing pressing Use now is a charged one (the trigger held first, nvforever
-    /// vr/hands.rs): a power attack, at its action points' cost (`combat::melee`, FNVVR
-    /// Reborn's power attacks); the blade's touches during it are power blows.
-    pub power_swing: bool,
+    /// The trigger held long enough with a melee weapon (nvforever vr/hands.rs): the next
+    /// swing that hits someone is a power attack, at its action points' cost
+    /// (`combat::melee`, FNVVR Reborn's power attacks).
+    pub power_charged: bool,
+    /// Written by `combat::melee`: that blow landed, the charge is spent (taken by
+    /// nvforever vr/hands.rs, which charges from nothing again).
+    pub power_spent: bool,
+    /// Written by `combat::melee`: whether the weapon may charge now.
+    pub power_rule: hand_melee::PowerRule,
+    /// The trigger was held as long as a charge takes without the action points for one:
+    /// `combat::melee` tells the player, once a hold.
+    pub power_refused: bool,
     /// The melee weapon in the hand is automatic (`combat::melee` says): the trigger stays the
     /// game's attack, its blows land on what the blade touches.
     pub melee_auto: bool,

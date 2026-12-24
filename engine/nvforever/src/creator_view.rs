@@ -24,6 +24,9 @@
 //!   put back when the creator closes, on the current seamless doors place's slot
 //!   (`place_layers::follow` re-slots them in the same frame, so a slot change while the
 //!   studio stood is not undone) [design, #5771].
+//! - **In VR** the picture is on the Reflectron's glass, seen by a camera of its own
+//!   (vr/reflectron_room.rs), always in the studio: the room stays as it is for the eyes, so
+//!   nobody is hidden and the lights shine for the studio's camera alone.
 //!
 //! Log lines start `creator view:`.
 
@@ -123,12 +126,15 @@ fn studio(
     mut cameras: Query<&mut RenderLayers, With<nvf_play::PlayerCamera>>,
     mut parts: Query<(Entity, &mut Transform, &StudioPart), Without<nvf_play::PlayerCamera>>,
 ) {
-    let want = menu.as_deref().is_some_and(CreatorMenu::in_studio).then_some(()).and(player.as_deref().map(|p| p.feet));
+    let own_camera = crate::vr::reflectron_room::stands();
+    let want = menu.as_deref().is_some_and(|m| m.in_studio() || (own_camera && m.is_open())).then_some(()).and(player.as_deref().map(|p| p.feet));
     match (want, state.0.is_some()) {
         (Some(feet), false) => {
             let Ok(mut layers) = cameras.single_mut() else { return };
             state.0 = Some(layers.clone());
-            *layers = RenderLayers::from_layers(&[crate::sky::BODY_LAYER, STUDIO_LAYER]);
+            if !own_camera {
+                *layers = RenderLayers::from_layers(&[crate::sky::BODY_LAYER, STUDIO_LAYER]);
+            }
             let plain = |c: [f32; 3]| StandardMaterial { base_color: Color::srgb(c[0], c[1], c[2]), unlit: true, fog_enabled: false, cull_mode: None, ..default() };
             let set = [
                 ("Creator studio backdrop", StudioPart::Backdrop, meshes.add(Sphere::new(BACKDROP_RADIUS).mesh().uv(48, 24)), BACKDROP),
@@ -150,7 +156,8 @@ fn studio(
             for (e, ..) in &parts {
                 commands.entity(e).despawn();
             }
-            if let (Ok(mut layers), Some(before)) = (cameras.single_mut(), state.0.take()) {
+            let before = state.0.take().filter(|_| !own_camera);
+            if let (Ok(mut layers), Some(before)) = (cameras.single_mut(), before) {
                 *layers = before;
             }
             info!("creator view: studio down; the room is drawn again");
@@ -214,7 +221,7 @@ fn lights(
                 CreatorLight,
                 PointLight { color: c, intensity, range: RANGE, shadow_maps_enabled: false, ..default() },
                 Transform::from_translation(places[i]),
-                RenderLayers::from_layers(&[0, crate::sky::BODY_LAYER]),
+                if crate::vr::reflectron_room::stands() { RenderLayers::layer(crate::sky::BODY_LAYER) } else { RenderLayers::from_layers(&[0, crate::sky::BODY_LAYER]) },
             ));
         }
         info!("creator view: lights on (key {KEY}, fill {FILL}, reach {RANGE})");
@@ -226,7 +233,7 @@ fn lights(
 }
 
 fn clear_view(control: Option<Res<PlayerControl>>, player: Option<Res<Player>>, body: Option<Res<BodyView>>, mut hidden: ResMut<Hidden>, mut actors: Query<(Entity, &ActorRig, &GlobalTransform, &mut Visibility)>) {
-    let line = control.as_deref().zip(player.as_deref()).and_then(|(c, p)| view(c, eye_of(p, body.as_deref()), p.heading));
+    let line = control.as_deref().zip(player.as_deref()).filter(|_| !crate::vr::reflectron_room::stands()).and_then(|(c, p)| view(c, eye_of(p, body.as_deref()), p.heading));
     let in_way = |pos: Vec3| -> bool {
         let Some((camera, target, _)) = line else { return false };
         let d = target - camera;

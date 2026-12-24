@@ -153,7 +153,7 @@ pub struct HandWheel {
     pub held: bool,
     pub point: Vec2,
     was: bool,
-    /// An aid item chosen on the wheel, held in the right hand until it reaches the mouth
+    /// An aid item chosen on the wheel, held in the left hand until it reaches the mouth
     /// (FNVVR Reborn's aid by hand): its slot.
     pub in_hand: Option<usize>,
     /// The editor ID of the aid item in the hand: how it is used (nvforever vr/aid.rs).
@@ -163,6 +163,14 @@ pub struct HandWheel {
     /// Use the slot in the hand now (it reached the mouth); `drop`: put it back unused.
     pub consume: bool,
     pub drop: bool,
+    /// Without the item's own sound: its use animation has made its own (nvforever
+    /// vr/consume.rs). Taken with `consume`.
+    pub silent: bool,
+    /// Read, not eaten or drunk (vr/consume.rs): for `used`.
+    pub read: bool,
+    /// An item used so is gone from the inventory: its name, and whether it was read. Taken
+    /// by nvforever vr/consume.rs, which says so on screen.
+    pub used: Option<(String, bool)>,
 }
 
 #[derive(Resource, Debug, Default)]
@@ -611,15 +619,19 @@ fn read(
     }
     let was_open = wheel.is_open();
     let mut outcomes = wheel.step(&f);
-    let mut consumed = None;
+    let (mut consumed, mut silent) = (None, false);
     // VR: the aid item in the hand reached the mouth (nvforever `vr/hands.rs`).
     if let Some(h) = hand.as_deref_mut() {
         if h.drop && h.in_hand.take().is_some() {
             info!("weapon wheel: the aid item in the hand is put back");
         }
         h.drop = false;
-        if std::mem::take(&mut h.consume) {
-            if let Some(n) = h.in_hand.take() {
+        let asked = std::mem::take(&mut h.consume);
+        silent = std::mem::take(&mut h.silent) && asked;
+        if asked {
+            // The slot may hold another item by now (Reborn's `consume`).
+            let same = |n: &usize| h.in_hand_item.is_none() || hotkeys.0.get(*n).copied().flatten().map(|s| s.item) == h.in_hand_item;
+            if let Some(n) = h.in_hand.take().filter(same) {
                 outcomes.push(Outcome::Chose(n));
                 consumed = Some(n);
             }
@@ -628,8 +640,10 @@ fn read(
     for o in outcomes {
         // VR: an aid item chosen on the wheel goes to the hand, used at the mouth.
         let aid_slot = |n: usize, sim: &SimState| hotkeys.0.get(n).copied().flatten().is_some_and(|s| sim.forms.item(FormId(s.item)).is_some_and(|i| i.kind == fnv_sim::forms::ItemKind::Aid));
+        // A poison is put on the weapon at once (Reborn's `begin`).
+        let poison = |n: usize| hotkeys.0.get(n).copied().flatten().is_some_and(|s| script.as_deref().and_then(|x| x.rt.as_ref()).is_some_and(|rt| rt.game.is_poison(FormId(s.item))));
         if let (Outcome::Chose(n), Some(h)) = (o, hand.as_deref_mut()) {
-            if consumed != Some(n) && h.in_hand.is_none() && aid_slot(n, &sim) {
+            if consumed != Some(n) && h.in_hand.is_none() && aid_slot(n, &sim) && !poison(n) {
                 h.in_hand = Some(n);
                 let item = hotkeys.0.get(n).copied().flatten().map(|s| s.item);
                 h.in_hand_item = item;
@@ -666,13 +680,21 @@ fn read(
                 } else {
                     stats.chosen.push(n);
                 }
+                // VR: what is consumed by hand, and how many of it there are.
+                let by_hand = hotkeys.0.get(n).copied().flatten().filter(|_| consumed == Some(n));
+                let had = by_hand.map(|s| (hotkeys::carried(&mut sim.world, s).0, crate::menu::model::display_name(&sim.world, FormId(s.item))));
                 let line = match slot_unmet(&hotkeys, n, &mut sim, script.as_deref_mut()) {
                     Some(why) => {
                         info!("hotkeys: slot {}: refused, {why} (tweak)", n + 1);
                         why
                     }
-                    None => act(n, &hotkeys, &mut sim, &mut control, &mut used, &mut sounds, &mut wheel.swap, script.as_deref_mut(), false, away, toggle_in_hand, quiet),
+                    None => act(n, &hotkeys, &mut sim, &mut control, &mut used, &mut sounds, &mut wheel.swap, script.as_deref_mut(), false, away, toggle_in_hand, quiet || (silent && by_hand.is_some())),
                 };
+                if let (Some(s), Some((had, name)), Some(h), true) = (by_hand, had, hand.as_deref_mut(), silent) {
+                    if hotkeys::carried(&mut sim.world, s).0 < had {
+                        h.used = Some((name, h.read));
+                    }
+                }
                 if matches!(o, Outcome::Chose(_)) {
                     info!("weapon wheel: closed: slot {}: {line}", n + 1);
                 }

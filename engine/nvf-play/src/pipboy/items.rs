@@ -828,17 +828,17 @@ const UNEQUIP: &str = "Unequip";
 
 /// [design, #2312] The existing hint/glyph path names RB (or R1) for the panel.
 pub fn hotkey_button() -> String {
-    format!("[{}]", crate::pad::pad_label(crate::pad::PadInput::Button(GamepadButton::RightTrigger), crate::pad::labels()))
+    format!("[{}]", crate::pad::pad_label_in_menu(crate::pad::PadInput::Button(GamepadButton::RightTrigger), crate::pad::labels()))
 }
 
 /// The drop hint's key: a right click on the keyboard and mouse (owner 2026-11-02, #1393),
 /// with a controller its X (`IM_DropButton`'s `&xbuttonx;` [documented:
 /// inventory_menu.xml]), which [`keys`] reads itself.
 fn drop_key() -> String {
-    use crate::pad::{labels, pad_label, Labels, PadInput};
+    use crate::pad::{labels, pad_label_in_menu, Labels, PadInput};
     match labels() {
         Labels::Keys => format!("[{}]", crate::bindings::mouse_name(MouseButton::Right)),
-        l => format!("[{}]", pad_label(PadInput::Button(GamepadButton::West), l)),
+        l => format!("[{}]", pad_label_in_menu(PadInput::Button(GamepadButton::West), l)),
     }
 }
 

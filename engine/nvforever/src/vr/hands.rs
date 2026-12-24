@@ -16,13 +16,15 @@
 //!   picked uses nothing. The stick does not turn meanwhile (vr/input.rs `follow_head`).
 //! - **Manual reload** (the VR tab's row, on by default as Reborn's): vr/reload.rs and
 //!   vr/magazine.rs, with the weapon's own parts.
-//! - **Melee**: with a melee weapon or fists drawn the hand swings: the right hand moving
-//!   at 2 m/s or more (Reborn's `vrMeleeHitSpeed`) attacks, at most 3 times a second
-//!   (`vrMeleeHitsPerSecond`); with fists either hand punches. The trigger does not attack
-//!   with them (Reborn holds the game's attack back while the hand swings). The hand held
-//!   still in front of the face blocks. [design: the game's own attack plays and hits what
-//!   it hits along the hand's line (nvf_play `HandAim`); Reborn sweeps the blade against the
-//!   actors' bones and deals the hit where it touches, and charges power attacks.]
+//! - **Melee** [observed: vr_melee.h, vr_melee_swing.h, vr_power_attack.h, vr_stereo_renderer.cpp
+//!   `updateMeleeSwing`, `updatePunches`]: the blade of a melee weapon, from the hand to the
+//!   far side of the model (vr/input.rs measures it), hits what it touches while its tip moves
+//!   at 2 m/s or more ([`nvf_play::hand_melee`]). The trigger does not attack; held, it
+//!   charges a power attack, which the next blow that lands on someone spends. The blade held
+//!   level across the front of the face blocks ([`guard_pose`]). A closed fist punches what
+//!   its knuckles touch: the right one unarmed, with a hand-to-hand weapon, or with the weapon
+//!   put away, the left one always; not a hand that is busy or holds something, nor in the
+//!   water. Fists make no power attacks: the trigger is a fist's index.
 //! - **Throwing**: with a grenade or thrown weapon the trigger is the hand's, not the game's
 //!   attack (its wind-up clip never plays); letting it go while the hand moves at 2 m/s or
 //!   more throws at once, along the fastest the hand moved in the last 0.15 s over 0.05 s
@@ -117,8 +119,6 @@ const WHEEL_PICK: f32 = 0.35;
 /// The wheel's full reach of the hand, metres.
 pub const WHEEL_REACH: f32 = 0.15;
 
-/// The hand moving this fast swings a melee weapon, m/s.
-pub const SWING_SPEED: f32 = 2.0;
 /// Fewest seconds between two swings' attacks.
 pub const SWING_EVERY: f32 = 1.0 / 3.0;
 /// Slowest hand that throws along its motion, m/s.
@@ -127,20 +127,124 @@ pub const THROW_SPEED: f32 = 2.0;
 /// over.
 pub const THROW_LOOKBACK: f32 = 0.15;
 pub const THROW_WINDOW: f32 = 0.05;
-/// The mouth from the eyes (metres below, ahead) and the reach to it.
-pub const MOUTH: (f32, f32) = (0.08, 0.06);
-pub const MOUTH_REACH: f32 = 0.10;
-/// Seconds at the mouth to use an aid item.
-pub const MOUTH_TIME: f32 = 0.5;
 
-/// The blade along the hand's pointing (metres from the grip: the hand end and the tip) for
-/// the weapon kind: a fist's knuckles, a one-handed blade, a two-handed one.
-/// [design: Reborn takes the held model's bounds; these are typical lengths.]
-pub fn blade_reach(prefix: &str) -> (f32, f32) {
-    match prefix {
-        "h2h" => (0.0, 0.10),
-        "2hm" => (0.10, 1.0),
-        _ => (0.05, 0.60),
+/// A fist's knuckles from its grip, metres along the hand's pointing (Reborn's `FistReach`).
+pub const FIST_REACH: f32 = 0.10;
+/// A finger curled this far is closed (Reborn's `FistCurl`).
+pub const FIST_CURL: f32 = 0.6;
+/// After a punch a hand takes hold of nothing for this long, seconds: a fist closing as it
+/// lands is a punch, not a grab (Reborn's `PunchGrace`).
+pub const PUNCH_GRACE: f32 = 0.3;
+
+/// The tip of a melee weapon whose model is not measured yet, metres along the hand's
+/// pointing: a one-handed blade's or a two-handed one's typical length [design].
+pub fn blade_guess(prefix: &str) -> f32 {
+    if prefix == "2hm" { 1.0 } else { 0.60 }
+}
+
+/// Whether a hand's fingers make a fist: all but the thumb closed (Reborn's `vrIsFist`).
+pub fn is_fist(curls: &[f32; 5]) -> bool {
+    curls[1..].iter().all(|c| *c >= FIST_CURL)
+}
+
+/// Whether a blade (stage space, metres: the hand end and the tip) is held as a guard before
+/// the head: at most 35° from level, at most 50° from straight across, its middle 10 to 75 cm
+/// ahead of the head, 60 cm below to 30 cm above it and within 40 cm to either side (Reborn's
+/// `vrIsGuardPose`).
+pub fn guard_pose(head: &Transform, blade: (Vec3, Vec3)) -> bool {
+    let Some(along) = (blade.1 - blade.0).try_normalize() else { return false };
+    let f = head.rotation * Vec3::NEG_Z;
+    let Some(forward) = Vec3::new(f.x, 0.0, f.z).try_normalize() else { return false };
+    let right = forward.cross(Vec3::Y);
+    if along.y.abs() > 0.57 || along.dot(right).abs() < 0.64 {
+        return false;
+    }
+    let o = (blade.0 + blade.1) * 0.5 - head.translation;
+    (0.10..=0.75).contains(&o.dot(forward)) && (-0.60..=0.30).contains(&o.y) && o.dot(right).abs() <= 0.40
+}
+
+/// The guard, held while the blade stays in its pose (Reborn's `VrGuardTracker`): it starts
+/// at once, ends at once with a swing, and [`Guard::RELEASE`] after the pose is left.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Guard {
+    pub on: bool,
+    out: f32,
+}
+
+impl Guard {
+    /// Seconds out of the pose that end the guard.
+    pub const RELEASE: f32 = 0.15;
+
+    pub fn update(&mut self, pose: bool, swinging: bool, dt: f32) {
+        if swinging {
+            *self = Guard::default();
+        } else if pose {
+            *self = Guard { on: true, out: 0.0 };
+        } else {
+            self.out += dt;
+            if self.out >= Guard::RELEASE {
+                *self = Guard::default();
+            }
+        }
+    }
+}
+
+/// The power attack's charge while the trigger is held (Reborn's `VrPowerCharge` and
+/// `VrPowerRefusal`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Charge {
+    held: bool,
+    rule: nvf_play::hand_melee::PowerRule,
+    time: f32,
+    /// Held without the action points for it, seconds, and whether the player was told in
+    /// this hold.
+    lacking: f32,
+    told: bool,
+}
+
+impl Charge {
+    /// A frame of the trigger `held` with a weapon that charges; whether to tell the player
+    /// now that the action points are short.
+    pub fn update(&mut self, held: bool, rule: nvf_play::hand_melee::PowerRule, dt: f32, hold: f32) -> bool {
+        use nvf_play::hand_melee::PowerRule;
+        if !held {
+            *self = Charge::default();
+            return false;
+        }
+        // The press starts it, the frames it stays held add to it; allowed again, it starts
+        // over as from a press.
+        let on = |c: &Charge, r: PowerRule| c.held && c.rule == r && rule == r;
+        self.time = if on(self, PowerRule::Allowed) { self.time + dt } else { 0.0 };
+        self.lacking = if on(self, PowerRule::LacksPoints) { self.lacking + dt } else { 0.0 };
+        self.held = true;
+        self.rule = rule;
+        let tell = !self.told && self.lacking > hold;
+        self.told |= tell;
+        tell
+    }
+
+    /// A blow took it: it starts again from nothing while the trigger stays held.
+    pub fn spend(&mut self) {
+        self.time = 0.0;
+    }
+
+    pub fn full(&self, hold: f32) -> bool {
+        self.held && self.time > hold
+    }
+
+    /// How full, while it builds.
+    pub fn fill(&self, hold: f32) -> Option<(f32, bool)> {
+        (self.held && self.rule == nvf_play::hand_melee::PowerRule::Allowed).then(|| ((self.time / hold.max(1e-3)).min(1.0), self.full(hold)))
+    }
+}
+
+/// Whether the weapon's blade lies in the hand as it did last frame, to a centimetre at its
+/// ends: turned in the hand, its tip would seem to swing.
+pub fn held_still(before: Option<(Vec3, Vec3)>, now: Option<(Vec3, Vec3)>) -> bool {
+    match (before, now) {
+        (Some(a), Some(b)) => a.0.distance(b.0).max(a.1.distance(b.1)) < 0.01,
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -153,13 +257,6 @@ pub fn throw_share(speed: f32) -> f32 {
     if speed < THROW_SPEED { 0.0 } else { (speed / FULL_THROW_SPEED).min(1.0) }
 }
 
-/// The mouth (stage) for a head pose.
-pub fn mouth(head: &Transform) -> Vec3 {
-    head.translation + head.rotation * Vec3::new(0.0, -MOUTH.0, -MOUTH.1)
-}
-
-/// The fastest velocity over `window` seconds among `samples` (time, position) taken within
-/// `lookback` of the last one.
 /// The slowest hand whose motion gives a placed mine its direction, m/s (Reborn's
 /// `VrThrowConfig::placeDirectionSpeed`).
 pub const PLACE_DIRECTION_SPEED: f32 = 0.3;
@@ -171,6 +268,8 @@ pub fn hand_velocity(samples: &[(f32, Vec3)], window: f32) -> Option<Vec3> {
     Some((p1 - p0) / (t1 - t0))
 }
 
+/// The fastest velocity over `window` seconds among `samples` (time, position) taken within
+/// `lookback` of the last one.
 pub fn peak_velocity(samples: &[(f32, Vec3)], lookback: f32, window: f32) -> Option<Vec3> {
     let &(end, _) = samples.last()?;
     let mut best: Option<Vec3> = None;
@@ -204,22 +303,28 @@ pub struct VrHands {
     /// The trigger is the hand's (melee weapons and fists swing): not the game's attack.
     pub trigger_held_back: bool,
     attack_tap: f32,
-    /// The right trigger held with a melee weapon or fists: the power attack's charge,
-    /// seconds held (Reborn's `VrPowerCharge`), and whether it is building.
-    charge: f32,
-    charging: bool,
-    /// This swing is a charged one: a power attack (`HandAim::power_swing`).
-    power_tap: bool,
+    /// The right trigger held with a melee weapon: the power attack's charge.
+    charge: Charge,
     /// The charge drawn beside the hand (vr/charge_ring.rs): how full, 0 to 1, and whether
     /// the next swing is a power attack; none while nothing charges.
     pub charge_fill: Option<(f32, bool)>,
-    /// The blades' places last frame (stage, metres: the hand end and the tip), left and right.
+    /// What strikes in each hand last frame (stage, metres: the hand end and the tip), left
+    /// and right: the weapon's blade or a fist's knuckles, which of the two, and its swings.
     blade_last: [Option<(Vec3, Vec3)>; 2],
-    /// The bare fists' knuckles last frame (stage), left and right.
-    bare_last: [Option<(Vec3, Vec3)>; 2],
+    blade_was: [Strikes; 2],
+    /// The weapon's blade in the hand last frame ([`held_still`]).
+    blade_held: Option<(Vec3, Vec3)>,
+    swings: [nvf_play::hand_melee::SwingTracker; 2],
+    guard: Guard,
+    /// Seconds since each hand last punched, and which did within [`PUNCH_GRACE`] (bits).
+    since_punch: [f32; 2],
+    punches: u8,
+    takes: [bool; 2],
+    holds: [bool; 2],
+    living: bool,
     since_swing: f32,
-    fast: [u8; 2],
-    last: [Option<Vec3>; 2],
+    /// Seconds since the last swing or guard (vr/input.rs `hold_weapon`: the weapon's rest).
+    pub since_melee: f32,
     /// The right hand's recent positions (real time, stage) for the throw.
     samples: Vec<(f32, Vec3)>,
     clock: f32,
@@ -227,6 +332,51 @@ pub struct VrHands {
     trigger_r_pressed_was: bool,
     throw: Option<(Vec3, f32)>,
     aid: super::aid::UseClock,
+}
+
+/// Whether a hand may take hold of what it touches, or keep it (Reborn's
+/// `updatePhysicsGrab`): never while it is on a weapon; while it is busy otherwise, or its
+/// fist just landed a punch, only what it holds already.
+pub fn may_take(holds: bool, on_weapon: bool, busy: bool, punched: bool) -> bool {
+    !on_weapon && (holds || !(busy || punched))
+}
+
+impl VrHands {
+    /// The hand may take hold of what it touches or keep it ([`may_take`]): a thing, a
+    /// corpse, a living person's limb. The right one also with bare fists raised or a weapon
+    /// worn on the fist.
+    pub fn takes(&self, hand: usize) -> bool {
+        self.takes[hand]
+    }
+
+    /// The hand holds a thing or a limb.
+    pub fn holds(&self, hand: usize) -> bool {
+        self.holds[hand]
+    }
+
+    /// The living may be held and shoved: not while a script keeps the player from fighting
+    /// (Reborn's `setLivingAllowed`).
+    pub fn living(&self) -> bool {
+        self.living
+    }
+
+    /// The hand punched just now: a grip closing on someone is the fist's, not a grab.
+    pub fn punched(&self, hand: usize) -> bool {
+        self.punches & (1 << hand) != 0
+    }
+}
+
+/// What strikes in a hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Strikes {
+    #[default]
+    Nothing,
+    /// The melee weapon's blade.
+    Blade,
+    /// A fist with the drawn weapon's blow: unarmed, or wearing a hand-to-hand weapon.
+    Fist,
+    /// A fist with the Fists' blow beside another weapon (`HandAim::bare`).
+    Bare,
 }
 
 fn say(said: &mut [bool; 24], i: usize, text: &str) {
@@ -254,8 +404,17 @@ pub fn hands(
         Option<Res<nvf_play::vats_mode::VatsMode>>,
         Option<Res<nvf_play::combat::Combat>>,
     ),
+    (locks, phys, wrist, curls, grabs, limbs, reload): (
+        Option<Res<nvf_play::control::ControlLocks>>,
+        Option<Res<nvf_play::phys::PhysState>>,
+        Res<super::pipboy::VrPipBoy>,
+        Res<super::fingers::HandCurls>,
+        Option<Res<nvf_play::hand_grab::HandGrabs>>,
+        Res<super::limb_hold::Hold>,
+        Res<super::magazine::VrReload>,
+    ),
     mut commands: Commands,
-    mut prop: ResMut<super::aid::AidProp>,
+    (mut prop, consume): (ResMut<super::aid::AidProp>, Res<super::consume::ConsumeByHand>),
     (mut meshes, mut materials, mut marks): (ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>, Query<(&mut Transform, &mut Visibility)>),
     time: Res<Time<Real>>,
     mut aim: ResMut<nvf_play::HandAim>,
@@ -276,7 +435,9 @@ pub fn hands(
     // Holsters.
     let prefix = body.as_ref().map_or("h2h", |b| b.weapon_prefix());
     let drawn = control.as_ref().is_some_and(|c| c.weapon_out);
-    let at = right.is_some_and(|r| at_holster(&head, r.translation, holster_for(prefix)));
+    // Not while an item is consumed: the right grip is for its cap.
+    let item = wheel.as_deref().is_some_and(|w| w.in_hand.is_some());
+    let at = !item && right.is_some_and(|r| at_holster(&head, r.translation, holster_for(prefix)));
     match h.holster.update(at, vr.grip_r > 0.6, drawn) {
         HolsterEvent::Holstered => {
             if let Some(c) = control.as_deref_mut() {
@@ -300,7 +461,11 @@ pub fn hands(
     // The quick wheel: the right stick held down.
     if let Some(w) = wheel.as_deref_mut() {
         let down = if w.held { vr.turn_stick.y < -0.5 } else { vr.turn_stick.y < -0.7 && vr.turn_stick.x.abs() < 0.5 };
-        match (down && playing, right) {
+        // With Quick Loot's list at the right hand the stick moves through it (vr/input.rs).
+        let list = nvf_play::quick_loot::holds_input() && !nvf_play::activate::prompt_at_left() && !w.held;
+        // Nor opens it while an item with its own clip is consumed (Reborn's `updateQuickWheel`).
+        let busy = !w.held && w.in_hand.is_some() && consume.drives.is_some();
+        match (down && playing && !list && !busy, right) {
             (true, Some(r)) => {
                 let (c, side) = *h.wheel_at.get_or_insert_with(|| (r.translation, heading(&head).map_or(Vec3::X, |(_, rt)| rt)));
                 let o = (r.translation - c) / WHEEL_REACH;
@@ -329,15 +494,6 @@ pub fn hands(
     let upm = super::UNITS_PER_METER;
     // The hands' motion (stage space: the stick's turns move the world, not the stage).
     h.clock += dt;
-    let speeds = [left, right].map(|p| p.map(|p| p.translation));
-    let mut fast = [false; 2];
-    for i in 0..2 {
-        if let (Some(now), Some(before)) = (speeds[i], h.last[i]) {
-            fast[i] = dt > 0.0 && (now - before).length() / dt >= SWING_SPEED;
-        }
-        h.last[i] = speeds[i];
-        h.fast[i] = if fast[i] { h.fast[i].saturating_add(1) } else { 0 };
-    }
     if let Some(r) = right {
         h.samples.push((h.clock, r.translation));
     }
@@ -354,105 +510,141 @@ pub fn hands(
     // With the weapon put away by hand the trigger does not bring it out or attack (Reborn
     // releases Attack while `handsFree`).
     h.trigger_held_back = (melee && !automatic) || throwable || (kept.by_hand && !drawn);
-    // The blades: swept from last frame's place to this frame's, both through this frame's
-    // stage-to-world (the hand's own motion alone sweeps), what they touch takes the blow
-    // (nvf_play `hand_melee`, `combat::melee`). Fists' knuckles, both hands.
-    let blade = |p: &Transform| {
-        let f = p.rotation * Vec3::NEG_Z;
-        let (from, to) = blade_reach(prefix);
-        (p.translation + f * from, p.translation + f * to)
-    };
+    // Which hands strike, and with what (Reborn's `updatePunches`): no fist while a script
+    // holds the player from fighting, nor in the water. Only the right fist wears a
+    // hand-to-hand weapon; beside any weapon, drawn or not, the left one hits bare.
+    let fights = playing && !locks.as_ref().is_some_and(|l| l.fighting) && !phys.as_ref().and_then(|p| p.player.as_ref()).is_some_and(|c| c.swimming);
+    let equipped = combat.as_ref().is_some_and(|c| c.has_weapon());
+    let consuming = wheel.as_ref().is_some_and(|w| w.in_hand.is_some());
+    let busy = [
+        consuming || throwable || reload.manual.left_busy() || held.1.holding || held.1.braced,
+        consuming || wrist.right_at_wrist || h.holster.at || wheel.as_ref().is_some_and(|w| w.held),
+    ];
+    let holds = |i: usize| grabs.as_ref().is_some_and(|g| g.held[i].is_some()) || limbs.holding(i).is_some();
+    h.holds = [holds(0), holds(1)];
+    h.living = !locks.as_ref().is_some_and(|l| l.fighting);
+    h.takes = [
+        may_take(h.holds[0], throwable || reload.manual.left_busy() || held.1.holding || held.1.braced, consuming, h.punched(0)),
+        may_take(h.holds[1], drawn && !fists, busy[1], h.punched(1)),
+    ];
+    let fist = |i: usize| fights && !busy[i] && !holds(i) && is_fist(&curls.0[i]);
+    let strikes = [
+        match (fist(0), melee && fists && !equipped) {
+            (false, _) => Strikes::Nothing,
+            (true, true) => Strikes::Fist,
+            (true, false) => Strikes::Bare,
+        },
+        match (melee, fists) {
+            (true, false) => Strikes::Blade,
+            (true, true) if fist(1) => Strikes::Fist,
+            _ if !drawn && fist(1) => Strikes::Bare,
+            _ => Strikes::Nothing,
+        },
+    ];
+    // What strikes is swept from last frame's place to this frame's, both through this
+    // frame's stage-to-world (the hand's own motion alone sweeps); what it touches takes the
+    // blow (nvf_play `hand_melee`, `combat::melee`).
     let mut blades = [None, None];
+    let mut bare = [None, None];
+    let mut starts = [false; 2];
     for (i, pose) in [left, right].into_iter().enumerate() {
-        let seg = pose.filter(|_| melee && (i == 1 || fists)).map(|p| blade(&p));
-        if let (Some(now), Some(before)) = (seg, h.blade_last[i]) {
-            if dt > 0.0 {
+        let pose = pose.filter(|_| strikes[i] != Strikes::Nothing);
+        let seg = pose.map(|p| match (strikes[i], held.1.blade) {
+            (Strikes::Blade, Some((base, tip))) => (p.translation + p.rotation * base, p.translation + p.rotation * tip),
+            (Strikes::Blade, None) => (p.translation, p.translation + p.rotation * Vec3::NEG_Z * blade_guess(prefix)),
+            _ => (p.translation, p.translation + p.rotation * Vec3::NEG_Z * FIST_REACH),
+        });
+        // The game's clip that brings the weapon out turns it in the hand: no swing.
+        let still = strikes[i] != Strikes::Blade || held_still(h.blade_held, held.1.blade);
+        let before = h.blade_last[i].filter(|_| still && strikes[i] == h.blade_was[i]);
+        match (seg, before) {
+            (Some(now), Some(before)) if dt > 0.0 => {
+                starts[i] = h.swings[i].update((now.1 - before.1).length() / dt);
                 let w = |p: Vec3| nvf_play::space::to_game(state.to_world(&Transform::from_translation(p)).translation);
-                blades[i] = Some(nvf_play::hand_melee::BladeSweep { from: [w(before.0), w(before.1)], to: [w(now.0), w(now.1)], speed: (now.1 - before.1).length() / dt, fist: fists });
+                let sweep = nvf_play::hand_melee::BladeSweep {
+                    from: [w(before.0), w(before.1)],
+                    to: [w(now.0), w(now.1)],
+                    speed: h.swings[i].speed,
+                    fist: strikes[i] != Strikes::Blade,
+                    swing: h.swings[i].swing,
+                };
+                if strikes[i] == Strikes::Bare { bare[i] = Some(sweep) } else { blades[i] = Some(sweep) }
             }
+            _ => h.swings[i].reset(),
         }
         h.blade_last[i] = seg;
-    }
-    aim.blades = blades;
-    // Bare fists (FNVVR Reborn's `VrBareHand`): the left one while the right hand holds a gun
-    // or a thrown weapon (not while it supports a two-handed one), either one holstered.
-    // Their touches take the Fists' blow (nvf_play `combat::melee`).
-    let bare_hand = |i: usize| playing && !fists && !matches!(prefix, "1hm" | "2hm") && (!drawn || (i == 0 && !held.1.holding && !held.1.braced));
-    let mut bare = [None, None];
-    for (i, pose) in [left, right].into_iter().enumerate() {
-        let seg = pose.filter(|_| bare_hand(i)).map(|p| {
-            let f = p.rotation * Vec3::NEG_Z;
-            let (from, to) = blade_reach("h2h");
-            (p.translation + f * from, p.translation + f * to)
-        });
-        if let (Some(now), Some(before)) = (seg, h.bare_last[i]) {
-            if dt > 0.0 {
-                let w = |p: Vec3| nvf_play::space::to_game(state.to_world(&Transform::from_translation(p)).translation);
-                bare[i] = Some(nvf_play::hand_melee::BladeSweep { from: [w(before.0), w(before.1)], to: [w(now.0), w(now.1)], speed: (now.1 - before.1).length() / dt, fist: true });
-            }
+        h.blade_was[i] = strikes[i];
+        let punches = h.swings[i].swinging() && matches!(strikes[i], Strikes::Fist | Strikes::Bare);
+        h.since_punch[i] = if punches { 0.0 } else { (h.since_punch[i] + dt).min(10.0) };
+        let bit = 1 << i;
+        // A hand that has not punched since the start has nothing to wait for.
+        if punches {
+            h.punches |= bit;
+        } else if h.since_punch[i] >= PUNCH_GRACE || strikes[i] == Strikes::Nothing && holds(i) {
+            h.punches &= !bit;
         }
-        h.bare_last[i] = seg;
     }
+    h.blade_held = held.1.blade;
+    aim.blades = blades;
     aim.bare = bare;
-    if bare.iter().flatten().any(|b| b.speed >= nvf_play::hand_melee::HIT_SPEED) {
+    if starts[0] && strikes[0] == Strikes::Bare || starts[1] && strikes[1] == Strikes::Bare {
         say(&mut h.said, 17, "a bare fist strikes as the unarmed attack");
     }
-    if blades.iter().flatten().any(|b| b.speed >= nvf_play::hand_melee::HIT_SPEED) {
-        say(&mut h.said, 13, if fists { "the fists' knuckles hit what they touch" } else { "the blade hits what it touches" });
+    if starts[1] && strikes[1] == Strikes::Blade {
+        say(&mut h.said, 13, "the blade hits what it touches");
     }
+    // The game's own attack goes with the swing, for its voice, sound and count; its strike
+    // lands nowhere (`combat::melee`), and the weapon stays as the hand holds it
+    // (vr/input.rs `hold_weapon`).
     h.since_swing += dt;
-    let swung = melee && !automatic && (h.fast[1] >= 2 || (fists && h.fast[0] >= 2)) && h.since_swing >= SWING_EVERY;
-    // The game's time a held attack takes to be a power attack (`CombatTuning::power_hold`,
-    // the game's fPowerAttackDelay as Reborn reads it).
-    let power_hold = combat.as_ref().map_or(0.4, |c| c.tuning.power_hold);
+    let swung = melee && !automatic && (0..2).any(|i| starts[i] && matches!(strikes[i], Strikes::Blade | Strikes::Fist)) && h.since_swing >= SWING_EVERY;
     if swung {
         h.since_swing = 0.0;
         h.attack_tap = 0.1;
-        // A swing with the charge full is a power attack; the charge starts again from
-        // nothing while the trigger stays held (Reborn's `VrPowerCharge::spend`).
-        h.power_tap = h.charging && h.charge > power_hold;
-        if h.power_tap {
-            h.charge = 0.0;
-            say(&mut h.said, 11, "the charged swing is a power attack (the trigger held, then the hand swung)");
-        }
         say(&mut h.said, 6, if fists { "a fist punched: the game's unarmed attack" } else { "the melee weapon was swung by the hand: the game's attack" });
     } else {
         h.attack_tap -= dt;
     }
     h.press_attack = h.attack_tap > 0.0;
-    h.power_tap &= h.press_attack;
-    aim.power_swing = h.power_tap;
-    // A guard: the right hand still, in front of the face.
-    h.hold_block = melee
-        && right.is_some_and(|r| {
-            let o = r.translation - head.translation;
-            let ahead = o.dot(heading(&head).map_or(Vec3::NEG_Z, |(f, _)| f));
-            (0.1..=0.4).contains(&ahead) && o.length() <= 0.45 && o.y > -0.3
-        })
-        && h.fast[1] == 0
-        && !swung;
-    if h.hold_block {
-        say(&mut h.said, 7, "the hand held in front of the face blocks");
+    // A guard: the weapon's blade across the front of the face, still.
+    let pose = h.blade_last[1].filter(|_| strikes[1] == Strikes::Blade);
+    if pose.is_none() {
+        h.guard = Guard::default();
+    } else {
+        let swinging = h.swings[1].swinging();
+        h.guard.update(pose.is_some_and(|b| guard_pose(&head, b)), swinging, dt);
     }
+    h.hold_block = h.guard.on;
+    if h.hold_block {
+        say(&mut h.said, 7, "the blade held across the front of the face blocks");
+    }
+    h.since_melee = if h.hold_block || h.press_attack { 0.0 } else { h.since_melee + dt };
     // Throwing: the trigger let go while the hand moves fast throws now (Reborn's throw on
     // the release; the game's wind-up is skipped, nvf_play `combat`).
     let trigger_r = if h.trigger_r_was { vr.trigger_r > 0.4 } else { vr.trigger_r > 0.55 };
     let released = h.trigger_r_was && !trigger_r;
     h.trigger_r_was = trigger_r;
-    // Melee: the trigger held charges a power attack (Reborn's `VrPowerCharge`: the press
-    // starts it at nothing, each frame held adds its time, charged past `power_hold`).
-    if melee && trigger_r {
-        let was = h.charge > power_hold;
-        h.charge = if h.charging { h.charge + dt } else { 0.0 };
-        h.charging = true;
-        if !was && h.charge > power_hold {
-            say(&mut h.said, 10, "a power attack is charged: the trigger held with a melee weapon");
-        }
-    } else {
-        h.charge = 0.0;
-        h.charging = false;
+    // A melee weapon swung by the hand: the trigger held charges a power attack for the
+    // game's time a held attack takes to be one (`CombatTuning::power_hold`, the game's
+    // fPowerAttackDelay as Reborn reads it); the blow that lands spends it.
+    let power_hold = combat.as_ref().map_or(0.4, |c| c.tuning.power_hold);
+    let spent = std::mem::take(&mut aim.power_spent);
+    if spent {
+        h.charge.spend();
+        say(&mut h.said, 11, "the charged swing hit: a power attack (the trigger held, then the hand swung)");
     }
-    h.charge_fill = h.charging.then(|| ((h.charge / power_hold.max(1e-3)).min(1.0), h.charge > power_hold));
+    let charges = trigger_r && strikes[1] == Strikes::Blade && !automatic;
+    if h.charge.update(charges, aim.power_rule, if spent { 0.0 } else { dt }, power_hold) {
+        aim.power_refused = true;
+    }
+    let full = h.charge.full(power_hold);
+    if full {
+        say(&mut h.said, 10, "a power attack is charged: the trigger held with a melee weapon");
+    }
+    if aim.power_charged != full {
+        aim.power_charged = full;
+    }
+    h.charge_fill = h.charge.fill(power_hold);
     armed.thrown = false;
     aim.throw_max = None;
     let pressed = trigger_r && !h.trigger_r_pressed_was;
@@ -503,10 +695,13 @@ pub fn hands(
             if !playing || w.held {
                 w.drop = true;
                 h.aid = default();
+            } else if consume.drives.is_some() && consume.drives == w.in_hand_item {
+                // Its own clip and prop (vr/consume.rs).
+                h.aid = default();
             } else if let Some(l) = left {
                 shown_item = Some(state.to_world(&l));
                 let other = right.map(|r| r.translation);
-                if h.aid.step(gesture, |m| super::aid::where_used(gesture, &head, l.translation, other, m), dt) {
+                if h.aid.step(gesture, |m| super::aid::where_used(gesture, &head, l.translation, super::aid::ITEM_RADIUS, other, m), dt) {
                     w.consume = true;
                     super::haptics::pulse(super::haptics::LEFT, 0.5, 30);
                     say(
@@ -594,6 +789,74 @@ mod tests {
     }
 
     #[test]
+    fn a_blade_across_the_face_guards_and_one_pointing_away_does_not() {
+        let h = head();
+        let across = (Vec3::new(0.2, 1.5, -0.35), Vec3::new(-0.4, 1.6, -0.35));
+        assert!(guard_pose(&h, across));
+        assert!(!guard_pose(&h, (Vec3::new(0.2, 1.5, -0.3), Vec3::new(0.2, 1.5, -0.9))), "pointing ahead");
+        assert!(!guard_pose(&h, (Vec3::new(0.0, 1.2, -0.35), Vec3::new(0.0, 1.8, -0.35))), "upright");
+        assert!(!guard_pose(&h, (Vec3::new(0.2, 0.9, -0.35), Vec3::new(-0.4, 0.9, -0.35))), "at the hips");
+        // Turned right about: the same blade is behind the head.
+        assert!(!guard_pose(&h.with_rotation(Quat::from_rotation_y(std::f32::consts::PI)), across));
+        // Held through a shake, ended by a swing at once.
+        let mut g = Guard::default();
+        g.update(true, false, 0.01);
+        assert!(g.on);
+        g.update(false, false, 0.1);
+        assert!(g.on);
+        g.update(false, false, 0.06);
+        assert!(!g.on);
+        g.update(true, false, 0.01);
+        g.update(true, true, 0.01);
+        assert!(!g.on);
+    }
+
+    #[test]
+    fn only_closed_fingers_make_a_fist() {
+        assert!(is_fist(&[0.0, 0.7, 0.9, 1.0, 0.6]), "the thumb may rest anywhere");
+        assert!(!is_fist(&[1.0, 0.3, 1.0, 1.0, 1.0]), "the index only resting on the trigger");
+        assert!(!is_fist(&[0.0; 5]));
+    }
+
+    #[test]
+    fn a_hand_on_a_weapon_takes_nothing_and_a_busy_one_keeps_what_it_holds() {
+        assert!(may_take(false, false, false, false), "empty");
+        assert!(!may_take(false, true, false, false), "on the weapon");
+        assert!(!may_take(true, true, false, false), "the weapon drawn lets go");
+        assert!(!may_take(false, false, true, false), "at the holster");
+        assert!(may_take(true, false, true, false), "carried past the holster");
+        assert!(!may_take(false, false, false, true), "a punch");
+        assert!(may_take(true, false, false, true));
+    }
+
+    #[test]
+    fn a_blade_the_drawing_clip_turns_in_the_hand_does_not_swing() {
+        let at = |tip: Vec3| Some((Vec3::ZERO, tip));
+        assert!(held_still(at(Vec3::Y * 0.8), at(Vec3::new(0.005, 0.8, 0.0))), "the idle's sway");
+        assert!(!held_still(at(Vec3::Y * 0.8), at(Vec3::X * 0.8)));
+        assert!(!held_still(None, at(Vec3::X * 0.8)), "just measured");
+        assert!(held_still(None, None), "a fist");
+    }
+
+    #[test]
+    fn the_charge_builds_while_allowed_and_a_refusal_is_told_once_a_hold() {
+        use nvf_play::hand_melee::PowerRule::{Allowed, LacksPoints, Never};
+        let mut c = Charge::default();
+        for _ in 0..5 {
+            assert!(!c.update(true, Allowed, 0.1, 0.35));
+        }
+        assert!(c.full(0.35) && c.fill(0.35) == Some((1.0, true)));
+        c.spend();
+        assert!(!c.full(0.35));
+        // Short of points: nothing builds, told once.
+        let told = (0..20).filter(|_| c.update(true, LacksPoints, 0.1, 0.35)).count();
+        assert_eq!((told, c.fill(0.35)), (1, None));
+        c.update(false, LacksPoints, 0.1, 0.35);
+        assert_eq!((0..20).filter(|_| c.update(true, LacksPoints, 0.1, 0.35)).count(), 1, "a new hold");
+        assert!(!(0..20).any(|_| c.update(true, Never, 0.1, 0.35)), "swimming says nothing");
+    }
+
+    #[test]
     fn the_throw_takes_the_fastest_recent_motion() {
         // 90 Hz: still, then 3 m/s forward for 0.1 s, then slowing to 1 m/s.
         let mut s = Vec::new();
@@ -608,8 +871,6 @@ mod tests {
         assert!(v.length() > 2.5 && v.z < 0.0, "{v}");
         assert!(peak_velocity(&s[..10], THROW_LOOKBACK, THROW_WINDOW).unwrap().length() < 0.01);
         assert!(peak_velocity(&s[..2], THROW_LOOKBACK, THROW_WINDOW).is_none());
-        let head = Transform::from_translation(Vec3::new(0.0, 1.7, 0.0));
-        assert!((mouth(&head) - Vec3::new(0.0, 1.62, -0.06)).length() < 1e-5);
         assert_eq!(throw_share(1.9), 0.0);
         assert!((throw_share(3.0) - 0.5).abs() < 1e-6);
         assert_eq!(throw_share(9.0), 1.0);

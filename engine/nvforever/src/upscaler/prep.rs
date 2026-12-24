@@ -560,7 +560,7 @@ pub(crate) fn prepare(
 pub(crate) fn fullscreen_pipeline(
     device: &wgpu::Device,
     label: &str,
-    source: &'static str,
+    source: &str,
     layout: &wgpu::BindGroupLayout,
     entry: &str,
     colors: &[(wgpu::TextureFormat, wgpu::ColorWrites)],
@@ -575,6 +575,17 @@ pub(crate) fn fullscreen_pipeline(
         primitive: default(), depth_stencil: colors.is_empty().then_some(wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Always), stencil: default(), bias: default() }),
         multisample: default(), multiview_mask: None, cache: None,
     })
+}
+
+/// `fsr_depth.wgsl`; in VR, where first-person shapes are drawn at their true depth
+/// (nvf_assets `TRUE_FIRST_PERSON_DEPTH`), without undoing the squeeze.
+fn depth_shader(true_depth: bool) -> String {
+    let source = include_str!("../fsr_depth.wgsl");
+    if !true_depth {
+        return source.to_string();
+    }
+    // No depth is over 1 - share.
+    source.replace(&format!("const FIRST_PERSON_DEPTH_SHARE: f32 = {:?};", nvf_assets::nif_material::FIRST_PERSON_DEPTH_SHARE), "const FIRST_PERSON_DEPTH_SHARE: f32 = -1.0;")
 }
 
 /// The shared passes: the depth conversions (`fsr_depth.wgsl`) and the spatial fallback and
@@ -610,10 +621,11 @@ impl Pipelines {
         ] });
         let rgba = [(wgpu::TextureFormat::Rgba16Float, wgpu::ColorWrites::ALL)];
         let alpha = [(wgpu::TextureFormat::Rgba16Float, wgpu::ColorWrites::ALPHA)];
+        let depth_shader = depth_shader(nvf_assets::nif_material::TRUE_FIRST_PERSON_DEPTH.load(std::sync::atomic::Ordering::Relaxed));
         Self {
-            prepare_depth: fullscreen_pipeline(device, "fsr_prepare_depth", include_str!("../fsr_depth.wgsl"), &depth_layout, "prepare_depth", &[]),
-            expand_depth: fullscreen_pipeline(device, "fsr_expand_depth", include_str!("../fsr_depth.wgsl"), &depth_layout, "expand_depth", &[]),
-            depth_as_color: fullscreen_pipeline(device, "fsr_depth_as_color", include_str!("../fsr_depth.wgsl"), &depth_layout, "depth_as_color", &[(wgpu::TextureFormat::R32Float, wgpu::ColorWrites::ALL)]),
+            prepare_depth: fullscreen_pipeline(device, "fsr_prepare_depth", &depth_shader, &depth_layout, "prepare_depth", &[]),
+            expand_depth: fullscreen_pipeline(device, "fsr_expand_depth", &depth_shader, &depth_layout, "expand_depth", &[]),
+            depth_as_color: fullscreen_pipeline(device, "fsr_depth_as_color", &depth_shader, &depth_layout, "depth_as_color", &[(wgpu::TextureFormat::R32Float, wgpu::ColorWrites::ALL)]),
             fallback: fullscreen_pipeline(device, "fsr_spatial_fallback", include_str!("../fsr_fallback.wgsl"), &fallback_layout, "fragment", &rgba),
             alpha: fullscreen_pipeline(device, "fsr_restore_alpha", include_str!("../fsr_fallback.wgsl"), &fallback_layout, "alpha", &alpha),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..default() }),
@@ -743,6 +755,14 @@ mod tests {
 
     fn fsr(quality: UpscaleQuality) -> UpscaleSettings {
         UpscaleSettings::Fsr(FsrUpscaling { quality, ..default() })
+    }
+
+    /// VR's depth pass takes no depth for a squeezed one; the flat game's is the file as it is.
+    #[test]
+    fn the_depth_pass_undoes_the_squeeze_only_where_there_is_one() {
+        assert_eq!(depth_shader(false), include_str!("../fsr_depth.wgsl"));
+        let vr = depth_shader(true);
+        assert!(vr.contains("const FIRST_PERSON_DEPTH_SHARE: f32 = -1.0;") && !vr.contains("0.015625"));
     }
 
     /// Every texture a view of `upscaler` gets: the common ones, and FSR's own only for FSR.

@@ -45,9 +45,10 @@ impl Plugin for VrInputPlugin {
                     .before(bevy::picking::PickingSystems::ProcessInput),
             )
             .add_systems(Update, follow_head.after(nvf_play::PlaySet::Input).before(nvf_play::PlaySet::Physics))
+            .add_systems(Update, from_the_hand.after(nvf_play::player::BodySet).before(nvf_play::PlaySet::Activation))
             .add_systems(
                 PostUpdate,
-                (place_hands, hold_weapon, aim_point, super::free_hands::free_hands.in_set(FreeHandsPlaced), super::magazine::weapon_parts, super::pipboy::place_device)
+                (place_hands, hold_weapon, aim_point, super::free_hands::free_hands.in_set(FreeHandsPlaced), super::magazine::weapon_parts, super::throw_parts::throw_parts, super::consume::consume_by_hand, super::pipboy::place_device)
                     .chain()
                     .after(super::stereo::HeadPlaced)
                     .after(crate::nif_mirror::MirrorSystems)
@@ -512,10 +513,10 @@ fn feed_gamepad(
     mut raw: MessageWriter<RawGamepadEvent>,
     mut connections: MessageWriter<GamepadConnectionEvent>,
     time: Res<Time<Real>>,
-    (comfort, body, wrist, laser, hands): (Res<super::comfort::VrComfort>, Res<super::body::VrBody>, Res<super::pipboy::VrPipBoy>, Res<super::laser::VrLaser>, Res<super::hands::VrHands>),
-    (reload, hand_hud, mut x_activates, right_holds): (Res<super::magazine::VrReload>, Res<super::hand_hud::HandHud>, Local<Option<bool>>, Res<RightHandHolds>),
+    (comfort, body, wrist, laser, hands, consume): (Res<super::comfort::VrComfort>, Res<super::body::VrBody>, Res<super::pipboy::VrPipBoy>, Res<super::laser::VrLaser>, Res<super::hands::VrHands>, Res<super::consume::ConsumeByHand>),
+    (reload, hand_hud, mut x_activates, right_holds, table): (Res<super::magazine::VrReload>, Res<super::hand_hud::HandHud>, Local<Option<bool>>, Res<RightHandHolds>, Res<super::caravan_table::RoomTable>),
     mut pad: Local<PadState>,
-    mut y_press: Local<YPress>,
+    (mut y_press, script): (Local<YPress>, Option<Res<nvf_play::script::ScriptState>>),
 ) {
     if actions.is_none() {
         return;
@@ -531,9 +532,14 @@ fn feed_gamepad(
     };
     let playing = state.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing);
     let dead = |v: f32| if v.abs() < 0.12 { 0.0 } else { v };
+    // Quick Loot's list: the stick of the hand it is shown at moves through it up and down,
+    // and the left one does not walk ahead or back meanwhile (Reborn's
+    // `vrApplyLootListScroll`).
+    let list_left = (playing && nvf_play::quick_loot::holds_input()).then(nvf_play::activate::prompt_at_left);
+    let still = playing && super::body::eating(script.as_deref());
     let axes = [
-        (GamepadAxis::LeftStickX, dead(vr.move_stick.x)),
-        (GamepadAxis::LeftStickY, dead(vr.move_stick.y)),
+        (GamepadAxis::LeftStickX, if still { 0.0 } else { dead(vr.move_stick.x) }),
+        (GamepadAxis::LeftStickY, if still || list_left == Some(true) { 0.0 } else { dead(vr.move_stick.y) }),
         // Turning is this module's while playing (steps); menus scroll with it.
         (GamepadAxis::RightStickX, if playing { 0.0 } else { dead(vr.turn_stick.x) }),
         (GamepadAxis::RightStickY, if playing { 0.0 } else { dead(vr.turn_stick.y) }),
@@ -549,6 +555,14 @@ fn feed_gamepad(
     }
     let y = y_press.step(vr.y, time.elapsed_secs(), menus);
     let mut buttons = pad_buttons(&vr, menus, y);
+    if let Some(left) = list_left.filter(|_| !menus) {
+        let [up, down, ..] = menu_dpad(false, if left { vr.move_stick } else { vr.turn_stick });
+        for (b, on) in [(GamepadButton::DPadUp, up), (GamepadButton::DPadDown, down)] {
+            if let Some(b) = buttons.iter_mut().find(|(x, _)| *x == b).filter(|_| on) {
+                b.1 = 1.0;
+            }
+        }
+    }
     // Choosing V.A.T.S. targets, the right stick's click is not the pad's Grab (RS): the
     // click that opened V.A.T.S. is still held as the buttons turn to the menus' layout,
     // and read as a new Grab it ended Mark and Fire at once ("vats mode: off (... Grab
@@ -559,10 +573,33 @@ fn feed_gamepad(
         }
     }
     // The laser's trigger is the mouse's button (vr/laser.rs), not the pad's.
-    if laser.on_panel || laser.on_pipboy {
-        let taken = if laser.on_panel && laser.hand == Some(0) { GamepadButton::LeftTrigger2 } else { GamepadButton::RightTrigger2 };
-        if let Some(b) = buttons.iter_mut().find(|(b, _)| *b == taken) {
+    for (clicks, b) in [(laser.x_clicks, GamepadButton::West), (laser.a_clicks, GamepadButton::South)] {
+        if let Some(b) = buttons.iter_mut().find(|(x, _)| *x == b).filter(|_| clicks) {
             b.1 = 0.0;
+        }
+    }
+    if (laser.on_panel && !laser.keeps_triggers) || laser.on_pipboy {
+        let taken = if laser.on_panel && laser.hand == Some(0) { GamepadButton::LeftTrigger2 } else { GamepadButton::RightTrigger2 };
+        // Pulled over nothing to click, it stays the pad's.
+        let pads = laser.on_panel && laser.pads[laser.hand.unwrap_or(1)];
+        if let Some(b) = buttons.iter_mut().find(|(b, _)| *b == taken).filter(|_| !pads) {
+            b.1 = 0.0;
+        }
+    }
+    for (kept, b) in laser.at_lever.into_iter().zip([GamepadButton::LeftTrigger2, GamepadButton::RightTrigger2]) {
+        if let Some(b) = buttons.iter_mut().find(|(x, _)| *x == b).filter(|_| kept) {
+            b.1 = 0.0;
+        }
+    }
+    // The Caravan table's lasers and buttons (vr/caravan_table.rs).
+    for (b, value) in buttons.iter_mut() {
+        let taken = match b {
+            GamepadButton::LeftTrigger2 | GamepadButton::RightTrigger2 => table.takes_triggers,
+            GamepadButton::East | GamepadButton::North => table.takes_buttons,
+            _ => false,
+        };
+        if taken {
+            *value = 0.0;
         }
     }
     // A real crouch (the VR tab's Sneak, vr/body.rs) holds the sneak control; the stick's
@@ -573,12 +610,13 @@ fn feed_gamepad(
         }
     }
     // The left wrist (vr/pipboy.rs): looking at it taps the Pip-Boy button (the pad's B, in a
-    // menu its back); the right grip there is the light's, not Grab's.
+    // menu its back); the right grip there is the light's, not Grab's (nor while it may take a
+    // cap, vr/consume.rs).
     for b in buttons.iter_mut() {
         if b.0 == GamepadButton::East && wrist.press {
             b.1 = 1.0;
         }
-        if b.0 == GamepadButton::RightThumb && (wrist.right_at_wrist || hands.holster.at) && !menus {
+        if b.0 == GamepadButton::RightThumb && (wrist.right_at_wrist || hands.holster.at || consume.drives.is_some()) && !menus {
             b.1 = 0.0;
         }
         // The left hand holds ammunition: X changes its type, not the game's Reload; A that
@@ -755,10 +793,6 @@ fn menu_dpad(playing: bool, stick: Vec2) -> [bool; 4] {
     }
 }
 
-/// The controllers' gamepad, announced as bevy_gilrs announces a real pad: with both messages.
-/// Bevy makes the gamepad (its `Gamepad` component) only from `GamepadConnectionEvent`; the
-/// raw one alone left every press of the controllers without a gamepad to land on, and the
-/// menus never moved [observed: rig 2026-12-15, the presses read, no gamepad].
 /// A free hand pushes after this long free (Reborn's `VrHandBodyGate::SettleTime`), seconds.
 const HAND_SETTLE: f32 = 0.3;
 
@@ -820,6 +854,10 @@ fn hide_real_pads(
     }
 }
 
+/// The controllers' gamepad, announced as bevy_gilrs announces a real pad: with both messages.
+/// Bevy makes the gamepad (its `Gamepad` component) only from `GamepadConnectionEvent`; the
+/// raw one alone left every press of the controllers without a gamepad to land on, and the
+/// menus never moved [observed: rig 2026-12-15, the presses read, no gamepad].
 fn connect_pad(commands: &mut Commands, raw: &mut MessageWriter<RawGamepadEvent>, connections: &mut MessageWriter<GamepadConnectionEvent>) -> Entity {
     let e = commands.spawn((Name::new("VR controllers"), VrPad)).id();
     let connected = GamepadConnectionEvent::new(e, GamepadConnection::Connected { name: "VR controllers".into(), vendor_id: None, product_id: None });
@@ -838,7 +876,8 @@ fn follow_head(
     play: Option<Res<State<nvf_play::PlayState>>>,
     comfort: Res<super::comfort::VrComfort>,
     time: Res<Time<Real>>,
-    (mut snapped, wheel, script): (Local<bool>, Option<Res<nvf_play::weapon_wheel::HandWheel>>, Option<Res<nvf_play::script::ScriptState>>),
+    (mut turning, wheel, script): (Local<super::comfort::Turning>, Option<Res<nvf_play::weapon_wheel::HandWheel>>, Option<Res<nvf_play::script::ScriptState>>),
+    vats: Option<Res<nvf_play::vats_mode::VatsMode>>,
 ) {
     let Some(mut player) = player else { return };
     if !state.tracking {
@@ -856,15 +895,26 @@ fn follow_head(
         let (hmd_yaw, _, _) = state.head.rotation.to_euler(EulerRot::YXZ);
         state.yaw_base = -player.heading - hmd_yaw;
     }
+    // V.A.T.S. has the heading: its target was brought in front of the head above, and the head
+    // looks about from there without turning the player. Written back, the head's heading had
+    // the game turn onto the target again each frame, and the room stood still before the eyes
+    // however the head turned [observed: rig 2026-12-24; Reborn: vr_head_look.cpp
+    // `adjustVatsCamera`].
+    if vats.is_some_and(|v| v.holds_view() || v.playing_back()) {
+        turning.reset();
+        state.written_heading = Some(player.heading);
+        return;
+    }
     // The right stick held down holds the quick wheel open (vr/hands.rs): no turn.
     // In a conversation the stick turns too, pushed more sideways than up or down (Reborn's
     // `vrDialogueTurnStick`).
     let talking = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.dialogue.is_some()) && vr.turn_stick.x.abs() > vr.turn_stick.y.abs();
     if (playing && !wheel.is_some_and(|w| w.held)) || talking {
         // Snap or smooth, as the VR tab says (vr/comfort.rs).
-        let (d, held) = super::comfort::turn(&comfort, vr.turn_stick.x, time.delta_secs(), *snapped);
-        state.yaw_base -= d;
-        *snapped = held;
+        state.yaw_base -= turning.update(&comfort, vr.turn_stick.x, time.delta_secs());
+    } else {
+        // The stick served a menu or the wheel: it turns nothing until it was let go.
+        turning.reset();
     }
     let world = Quat::from_rotation_y(state.yaw_base) * state.head.rotation;
     let (yaw, pitch, _) = world.to_euler(EulerRot::YXZ);
@@ -895,7 +945,7 @@ fn place_hands(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut made: Local<bool>,
-    (time, mut free_for, wheel, wrist, hands_state): (Res<Time<Real>>, Local<[f32; 2]>, Option<Res<nvf_play::weapon_wheel::HandWheel>>, Res<super::pipboy::VrPipBoy>, Res<super::hands::VrHands>),
+    (time, mut free_for, hands_state): (Res<Time<Real>>, Local<[f32; 2]>, Res<super::hands::VrHands>),
 ) {
     let upm = super::UNITS_PER_METER;
     if !*made {
@@ -938,8 +988,8 @@ fn place_hands(
         // The marks stand in only where the game draws no hands of its own: none while its
         // first-person body is drawn (vr/free_hands.rs, last frame's), whether its hands are
         // at the controllers, on the weapon or at the Pip-Boy; the right one gives way to the
-        // weapon held in it (`hold_weapon`).
-        match hands[m.0].filter(|_| state.tracking && !(m.0 == 1 && holding) && !free.body_drawn) {
+        // weapon held in it (`hold_weapon`). Nor where no hands are wanted (a menu, the meal).
+        match hands[m.0].filter(|_| state.tracking && !(m.0 == 1 && holding) && !free.body_drawn && !free.none_wanted) {
             Some(h) => {
                 *t = world_of(&h);
                 *v = Visibility::Visible;
@@ -955,19 +1005,22 @@ fn place_hands(
     held.0 = right.filter(|_| weapon_out);
     // The grip's position with the aim's turn, as Reborn measures the other hand.
     held.1.left = vr.frame(0).filter(|_| state.tracking && playing).map(|h| world_of(&h));
-    held.1.grip = vr.grip_l > 0.5;
+    // A left hand that holds something keeps it off the weapon (Reborn's `leftGripOnWeapon`).
+    held.1.grip = vr.grip_l > 0.5 && !hands_state.holds(0);
     if held.0.is_none() || !held.1.grip || held.1.left.is_none() {
         held.1.holding = false;
         held.1.braced = false;
     }
+    // Which hands may take things (vr/hands.rs `may_take`); the left one not once it is on
+    // the weapon this frame.
+    let frees = [hands_state.takes(0) && !held.1.holding && !held.1.braced, hands_state.takes(1)];
     // A free hand pushes loose objects (nvf_play `grab::hand_pushers`): tracked, its grip
-    // open, the right one without the weapon, the left one not on the weapon, after 0.3 s
-    // so (Reborn's `VrHandBodyGate::SettleTime`: not while the grip closes on something,
-    // nor right after it let go).
+    // open and nothing in it, after 0.3 s so (Reborn's `VrHandBodyGate::SettleTime`: not
+    // while the grip closes on something, nor right after it let go).
     let dt = time.delta_secs();
     let free = [
-        held.1.left.is_some() && vr.grip_l < 0.3 && !held.1.holding && !held.1.braced,
-        right.is_some() && vr.grip_r < 0.3 && !weapon_out,
+        held.1.left.is_some() && vr.grip_l < 0.3 && frees[0] && !hands_state.holds(0),
+        right.is_some() && vr.grip_r < 0.3 && frees[1] && !hands_state.holds(1),
     ];
     let palms = [vr.palm_l.or(vr.hand_l), vr.palm_r.or(vr.hand_r)];
     for i in 0..2 {
@@ -979,10 +1032,7 @@ fn place_hands(
     // The grab picks and holds along the right hand (nvf_play `grab`, `HandAim::reach`).
     aim.reach = right.map(|t| (nvf_play::space::to_game(t.translation), nvf_play::space::to_game(t.rotation * Vec3::NEG_Z)));
     // The hands hold what they touch (nvf_play `hand_grab`, Reborn's physics grab): each at its
-    // palm, free when it holds nothing else: the right one without the weapon drawn, nor at the
-    // wrist's light or the holster; the left one not on the weapon nor holding an aid item.
-    let aid_in_left = wheel.as_ref().is_some_and(|w| w.in_hand.is_some());
-    let frees = [!held.1.holding && !held.1.braced && !aid_in_left, !weapon_out && !wrist.right_at_wrist && !hands_state.holster.at];
+    // palm, while it is free for it.
     let grips = [vr.grip_l > 0.6, vr.grip_r > 0.6];
     for i in 0..2 {
         let palm = if i == 0 { vr.palm_l.or(vr.hand_l) } else { vr.palm_r.or(vr.hand_r) };
@@ -1047,8 +1097,9 @@ pub struct RightHandHolds(pub Option<Transform>, pub TwoHands);
 /// between the hands then aims it. The right hand is turned by the smallest rotation that
 /// brings the left hand's place on the weapon onto the line to the left controller, so its
 /// roll is kept. On a pistol the left grip within 20 cm of the right hand braces it: the
-/// game aims, holding it in both hands, until the grip is let go. Melee weapons stay in the
-/// right hand alone.
+/// game aims, holding it in both hands, until the grip is let go. On a two-handed melee
+/// weapon the left hand takes its place on the handle the same way and rides there; the
+/// right hand alone swings it (Reborn's `GripKind::TwoHandedMelee`).
 #[derive(Default, Clone, Copy, Debug)]
 pub struct TwoHands {
     /// The left controller's aim pose in the world (Bevy space) while playing.
@@ -1065,6 +1116,9 @@ pub struct TwoHands {
     pub support: Option<Vec3>,
     /// The weapon's animation prefix while it is in the hand.
     pub prefix: &'static str,
+    /// The melee weapon's blade in the hand's frame (metres: from the hand to the far side
+    /// of the model), once measured (vr/hands.rs sweeps it).
+    pub blade: Option<(Vec3, Vec3)>,
     /// Why the grip held took no weapon has been said, until the grip is let go.
     pub told: bool,
 }
@@ -1104,6 +1158,88 @@ pub fn two_handed_turn(support: Vec3, target: Vec3) -> Quat {
     Quat::from_rotation_arc(from, to)
 }
 
+/// A melee weapon as it rests in the hand (`hold_weapon`): the model, its turn from the view
+/// with no attack or block playing, and its blade in the hand's frame (metres).
+#[derive(Default)]
+struct MeleeRest {
+    model: Option<Entity>,
+    turn: Option<Quat>,
+    /// The sphere around the model's meshes from the hand, in the weapon's own frame (game
+    /// units), and whether two frames in a row measured the same: a model just brought in is
+    /// still being placed.
+    sphere: Option<(Vec3, f32)>,
+    measured: bool,
+    tries: u32,
+    /// The blade's tip as last logged, and how often.
+    said: (Vec3, u32),
+    /// A thrown weapon's hold as its throw lets go of it: looked for, and used when the game's
+    /// idle holds it far from that.
+    thrown: Option<Option<crate::player_body::ThrownGrip>>,
+}
+
+/// How far the throw's end turns a thrown weapon in the hand from its idle for the hand to
+/// hold it that way: a spear's idle holds it as a cane (Reborn's `ThrownRegripTurn`, 75°).
+const REGRIP_TURN: f32 = 1.309;
+
+/// Seconds after a swing or a guard for the game's clip to be over: the weapon rests again.
+const REST_AFTER: f32 = 1.5;
+/// Frames the model's bounds, or a thrown weapon's throw, are looked for.
+const BLADE_TRIES: u32 = 600;
+
+/// The rotation of an affine, without its scale.
+fn rotation_only(a: &bevy::math::Affine3A) -> Quat {
+    a.to_scale_rotation_translation().1
+}
+
+/// The sphere around the meshes under `model`, in `node`'s frame (its units).
+fn sphere_under(model: Entity, node: Entity, children: &Query<&Children>, shapes: &Query<&bevy::camera::primitives::Aabb, With<Mesh3d>>, globals: &Query<&GlobalTransform>) -> Option<(Vec3, f32)> {
+    let to_node = globals.get(node).ok()?.affine().inverse();
+    let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
+    let mut queue = vec![model];
+    let mut seen = 0;
+    while let Some(e) = queue.pop() {
+        seen += 1;
+        if seen > 4096 {
+            break;
+        }
+        if let (Ok(b), Ok(g)) = (shapes.get(e), globals.get(e)) {
+            let m = to_node * g.affine();
+            for k in 0..8 {
+                let corner = Vec3::from(b.center) + Vec3::from(b.half_extents) * Vec3::new(if k & 1 == 0 { -1.0 } else { 1.0 }, if k & 2 == 0 { -1.0 } else { 1.0 }, if k & 4 == 0 { -1.0 } else { 1.0 });
+                let p = m.transform_point3(corner);
+                low = low.min(p);
+                high = high.max(p);
+            }
+        }
+        queue.extend(children.get(e).into_iter().flatten().copied());
+    }
+    (low.x <= high.x).then(|| ((low + high) * 0.5, (high - low).length() * 0.5))
+}
+
+/// The blade of a melee weapon whose model lies in the sphere at `centre` from the hand (the
+/// hand's axes, game units): from the hand towards the centre to the sphere's far side, in
+/// metres (Reborn's `vrMeasureBlade`); none for a sphere too small or large for a weapon.
+fn blade_of(centre: Vec3, radius: f32, units_per_metre: f32) -> Option<(Vec3, Vec3)> {
+    if !(2.0..=150.0).contains(&radius) {
+        return None;
+    }
+    let distance = centre.length();
+    let along = if distance > 1e-3 { centre / distance } else { Vec3::NEG_Z };
+    Some((Vec3::ZERO, along * ((distance + radius) / units_per_metre)))
+}
+
+/// A beam that follows the weapon's muzzle follows it in the hand, not where the clips pose the
+/// first-person rig (`particles::HandHeld`). `told`: what was put there last, which stays while
+/// the rig is not posed again (a menu holds the game).
+fn from_the_hand(held: Option<Res<crate::particles::HandHeld>>, anim: Option<ResMut<nvf_play::combat::WeaponAnim>>, body: Option<Res<crate::player_body::PlayerBody>>, mut told: Local<Option<[f32; 3]>>) {
+    let (Some(h), Some(mut anim)) = (held.and_then(|h| h.0), anim) else { return };
+    let Some(muzzle) = anim.muzzle.filter(|m| *told != Some(*m)) else { return };
+    let Some(posed) = body.and_then(|b| b.posed_root(true)).map(|t| t.compute_affine()) else { return };
+    let at = (h.root_now(posed) * posed.inverse()).transform_point3(Vec3::from(muzzle)).to_array();
+    anim.muzzle = Some(at);
+    *told = Some(at);
+}
+
 /// The first-person arms and weapon in the right hand (Reborn's design: the rig is turned by
 /// the turn from the view to the controller, and moved so the weapon node lands on the
 /// controller; the game's animation of the arms and the weapon plays on as before). The
@@ -1118,18 +1254,22 @@ fn hold_weapon(
     mut said: Local<bool>,
     mut missed: Local<u32>,
     pip: Option<Res<nvf_play::pipboy::PipBoy>>,
+    (hands, anim, mut rest, throw): (Res<super::hands::VrHands>, Option<Res<nvf_play::combat::WeaponAnim>>, Local<MeleeRest>, Res<super::throw_arm::ThrowArm>),
+    (children, shapes, globals): (Query<&Children>, Query<&bevy::camera::primitives::Aabb, With<Mesh3d>>, Query<&GlobalTransform>),
+    mut in_hand: Option<ResMut<crate::particles::HandHeld>>,
 ) {
+    if let Some(h) = in_hand.as_mut() {
+        h.0 = None;
+    }
     held.1.well = None;
     held.1.support = None;
     // While the Pip-Boy is up the arms hold it, not the gun: both are free hands at their
     // controllers (vr/free_hands.rs), the Pip-Boy on the left wrist [observed: rig 2026-12-16,
     // the rig moved to the right hand by the gun's hold carried the Pip-Boy off to the side].
     let pip_up = pip.is_some_and(|p| p.phase != nvf_play::pipboy::Phase::Down);
-    let Some(hand) = held.0.filter(|_| !pip_up) else {
-        aim.muzzle = None;
-        return;
-    };
+    aim.steady = false;
     aim.muzzle = None;
+    let Some(hand) = held.0.filter(|_| !pip_up) else { return };
     let why = match (&body, &player) {
         (None, _) => Some("no player body"),
         (_, None) => Some("no player"),
@@ -1151,9 +1291,82 @@ fn hold_weapon(
     let mut hand_rot = to_game * hand.rotation;
     let hand_pos = to_game * hand.translation;
     let view_rot = to_game * nvf_play::space::look_rotation(player.heading, player.pitch);
-    let weapon = Vec3::from(rig.weapon.translation);
+    let mut weapon = Vec3::from(rig.weapon.translation);
+    // A melee weapon stays in the hand as it rests in it: the swing the game plays with the
+    // hand's, and its block, turn the arms, not the weapon [observed: Reborn holds the
+    // game's attack back while the hand swings, `VrMeleeSwing::swingsWithHand`]. An automatic
+    // one's attack is the game's to play.
+    let mut animated = rotation_only(&rig.weapon);
+    let model = body.first_person_placed().and_then(|p| p.3);
+    if rest.model != model {
+        *rest = MeleeRest { model, ..default() };
+    }
+    let ready = anim.is_some_and(|a| a.ready);
+    // A thrown weapon the idle holds otherwise than its throw is held as the throw lets go of
+    // it (Reborn's `regripThrown`).
+    if rig.prefix == "1gt" && throw.blade && model.is_some() {
+        if rest.thrown.is_none() && ready {
+            rest.tries += 1;
+            // Not in the first frames: the weapon is ready before combat has named its attack,
+            // so there is no clip yet, or the last weapon's [observed: rig 2026-12-23].
+            let grip = (rest.tries >= super::throw_arm::SETTLED).then(|| body.thrown_grip()).flatten();
+            if let Some(g) = &grip {
+                info!(
+                    "VR: the thrown weapon's attack clip lets go of it at {:.2} s, turned {:.0} degrees in the hand from its idle: held {}",
+                    g.at,
+                    g.turn.to_degrees(),
+                    if g.turn > REGRIP_TURN { "as the throw lets go of it" } else { "as in its idle" }
+                );
+            }
+            if grip.is_some() || rest.tries >= BLADE_TRIES {
+                rest.thrown = Some(grip.filter(|g| g.turn > REGRIP_TURN));
+            }
+        }
+        if let Some(Some(grip)) = &rest.thrown {
+            if let Some((node, local, placed)) = body.regripped(grip) {
+                for (e, t) in std::iter::once((node, local)).chain(grip.parts.iter().copied()) {
+                    if let Ok(mut at) = transforms.get_mut(e) {
+                        *at = t;
+                    }
+                }
+                weapon = Vec3::from(placed.translation);
+                animated = rotation_only(&placed);
+            }
+        }
+    }
+    let mut still = Quat::IDENTITY;
+    let mut blade = None;
+    if matches!(rig.prefix, "1hm" | "2hm" | "h2h") && !aim.melee_auto && model.is_some() {
+        if ready && (rest.turn.is_none() || hands.since_melee > REST_AFTER) {
+            rest.turn = Some(view_rot.inverse() * animated);
+        }
+        if let Some(turn) = rest.turn {
+            still = view_rot * turn * animated.inverse();
+        }
+        if let (false, Some(model), Some((node, frame))) = (rest.measured, model, body.first_person_weapon_node()) {
+            if let Some((centre, radius)) = sphere_under(model, node, &children, &shapes, &globals) {
+                // From the node's frame to the model's.
+                let scale = rig.weapon.matrix3.x_axis.length();
+                let now = (frame.compute_affine().inverse().transform_point3(centre) * scale, radius * scale);
+                rest.tries += 1;
+                rest.measured = rest.sphere.is_some_and(|(c, r)| c.distance(now.0) + (r - now.1).abs() < 0.05) || rest.tries >= BLADE_TRIES;
+                rest.sphere = Some(now);
+            }
+        }
+        // As it rests in the hand now. Measured once, in the frame it was equipped, the blade
+        // kept the turn the drawing clip had there: a sledge hit where nothing was drawn, half
+        // a metre from its head [observed: rig 2026-12-24].
+        if let (true, Some(turn), Some((centre, radius))) = (rest.measured, rest.turn, rest.sphere) {
+            blade = blade_of(turn * centre, radius, super::UNITS_PER_METER);
+            if let Some((_, tip)) = blade.filter(|(_, tip)| rest.said.1 < 8 && (rest.said.1 == 0 || tip.distance(rest.said.0) > 0.15)) {
+                rest.said = (tip, rest.said.1 + 1);
+                info!("VR: the melee weapon's blade is {:.2} m long, its tip {:.2} m right, {:.2} m up, {:.2} m ahead of the hand", tip.length(), tip.x, tip.y, -tip.z);
+            }
+        }
+    }
+    held.1.blade = blade;
     let place = |hand_rot: Quat| {
-        let turn = hand_rot * view_rot.inverse();
+        let turn = hand_rot * view_rot.inverse() * still;
         Transform { translation: hand_pos - turn * weapon, rotation: turn, scale: Vec3::ONE }
     };
     let mut moved = place(hand_rot);
@@ -1190,6 +1403,16 @@ fn hold_weapon(
                 }
             }
         }
+        (Some(left), _) if rig.prefix == "2hm" && rig.support.is_some() => {
+            // The left hand takes its place on the handle and rides there.
+            let support = moved.transform_point(rig.support.unwrap_or_default());
+            let reach = support.distance(to_game * left.translation) / super::UNITS_PER_METER;
+            if two.grip && !two.holding && reach <= TWO_HANDED_REACH {
+                two.holding = true;
+                info!("VR: the melee weapon is held with both hands, the right hand swings it");
+            }
+            tell(two, format!("the left hand is {:.0} cm from its place on the handle", reach * 100.0));
+        }
         (Some(left), _) if rig.prefix == "1hp" => {
             two.holding = false;
             let reach = (to_game * left.translation).distance(hand_pos) / super::UNITS_PER_METER;
@@ -1213,6 +1436,7 @@ fn hold_weapon(
             tell(two, why);
         }
     }
+    aim.steady = two.holding || two.braced;
     let root = moved * rig.posed_root;
     if let Some([outer, inner]) = rig.lens {
         for e in [outer, inner] {
@@ -1223,6 +1447,9 @@ fn hold_weapon(
     }
     if let Ok(mut t) = transforms.get_mut(rig.root) {
         *t = root;
+    }
+    if let Some(h) = in_hand.as_mut() {
+        h.0 = Some(crate::particles::HeldRoot { root: rig.root, posed: rig.posed_root.compute_affine(), drawn: root.compute_affine() });
     }
     aim.muzzle = rig.muzzle.map(|m| moved.transform_point(m).to_array());
     // The magazine well [design: no part of the model says where it is]: on a long gun 40 %
@@ -1246,6 +1473,57 @@ fn hold_weapon(
 
 #[cfg(test)]
 mod tests {
+    /// In V.A.T.S. the target comes in front of the head once, and the head looks about from
+    /// there: the game keeps the heading, the view turns with the head.
+    #[test]
+    fn the_head_looks_about_in_vats() {
+        use bevy::prelude::*;
+        use nvf_play::{player::Player, vats_mode::{Phase, VatsMode}};
+        let mut app = App::new();
+        app.init_resource::<super::VrInput>().init_resource::<super::VrState>().init_resource::<crate::vr::comfort::VrComfort>().init_resource::<Time<Real>>().init_resource::<VatsMode>();
+        app.insert_resource(Player { heading: 0.4, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None });
+        app.world_mut().resource_mut::<super::VrState>().tracking = true;
+        app.add_systems(Update, super::follow_head);
+        let turn = |app: &mut App, yaw: f32| app.world_mut().resource_mut::<super::VrState>().head.rotation = Quat::from_rotation_y(yaw);
+        // Where the view looks, as a heading.
+        let looks = |app: &App| {
+            let s = app.world().resource::<super::VrState>();
+            -(Quat::from_rotation_y(s.yaw_base) * s.head.rotation).to_euler(EulerRot::YXZ).0
+        };
+        let heading = |app: &App| app.world().resource::<Player>().heading;
+        turn(&mut app, 0.1);
+        app.update();
+        assert!((heading(&app) - 0.4).abs() < 1e-5 && (looks(&app) - 0.4).abs() < 1e-5);
+        // The game faces the target.
+        app.world_mut().resource_mut::<VatsMode>().phase = Phase::Firing;
+        app.world_mut().resource_mut::<Player>().heading = 1.0;
+        app.update();
+        assert!((looks(&app) - 1.0).abs() < 1e-5, "{}", looks(&app));
+        // The head turns 0.3 to the left: the view with it, the player not.
+        turn(&mut app, 0.4);
+        for _ in 0..3 {
+            app.update();
+            assert!((looks(&app) - 0.7).abs() < 1e-5 && (heading(&app) - 1.0).abs() < 1e-5);
+        }
+        // Over, the player faces where the head looks; the room does not turn.
+        app.world_mut().resource_mut::<VatsMode>().phase = Phase::Off;
+        app.update();
+        assert!((looks(&app) - 0.7).abs() < 1e-5 && (heading(&app) - 0.7).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_blade_runs_from_the_hand_to_the_far_side_of_the_model() {
+        use bevy::prelude::*;
+        // A blade 70 units long from the hand, up and ahead.
+        let along = Vec3::new(0.0, 0.6, -0.8);
+        let (base, tip) = super::blade_of(along * 35.0, 35.0, 70.0).unwrap();
+        assert_eq!(base, Vec3::ZERO);
+        assert!((tip - along).length() < 1e-5, "{tip}");
+        // Centred on the hand: along its pointing.
+        assert_eq!(super::blade_of(Vec3::ZERO, 14.0, 70.0).unwrap().1, Vec3::new(0.0, 0.0, -0.2));
+        assert!(super::blade_of(along, 1.0, 70.0).is_none() && super::blade_of(along, 200.0, 70.0).is_none());
+    }
+
     #[test]
     fn the_chest_is_below_and_a_little_ahead_of_the_head_whichever_way_it_faces() {
         use bevy::prelude::*;

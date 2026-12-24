@@ -1,8 +1,8 @@
-//! The console's keyboard in VR (vr/mod.rs): FNVVR Reborn puts "the game's console on a
-//! terminal" with a keyboard in front of the player [observed: the user's FNVVR fork, README
-//! "Name entry on a keyboard in front of you, the game's console on a terminal"]. Here the
-//! console stays NVForever's own (nvf_play `console`, drawn on the interface panel like every
-//! menu), and while it is open a keyboard is drawn above it (the console is along the
+//! The console's flat keyboard in VR (vr/mod.rs), for when the terminal it is on in the room
+//! cannot be made (vr/console_terminal.rs: its models or its font are missing), as FNVVR
+//! Reborn has one [observed: the user's FNVVR fork, vr_console_terminal.cpp
+//! `showFlatKeyboard`]. The console is then drawn on the interface panel like every
+//! menu, and while it is open a keyboard is drawn above it (the console is along the
 //! bottom of the screen) whose keys the laser presses
 //! (nvf_play `ui_pointer`). A key sends the keyboard's own message (`KeyboardInput`: the
 //! key's logical key and text), so the console types, deletes, runs the line and walks its
@@ -98,7 +98,7 @@ pub fn console_keys(
     mut shift: Local<bool>,
     mut said: Local<bool>,
 ) {
-    let open = console.as_ref().is_some_and(|c| c.open);
+    let open = console.as_ref().is_some_and(|c| c.open && !c.on_terminal);
     match (open, shown.single().ok()) {
         (true, None) => {
             spawn(&mut commands);

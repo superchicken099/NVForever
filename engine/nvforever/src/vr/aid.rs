@@ -12,10 +12,13 @@
 //! - **Read** (skill magazines): 15 to 60 cm in front of the eyes, within 0.5 rad of the view.
 //! - **Instant** (the Doctor's Bag): at once.
 //!
-//! Once there, the zones reach 5 cm further until the item leaves. [design: Reborn plays
-//! each item's own animation with its prop (a cap taken off by the right hand, a cork
-//! bitten); here the item is its own world model, still (no cap comes off), and the use time is Reborn's shortest, 0.3 s,
-//! or half a second at the mouth as before.]
+//! Once there, the zones reach 5 cm further until the item leaves.
+//!
+//! With the player's own copy of the B42 Inject animations the item is their prop, its cap
+//! taken off by the right hand and its parts and sounds going with the use (vr/consume.rs).
+//! Without a clip there Reborn uses the item at once; here it is still brought where it is
+//! used, as its own world model [design], for Reborn's shortest time, 0.3 s, or half a second
+//! at the mouth.
 
 use bevy::prelude::*;
 use nvf_assets::SpawnCtx;
@@ -105,14 +108,14 @@ pub fn gesture_of(edid: Option<&str>) -> AidGesture {
 pub fn use_time(g: AidGesture) -> f32 {
     match g {
         AidGesture::Mouth => 0.5,
+        AidGesture::Instant => 0.0,
         _ => 0.3,
     }
 }
 
-/// Whether the item at `centre` is where it is used (stage, metres, Y up): `head` the head,
+/// Whether the item at `centre`, `r` in radius, is where it is used (stage, metres, Y up): `head` the head,
 /// `other` the right controller, `margin` the leave margin once there.
-pub fn where_used(g: AidGesture, head: &Transform, centre: Vec3, other: Option<Vec3>, margin: f32) -> bool {
-    let r = ITEM_RADIUS;
+pub fn where_used(g: AidGesture, head: &Transform, centre: Vec3, r: f32, other: Option<Vec3>, margin: f32) -> bool {
     match g {
         AidGesture::Mouth => {
             let mouth = head.translation + head.rotation * Vec3::new(0.0, -MOUTH_BELOW, -MOUTH_AHEAD);
@@ -179,15 +182,15 @@ mod tests {
     #[test]
     fn the_zones_are_where_reborn_has_them() {
         let head = Transform::from_xyz(0.0, 1.7, 0.0);
-        assert!(where_used(AidGesture::Mouth, &head, Vec3::new(0.0, 1.62, -0.10), None, 0.0));
-        assert!(!where_used(AidGesture::Mouth, &head, Vec3::new(0.0, 1.62, -0.25), None, 0.0));
+        assert!(where_used(AidGesture::Mouth, &head, Vec3::new(0.0, 1.62, -0.10), ITEM_RADIUS, None, 0.0));
+        assert!(!where_used(AidGesture::Mouth, &head, Vec3::new(0.0, 1.62, -0.25), ITEM_RADIUS, None, 0.0));
         // The thigh: 80 cm below, 20 cm out.
-        assert!(where_used(AidGesture::Body, &head, Vec3::new(0.2, 0.9, 0.0), None, 0.0));
-        assert!(!where_used(AidGesture::Body, &head, Vec3::new(0.0, 1.62, -0.10), None, 0.0), "the mouth is not the body");
+        assert!(where_used(AidGesture::Body, &head, Vec3::new(0.2, 0.9, 0.0), ITEM_RADIUS, None, 0.0));
+        assert!(!where_used(AidGesture::Body, &head, Vec3::new(0.0, 1.62, -0.10), ITEM_RADIUS, None, 0.0), "the mouth is not the body");
         // The right forearm, wherever it is.
-        assert!(where_used(AidGesture::Body, &head, Vec3::new(0.5, 1.6, -0.5), Some(Vec3::new(0.55, 1.6, -0.5)), 0.0));
-        assert!(where_used(AidGesture::Read, &head, Vec3::new(0.0, 1.6, -0.4), None, 0.0));
-        assert!(!where_used(AidGesture::Read, &head, Vec3::new(0.4, 1.7, 0.0), None, 0.0), "beside the head");
+        assert!(where_used(AidGesture::Body, &head, Vec3::new(0.5, 1.6, -0.5), ITEM_RADIUS, Some(Vec3::new(0.55, 1.6, -0.5)), 0.0));
+        assert!(where_used(AidGesture::Read, &head, Vec3::new(0.0, 1.6, -0.4), ITEM_RADIUS, None, 0.0));
+        assert!(!where_used(AidGesture::Read, &head, Vec3::new(0.4, 1.7, 0.0), ITEM_RADIUS, None, 0.0), "beside the head");
     }
 
     #[test]

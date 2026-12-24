@@ -5,9 +5,10 @@
 //! - In a menu the laser's point on the interface panel (vr/stereo.rs, the runtime's quad
 //!   layer) is the game's pointer: the window's cursor position is set there, so every menu
 //!   that follows the mouse follows the laser (hover, the rows, the buttons), and the right
-//!   trigger is the mouse's left button. The vendored window glue then neither moves the
+//!   trigger is the mouse's left button. The vendored window glue neither moves the
 //!   desktop's cursor nor lets it move the game's (bevy_winit `hardware_input::
-//!   set_virtual_cursor`), and the pointer stays awake whatever the controllers press
+//!   set_virtual_cursor`, on for the whole VR run: vr/input_lock.rs), and the pointer stays
+//!   awake whatever the controllers press
 //!   (nvf_play `pad::pointer::PadPointer::set_laser`). The trigger is not the pad's right
 //!   trigger meanwhile.
 //! - With the Pip-Boy on the arm, the laser's ray in the world is its pointer (nvf_play
@@ -59,16 +60,42 @@ pub struct VrLaser {
     /// Each hand's laser on the panel this frame (left, right), stage space: its origin,
     /// direction and the distance to the panel where it meets it.
     pub beams: [Option<(Vec3, Vec3, Option<f32>)>; 2],
+    /// How a dot off the panel lies, on what the laser meets there (stage space: the Caravan
+    /// table's cards, vr/caravan_table.rs), and how far that is (metres), as of last frame:
+    /// the panel behind it is not pointed at.
+    pub lying: [Option<Quat>; 2],
+    pub blocked: [Option<f32>; 2],
     /// The hand that has the pointer (0 left, 1 right); 1 until the left one clicks.
     pub hand: Option<usize>,
     /// The triggers were held last frame (left, right).
     held: [bool; 2],
     /// Where the pointer rested when the stick or the buttons took over.
     rest: Option<Vec2>,
-    /// Points at the interface panel in a menu.
+    /// Points at the interface panel in a menu, or at what the menu has standing in the room
+    /// (vr/room_menu.rs).
     pub on_panel: bool,
+    /// What of the room's it points at, and where on it.
+    room: Option<(super::room_menu::Thing, Vec2)>,
     /// Points the Pip-Boy's pointer on the arm.
     pub on_pipboy: bool,
+    /// Points at Roulette's felt: its trigger is the stake's, not the pointer's click.
+    pub keeps_triggers: bool,
+    staked: bool,
+    /// A trigger that closed at the slot machine's lever, until it opens (left, right): it
+    /// clicks nothing and changes no bet (vr/slot_lever.rs; Reborn's `keepsTrigger`).
+    pub at_lever: [bool; 2],
+    /// Nothing under the pointer takes a click, in a menu whose own buttons the triggers are
+    /// ([`over_nothing`]).
+    over_nothing: bool,
+    /// A trigger pulled over nothing to click is the pad's until it opens (left, right): the
+    /// slot machine's bets, a side of the barter (Reborn's `m_padTriggers`; its changelog,
+    /// "a trigger pressed over nothing to click acts as the gamepad's trigger").
+    pub pads: [bool; 2],
+    /// X is the left laser's click this frame (in a conversation or on the companion wheel),
+    /// and A the right one's (on the wheel), not the pad's buttons (Reborn's `xClicks`,
+    /// `aClicks`).
+    pub x_clicks: bool,
+    pub a_clicks: bool,
     /// A menu is open (the panel's, or the Pip-Boy on the arm): the laser is drawn.
     pub menus: bool,
     /// Where on the panel (metres from its centre, x right, y up), for the laser's length.
@@ -152,7 +179,14 @@ pub fn point(
     mut mouse: ResMut<ButtonInput<MouseButton>>,
     mut pad_pointer: Option<ResMut<nvf_play::pad::pointer::PadPointer>>,
     mut hand: ResMut<nvf_play::HandPointer>,
-    (time, mut wheel): (Res<Time<Real>>, MessageWriter<MouseWheel>),
+    (time, mut wheel, script, companions): (Res<Time<Real>>, MessageWriter<MouseWheel>, Option<Res<nvf_play::script::ScriptState>>, Option<Res<nvf_play::companion_wheel::WheelScreen>>),
+    (roulette, felt, mut room, message, lever): (
+        Option<Res<nvf_play::roulette::RouletteScreen>>,
+        Option<Res<nvf_play::roulette::RoulettePointer>>,
+        ResMut<super::room_menu::RoomMenu>,
+        Option<Res<nvf_play::message_menu::MessagePanel>>,
+        Res<super::slot_lever::LeverHands>,
+    ),
 ) {
     let l = &mut *laser;
     let playing = play.as_ref().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing) && !paused.is_some_and(|p| p.0);
@@ -187,9 +221,22 @@ pub fn point(
     // A menu on the panel: the window's pointer, from the laser of the hand that last
     // pulled its trigger on it (Reborn's two lasers, `VrMenuPointer`).
     l.hit = None;
-    l.beams = [None; 2];
+    l.room = None;
     let mut active = l.hand.unwrap_or(1);
-    let squeezed = [vr.trigger_l, vr.trigger_r];
+    // X stands for the left laser's trigger while it points at the panel; A stays the pad's
+    // away from the companion wheel.
+    let companions = menus && companions.is_some_and(|w| w.0.is_some());
+    let talking = menus && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.dialogue.is_some());
+    let points = |i: usize| l.beams[i].is_some_and(|b| b.2.is_some());
+    l.x_clicks = (companions || talking) && points(0);
+    l.a_clicks = companions && points(1);
+    let squeezed = [if l.x_clicks && vr.x { 1.0 } else { vr.trigger_l }, if l.a_clicks && vr.a { 1.0 } else { vr.trigger_r }];
+    for (i, s) in [vr.trigger_l, vr.trigger_r].into_iter().enumerate() {
+        l.at_lever[i] = s > RELEASE && (l.at_lever[i] || (!l.held[i] && lever.near[i]));
+    }
+    let squeezed: [f32; 2] = std::array::from_fn(|i| if l.at_lever[i] { 0.0 } else { squeezed[i] });
+    l.beams = [None; 2];
+    l.lying = [None; 2];
     let now: [bool; 2] = std::array::from_fn(|i| if l.held[i] { squeezed[i] > RELEASE } else { squeezed[i] > PRESS });
     let fresh: [bool; 2] = std::array::from_fn(|i| now[i] && !l.held[i]);
     l.held = now;
@@ -198,27 +245,39 @@ pub fn point(
         let pose = Transform::from_translation(Vec3::new(pose.position.x, pose.position.y, pose.position.z))
             .with_rotation(Quat::from_xyzw(pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w));
         let mut hits = [None; 2];
+        let mut met = [None; 2];
+        let boxed = message.is_some_and(|m| m.view.is_some());
         for (i, h) in [vr.hand_l, vr.hand_r].into_iter().enumerate() {
             let Some(h) = h.filter(|_| state.tracking) else { continue };
             let dir = h.rotation * Vec3::NEG_Z;
-            hits[i] = panel_hit(h.translation, dir, &pose, size);
-            l.beams[i] = Some((h.translation, dir, hits[i].map(|(_, t)| t)));
+            hits[i] = panel_hit(h.translation, dir, &pose, size).filter(|(_, t)| l.blocked[i].is_none_or(|b| *t < b) && (!room.alone || boxed));
+            // What the menu has in the room, when it is nearer; none of it under a message box.
+            met[i] = room.meet(h.translation, dir).filter(|m| !boxed && l.blocked[i].is_none_or(|b| m.far < b) && hits[i].is_none_or(|(_, t)| m.far < t));
+            if let Some(m) = met[i] {
+                hits[i] = None;
+                l.lying[i] = Some(m.lying);
+            }
+            l.beams[i] = Some((h.translation, dir, met[i].map(|m| m.far).or(hits[i].map(|(_, t)| t))));
         }
         for i in 0..2 {
-            if fresh[i] && hits[i].is_some() {
+            if fresh[i] && (hits[i].is_some() || met[i].is_some()) {
                 active = i;
             }
         }
-        if hits[active].is_none() && hits[1 - active].is_some() {
+        let points = |i: usize| hits[i].is_some() || met[i].is_some();
+        if !points(active) && points(1 - active) {
             active = 1 - active;
+        }
+        for i in 0..2 {
+            l.pads[i] = now[i] && (l.pads[i] || (fresh[i] && hits[i].is_some() && l.over_nothing));
         }
         l.hand = Some(active);
         l.hit = hits[active];
+        l.room = met[active].map(|m| (m.thing, m.uv));
         // The stick or a button moving the menu's selection leaves the pointer where it is
         // until the laser moves or clicks.
-        let pad = vr.move_stick.length() >= 0.5 || vr.a || vr.b || vr.x || vr.y || vr.dpad.iter().any(|d| *d);
-        if let Some((at, _)) = l.hit {
-            let uv = at / size;
+        let pad = l.pads != [false; 2] || vr.move_stick.length() >= 0.5 || (vr.a && !l.a_clicks) || vr.b || (vr.x && !l.x_clicks) || vr.y || vr.dpad.iter().any(|d| *d);
+        if let Some(uv) = l.hit.map(|(at, _)| at / size).or(l.room.map(|(_, uv)| uv)) {
             if pad {
                 l.rest = Some(uv);
             } else if l.rest.is_some_and(|r| r.distance(uv) >= MOVE_THRESHOLD) || fresh[active] {
@@ -228,10 +287,7 @@ pub fn point(
         if let (Some((at, _)), None, Ok((entity, mut window))) = (l.hit, l.rest, windows.single_mut()) {
             let logical = Vec2::new(window.width(), window.height());
             let p = window_point(at, size, logical);
-            if !l.owned {
-                l.owned = true;
-                bevy::winit::hardware_input::set_virtual_cursor(true);
-            }
+            l.owned = true;
             if l.at.is_none_or(|a| a.distance(p) > 0.25) {
                 let delta = l.at.map(|a| p - a);
                 window.set_cursor_position(Some(p));
@@ -240,18 +296,26 @@ pub fn point(
             }
         }
     }
-    l.on_panel = l.hit.is_some();
-    if !l.on_panel && l.owned {
-        // Off the panel: the pointer points at nothing; out of the menus the desktop's
-        // mouse has the window's cursor again.
+    l.on_panel = l.hit.is_some() || l.room.is_some();
+    let there = l.room.filter(|_| l.rest.is_none());
+    if room.at != there {
+        room.at = there;
+    }
+    // On Roulette's felt the laser moves the chip's marker and the triggers stay the stake's
+    // (right raises, left lowers); A places the chip and Y takes it back (Reborn's
+    // `surfaceKeepsTriggers`).
+    l.keeps_triggers = l.on_panel && roulette.is_some_and(|r| r.0.as_ref().is_some_and(|s| s.help.is_none())) && felt.is_some_and(|f| f.point.is_some());
+    if l.hit.is_none() && l.owned {
+        // Off the panel the pointer points at nothing. The desktop's mouse never has the
+        // window's cursor in VR (vr/input_lock.rs).
         if let Ok((_, mut window)) = windows.single_mut() {
             if l.at.take().is_some() {
                 window.set_cursor_position(None);
             }
         }
+        l.pads = [false; 2];
         if !menus || l.beams == [None; 2] {
             l.owned = false;
-            bevy::winit::hardware_input::set_virtual_cursor(false);
         }
     }
     let aims = l.on_panel || l.on_pipboy;
@@ -260,7 +324,7 @@ pub fn point(
     }
     // The trigger, or the finger on the Pip-Boy's glass: the mouse's left button, pressed
     // only while aiming.
-    l.trigger = now[if l.on_pipboy { 1 } else { active }];
+    l.trigger = if l.on_pipboy { now[1] } else { now[active] && !l.pads[active] };
     let gesture = l.touch.update(super::pipboy_touch::TouchInput { touching: l.touching, at: on_glass, map: hand.map, dt: time.delta_secs() });
     if let Some(s) = gesture.said.filter(|s| !l.said_gestures.contains(s)) {
         l.said_gestures.push(s);
@@ -287,10 +351,14 @@ pub fn point(
             wheel.write(MouseWheel { unit: MouseScrollUnit::Line, x: 0.0, y: gesture.wheel as f32, window: entity, phase: TouchPhase::Moved });
         }
     }
-    if down && !l.pressed && aims {
+    // A trigger pulled for the stake clicks nothing the laser comes to while it is held.
+    l.staked = down && (l.staked || (l.keeps_triggers && !l.pressed));
+    if down && !l.pressed && aims && !l.staked {
         mouse.press(MouseButton::Left);
         l.pressed = true;
-        if let Some(p) = l.at {
+        if let Some((thing, uv)) = l.room {
+            info!("VR: the laser clicks {thing:?} at {:.2},{:.2}", uv.x, uv.y);
+        } else if let Some(p) = l.at {
             info!("VR: the laser clicks at {:.0},{:.0} of the window", p.x, p.y);
         }
     } else if !down && l.pressed {
@@ -300,6 +368,35 @@ pub fn point(
     if aims && !l.said {
         l.said = true;
         info!("VR: a controller's laser points at the {}", if l.on_pipboy { "Pip-Boy" } else { "interface" });
+    }
+}
+
+/// Whether the pointer is over nothing that takes a click, in the menus that bind the pad's
+/// triggers to buttons of their own: the casino's games, Caravan, the containers and
+/// traders and the tutorials' pages (`pad::menu_buttons`). At the frame's end, for the next frame's laser.
+#[allow(clippy::type_complexity)]
+pub fn over_nothing(
+    mut laser: ResMut<VrLaser>,
+    (blackjack, roulette, slots, caravan, menu): (
+        Option<Res<nvf_play::blackjack::BlackjackScreen>>,
+        Option<Res<nvf_play::roulette::RouletteScreen>>,
+        Option<Res<nvf_play::slots::SlotsScreen>>,
+        Option<Res<nvf_play::caravan::CaravanScreen>>,
+        Option<Res<nvf_play::menu::ActiveMenu>>,
+    ),
+    script: Option<Res<nvf_play::script::ScriptState>>,
+    nodes: Query<&nvf_play::ui_pointer::PointerState, Without<nvf_play::tiles::menus::ModalSheet>>,
+) {
+    let binds = blackjack.is_some_and(|s| s.0.is_some())
+        || roulette.is_some_and(|s| s.0.is_some())
+        || slots.is_some_and(|s| s.0.is_some())
+        || caravan.is_some_and(|s| s.0.is_some())
+        || menu.is_some_and(|m| m.0.is_some())
+        || script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| !rt.game.tutorial.is_empty());
+    let over = || nodes.iter().any(|p| *p != nvf_play::ui_pointer::PointerState::None) || script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.ui_pointer.over.is_some());
+    let nothing = binds && !over();
+    if laser.over_nothing != nothing {
+        laser.over_nothing = nothing;
     }
 }
 

@@ -1,7 +1,7 @@
 //! The power attack's charge ring beside the right hand, as FNVVR Reborn draws it [observed:
 //! the user's FNVVR fork, src/d3d9/vr/vr_power_attack.h `VrChargeRingLayout`,
 //! vr_power_attack.cpp `vrPaintChargeRing`, `vrComputeChargeRingPose`]: while the trigger is
-//! held with a melee weapon or fists (vr/hands.rs, the charge), a ring 6 cm across floats
+//! held with a melee weapon (vr/hands.rs, the charge), a ring 6 cm across floats
 //! 3 cm above and 8 cm to the right of the right controller, facing the head. Its track is
 //! the Pip-Boy's amber at 30 %; it fills clockwise from the top at 80 % as the charge builds
 //! and turns solid once the swing will be a power attack.
