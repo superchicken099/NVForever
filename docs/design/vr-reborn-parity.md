@@ -24,7 +24,7 @@ Status:
 | vr_game_camera, vr_culling_camera, vr_render_passes, vr_repeated_passes, vr_pass_tracking, vr_render_profile, vr_gpu_timer, vr_gpu_profile, vr_spike_log, vr_frame_stats, vr_cpu_sampler, vr_cpu_samples | native; hands' depth ported (2026-12-24) | each eye is a Bevy camera with its own culling and passes; hands and weapon at their true depth, hidden by what stands before them |
 | vr_game_resolution, vr_interface_shape, vr_game_window | native | eye size from the runtime; the interface lays out on its own panel image |
 | vr_dlss, vr_dlss_math, vr_dlss_protocol, dlss_host | ported | upscaler/, late upscale (vr/stereo.rs) |
-| vr_foveation*, vr_foveated_inset* | missing | shading at a lower rate is not wanted (user, 2026-12-15); real foveated rendering is planned: [vr-foveated-rendering.md](vr-foveated-rendering.md) |
+| vr_foveation*, vr_foveated_inset* | other way | shading at a lower rate is not wanted (user, 2026-12-15); the edges are drawn into a smaller image instead, with a fixed middle so far, not the gaze's (`vr-foveation`, vr/fovea.rs): [vr-foveated-rendering.md](vr-foveated-rendering.md) |
 | vr_sky_anchor | native | the sky is drawn around each eye's camera |
 | vr_water_reflection | native | reflections are rendered per view |
 | vr_tree_leaves, vr_tree_leaves_rules | ported (2026-12-16) | tree.rs `LEAVES_FACE_EYE`, tree.wesl: cards face the eye's position, no roll |
@@ -141,7 +141,7 @@ was not heard (only that both topics exist), and nothing was tried in a real hea
 Not ported, and why:
 
 - The decal limit: left out by the user's choice. Foveation at a lower shading rate: not wanted;
-  a plan for the real thing is in [vr-foveated-rendering.md](vr-foveated-rendering.md).
+  the real thing is being built ([vr-foveated-rendering.md](vr-foveated-rendering.md)).
 - (Item use animations, Caravan at a table and the console's terminal stood here with reasons
   that were none. They are ported: fourth pass, below.)
 - Patches and fixes to the original 32-bit game (heap, timers, occlusion, launcher,

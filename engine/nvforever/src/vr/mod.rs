@@ -48,6 +48,7 @@ pub mod input;
 pub mod input_lock;
 pub mod finger_poses;
 pub mod fingers;
+pub mod fovea;
 pub mod free_hands;
 pub mod highlights;
 mod laser;
@@ -433,7 +434,10 @@ impl VrPlugin {
             .add_systems(Last, schedule_end.run_if(resource_exists::<XrSession>))
             .add_plugins((input::VrInputPlugin, input_lock::InputLockPlugin, stereo::StereoPlugin))
             // The desktop window's preview of the left eye (preview.rs).
-            .add_plugins(bevy::render::extract_component::ExtractComponentPlugin::<preview::VrPreview>::default());
+            .add_plugins((
+                bevy::render::extract_component::ExtractComponentPlugin::<preview::VrPreview>::default(),
+                bevy::render::extract_component::ExtractComponentPlugin::<fovea::JoinView>::default(),
+            ));
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app.add_systems(bevy::core_pipeline::Core2d, preview::preview_blit.after(bevy::core_pipeline::upscaling::upscaling));
             render_app.add_systems(
@@ -444,6 +448,8 @@ impl VrPlugin {
                     camera_screen::tube_pass.in_set(RenderSystems::PrepareBindGroups),
                 ),
             );
+            // A foveated eye's two pictures into its swapchain image, once the later is drawn.
+            render_app.add_systems(bevy::core_pipeline::Core3d, fovea::join.after(bevy::core_pipeline::upscaling::upscaling));
             // A late-upscaled eye's output into its swapchain image (upscaler/prep.rs `LateUpscale`).
             render_app.add_systems(
                 bevy::core_pipeline::Core3d,

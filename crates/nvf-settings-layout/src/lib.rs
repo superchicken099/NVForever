@@ -1145,6 +1145,7 @@ pub const SECTIONS: &[Section] = &[
     // interface panel's.
     section(VR_TAB, Some("Turning"), &["vr-turning", "vr-smooth-turn-speed", "vr-snap-turn-angle"]),
     section(VR_TAB, Some("Interface"), &["vr-interface-distance", "vr-interface-size"]),
+    section(VR_TAB, Some("Picture"), &["vr-foveation"]),
     section(VR_TAB, Some("Body"), &["vr-sneak", "vr-roomscale"]),
     section(VR_TAB, Some("Hands"), &["vr-hand-hud", "vr-reticle", "vr-highlight", "vr-manual-reload", "vr-pipboy-size"]),
     section("Code Mods", Some("Asset budget"), &[
@@ -1413,7 +1414,7 @@ pub const SIMPLE: &[&str] = &[
     "quick-loot",
     // VR: all of its rows.
     "vr-turning", "vr-smooth-turn-speed", "vr-snap-turn-angle", "vr-interface-distance", "vr-interface-size",
-    "vr-sneak", "vr-roomscale",
+    "vr-foveation", "vr-sneak", "vr-roomscale",
     "vr-hand-hud", "vr-reticle", "vr-highlight", "vr-manual-reload", "vr-pipboy-size",
 ];
 

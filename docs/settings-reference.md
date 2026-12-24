@@ -1842,10 +1842,10 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 
 The VR tab is on the page only in a VR run (`--vr`): its rows register only then. Its rows
 follow FNVVR Reborn's VR options page, where its VR entry stands after Controls [design:
-owner 2026-12-15]. Reborn's other VR options (the Pip-Boy's size and angle, manual reload,
-real-crouch sneaking, the scope lens, room-scale walking, foveated rendering and its
-performance mode) are not here: those features are not in this port yet. Its DLSS choice is
-the Graphics tab's upscaler rows.
+owner 2026-12-15]. Two of Reborn's are the Graphics tab's here: its performance mode is World
+decal limit, its DLSS choice the upscaler rows. Its foveated rendering lowered the shading
+rate at the edges; the row of that name here draws them into a smaller image instead
+(docs/design/vr-foveated-rendering.md).
 
 ### `vr-turning`: Turning
 
@@ -1884,6 +1884,20 @@ the Graphics tab's upscaler rows.
 - On the page: How wide the HUD and the menus are. Wider at the same distance reads more
   easily.
 - In full: 0.8 m to 2 m wide, 1.3 m by default; the height follows the window's shape.
+- Registered in `engine/nvforever/src/vr/comfort.rs`
+
+## VR › Picture
+
+### `vr-foveation`: Foveated rendering
+
+- On the page: Fixed: the middle of each eye is drawn at full sharpness, the edges at less.
+  While it is on, no upscaler is used.
+- In full: Off by default, and still being built. Fixed draws each eye twice: the whole view
+  at two fifths of the headset's resolution along each side, and what lies within 30° of the
+  middle of the lens at all of it, faded into the rest over the last 3°. An upscaler you
+  have chosen is kept but not used meanwhile; temporal anti-aliasing smooths the picture in
+  its place. The two extra views cost processor time, so it helps only where the graphics
+  card is what holds the frame rate back.
 - Registered in `engine/nvforever/src/vr/comfort.rs`
 
 ## VR › Body

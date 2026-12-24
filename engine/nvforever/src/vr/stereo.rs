@@ -44,18 +44,105 @@ impl Plugin for StereoPlugin {
         app.add_systems(First, restore_main.run_if(resource_exists::<EyeHandles>));
         app.add_systems(
             PostUpdate,
-            (take_game_eye, super::body::room, place_head, sync_eyes, late_targets, place_panel, retarget_interface, share_default_ui, place_hidden_area)
+            (take_game_eye, super::body::room, place_head, super::fovea::foveate, sync_eyes, late_targets, place_panel, retarget_interface, share_default_ui, place_hidden_area)
                 .chain()
                 .in_set(HeadPlaced)
                 .run_if(resource_exists::<EyeHandles>)
                 .before(TransformSystems::Propagate)
                 .before(bevy::camera::CameraUpdateSystems),
         );
+        // The foveated eyes' sharp middles (fovea.rs).
+        use bevy::camera::visibility::VisibilitySystems;
+        app.add_systems(PostUpdate, super::fovea::inset_frusta.after(VisibilitySystems::UpdateFrusta).before(VisibilitySystems::CheckVisibility));
+        if super::fovea::shots::folder().is_some() {
+            app.add_systems(Update, super::fovea::shots::take);
+        }
     }
 }
 
+/// The camera of a whole eye: 0 left, 1 right.
 #[derive(Component)]
 pub struct VrEye(pub usize);
+
+/// What the eyes copied from the world camera when its components last changed: what it has
+/// lost since is taken off them too ([`drop_lost`]).
+#[derive(Resource, Default)]
+struct Copied {
+    archetype: Option<bevy::ecs::archetype::ArchetypeId>,
+    components: Vec<bevy::ecs::component::ComponentId>,
+}
+
+/// A graphics choice switched off takes its component off the world camera, and a copy never
+/// removes one: without this the eyes went on with the last choice's until the next start
+/// (an anti-aliasing or upscaler changed in the headset) [observed: bevy_ecs 0.20.1
+/// `clone_with_opt_out` only writes].
+fn drop_lost(world: &mut World, main: Entity, eyes: &[Entity]) {
+    let id = world.entity(main).archetype().id();
+    world.init_resource::<Copied>();
+    if world.resource::<Copied>().archetype == Some(id) {
+        return;
+    }
+    let now = world.entity(main).archetype().components().to_vec();
+    let before = std::mem::replace(&mut *world.resource_mut::<Copied>(), Copied { archetype: Some(id), components: now.clone() });
+    // The eyes' own, never copied (`sync_eyes`).
+    let own = [
+        world.component_id::<Camera>(),
+        world.component_id::<Transform>(),
+        world.component_id::<GlobalTransform>(),
+        world.component_id::<Projection>(),
+        world.component_id::<RenderTarget>(),
+        world.component_id::<Name>(),
+        world.component_id::<ChildOf>(),
+        world.component_id::<Children>(),
+        world.component_id::<bevy::camera::primitives::Frustum>(),
+        world.component_id::<bevy::camera::visibility::VisibleEntities>(),
+        world.component_id::<crate::menu_view::DrawsUnderMenu>(),
+    ];
+    let lost: Vec<_> = before.components.into_iter().filter(|c| !now.contains(c) && !own.contains(&Some(*c))).collect();
+    if !lost.is_empty() {
+        for &eye in eyes {
+            world.entity_mut(eye).remove_by_ids(&lost);
+        }
+    }
+}
+
+/// What an upscaler puts on the world camera (graphics.rs `apply`).
+type UpscalerParts = (
+    crate::upscaler::DlssUpscaling,
+    crate::fsr::FsrUpscaling,
+    crate::upscaler::sgsr2::Sgsr2Upscaling,
+    crate::upscaler::scale::BilinearUpscaling,
+    crate::upscaler::scale::RenderScale,
+    bevy::core_pipeline::prepass::MotionVectorPrepass,
+);
+
+fn upscales(world: &World, camera: Entity) -> bool {
+    let c = world.entity(camera);
+    c.contains::<crate::upscaler::DlssUpscaling>()
+        || c.contains::<crate::fsr::FsrUpscaling>()
+        || c.contains::<crate::upscaler::sgsr2::Sgsr2Upscaling>()
+        || c.contains::<crate::upscaler::scale::BilinearUpscaling>()
+        || c.contains::<crate::upscaler::scale::RenderScale>()
+}
+
+/// A foveated eye has no upscaler yet (fovea.rs): in the place of the player's it is smoothed
+/// by the temporal filter, which needs no multisampling either (`plain`); and back.
+fn stand_in_filter(world: &mut World, main: Entity, eye: Entity, plain: bool) {
+    use bevy::render::camera::{MipBias, TemporalJitter};
+    if plain {
+        if upscales(world, eye) {
+            world.entity_mut(eye).remove::<UpscalerParts>();
+        }
+        if !world.entity(eye).contains::<crate::taa::TemporalAa>() {
+            world.entity_mut(eye).insert(crate::taa::components());
+        }
+    } else if world.entity(eye).contains::<crate::taa::TemporalAa>() && !world.entity(main).contains::<crate::taa::TemporalAa>() {
+        world.entity_mut(eye).remove::<crate::taa::TemporalAa>();
+        if !world.entity(main).contains::<TemporalJitter>() {
+            world.entity_mut(eye).remove::<(TemporalJitter, MipBias)>();
+        }
+    }
+}
 
 /// The head, eyes and interface panel are placed for the frame.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -365,7 +452,14 @@ fn scene_camera(world: &mut World) -> Option<(Entity, GlobalTransform, RenderLay
 /// markers), then its pose on the stage and the runtime's field of view.
 fn sync_eyes(world: &mut World) {
     let Some(main) = world.query_filtered::<Entity, (With<FlyCam>, With<Camera3d>, Without<VrEye>)>().iter(world).next() else { return };
-    let eyes: Vec<(Entity, usize)> = world.query::<(Entity, &VrEye)>().iter(world).map(|(e, v)| (e, v.0)).collect();
+    // The two whole eyes, and while they are foveated their sharp middles (fovea.rs): the same
+    // camera again, seeing a part of what the eye sees.
+    let mut eyes: Vec<(Entity, usize, bool)> = world.query::<(Entity, &VrEye)>().iter(world).map(|(e, v)| (e, v.0, false)).collect();
+    eyes.extend(world.query::<(Entity, &super::fovea::VrInset)>().iter(world).map(|(e, v)| (e, v.0, true)));
+    drop_lost(world, main, &eyes.iter().map(|e| e.0).collect::<Vec<_>>());
+    let plans = world.get_resource::<super::fovea::Fovea>().and_then(|f| f.0.as_ref()).map(|e| [e[0].plan, e[1].plan]);
+    // (While foveated an upscaler is set aside.)
+    let plain = plans.is_some() && upscales(world, main);
     let (tracking, yaw_base, center, game_eye, eye_poses, fovs, tilt, portrait) = {
         let s = world.resource::<VrState>();
         (s.tracking, s.yaw_base, s.center, s.eye_base(), s.eyes, s.fovs, s.tilt, s.portrait)
@@ -421,11 +515,16 @@ fn sync_eyes(world: &mut World) {
         Some(((_, _, _, p, _), _)) => PerspectiveProjection { near: p.near.min(main_perspective.near), ..main_perspective },
         None => main_perspective,
     };
-    for (eye, i) in eyes {
-        world.entity_mut(main).clone_with_opt_out(eye, |b| {
+    for (eye, i, middle) in eyes {
+        world.entity_mut(main).clone_with_opt_out(eye, move |b| {
+            if plain {
+                b.deny::<UpscalerParts>();
+                b.deny::<(bevy::render::camera::TemporalJitter, bevy::render::camera::MipBias)>();
+            }
             b.deny::<(Camera, Transform, GlobalTransform, Projection, RenderTarget, FlyCam, nvf_play::PlayerCamera, Name, ChildOf, Children)>();
             b.deny::<(bevy::camera::primitives::Frustum, bevy::camera::visibility::VisibleEntities)>();
         });
+        stand_in_filter(world, main, eye, plain);
         let layers = if let Some(((_, _, l, _, _), _)) = &scene {
             l.clone().with(HUD_LAYER).with(EYE_LAYERS[i])
         } else if menu {
@@ -453,7 +552,7 @@ fn sync_eyes(world: &mut World) {
                 };
             }
             cam.is_active = (wanted || menu || scene.is_some()) && tracking;
-            cam.order = -10 + i as isize;
+            cam.order = if middle { super::fovea::inset_order(i) } else { -10 + i as isize };
         }
         if tracking {
             let yaw = Quat::from_rotation_y(yaw_base);
@@ -472,7 +571,10 @@ fn sync_eyes(world: &mut World) {
             if let Some(mut tr) = world.get_mut::<Transform>(eye) {
                 *tr = t;
             }
-            let (projection, sub) = eye_frustum(&fovs[i], &main_perspective, eye_size);
+            let (projection, mut sub) = eye_frustum(&fovs[i], &main_perspective, eye_size);
+            if let (true, Some(p)) = (middle, &plans) {
+                sub = super::fovea::inset_view(&sub, &p[i]);
+            }
             if let Some(mut p) = world.get_mut::<Projection>(eye) {
                 *p = Projection::Perspective(projection);
             }
@@ -550,6 +652,7 @@ fn late_targets(world: &mut World) {
     world.init_resource::<LateImages>();
     world.init_resource::<SceneView>();
     let eyes: Vec<(Entity, usize)> = world.query::<(Entity, &VrEye)>().iter(world).map(|(e, v)| (e, v.0)).collect();
+    let foveated = world.get_resource::<super::fovea::Fovea>().and_then(|f| f.0.as_ref()).map(|e| [e[0].whole.clone(), e[1].whole.clone()]);
     for (eye, i) in eyes {
         let wanted = late_upscale_on()
             .then(|| guessed_render_size(world.get::<crate::fsr::FsrUpscaling>(eye), world.get::<crate::upscaler::DlssUpscaling>(eye), eye_size))
@@ -586,7 +689,11 @@ fn late_targets(world: &mut World) {
                     world.entity_mut(eye).remove::<crate::upscaler::prep::LateUpscale>();
                     world.resource_mut::<LateImages>().0[i] = None;
                 }
-                RenderTarget::TextureView(ManualTextureViewHandle(handles[i]))
+                match &foveated {
+                    // Its small whole picture, joined with its middle afterwards (fovea.rs).
+                    Some(whole) => RenderTarget::Image(ImageRenderTarget::from(whole[i].clone())),
+                    None => RenderTarget::TextureView(ManualTextureViewHandle(handles[i])),
+                }
             }
         };
         let same = match (world.get::<RenderTarget>(eye), &target) {
@@ -981,6 +1088,52 @@ mod tests {
         let step = Transform::from_xyz(0.2, 1.7, -0.9);
         let t = scene_eye(&cam, &head0, &step);
         assert!((t.translation - Vec3::new(100.0 - UNITS_PER_METER, 50.0, 0.0)).length() < 1e-2, "{}", t.translation);
+    }
+
+    /// What the graphics settings take off the world camera goes off the eyes, and nothing of
+    /// the eyes' own with it.
+    #[test]
+    fn a_choice_switched_off_goes_off_the_eyes_too() {
+        use bevy::post_process::bloom::Bloom;
+        let mut world = World::new();
+        let main = world.spawn((Bloom::default(), Name::new("main"), Transform::default())).id();
+        let child = world.spawn(ChildOf(main)).id();
+        let eyes = [world.spawn((VrEye(0), Bloom::default(), Name::new("left"), Transform::default())).id(), world.spawn((VrEye(1), Bloom::default(), Transform::default())).id()];
+        world.spawn(ChildOf(eyes[0]));
+        drop_lost(&mut world, main, &eyes);
+        assert!(world.entity(eyes[0]).contains::<Bloom>());
+        world.entity_mut(main).remove::<(Bloom, Name, Transform)>();
+        world.entity_mut(child).despawn();
+        drop_lost(&mut world, main, &eyes);
+        for e in eyes {
+            assert!(!world.entity(e).contains::<Bloom>());
+            assert!(world.entity(e).contains::<Transform>() && world.entity(e).contains::<VrEye>());
+        }
+        assert!(world.entity(eyes[0]).contains::<Name>() && world.entity(eyes[0]).contains::<Children>());
+    }
+
+    /// Foveated, an eye trades the player's upscaler for the temporal filter, and gets it back.
+    #[test]
+    fn a_foveated_eye_sets_the_upscaler_aside() {
+        use crate::{taa::TemporalAa, upscaler::{DlssUpscaling, UpscaleQuality}};
+        use bevy::render::camera::{MipBias, TemporalJitter};
+        let mut world = World::new();
+        let dlss = || (DlssUpscaling { quality: UpscaleQuality::Performance }, TemporalJitter::default(), MipBias(-1.0));
+        let main = world.spawn(dlss()).id();
+        let eye = world.spawn((VrEye(0), dlss())).id();
+        assert!(upscales(&world, main));
+        for _ in 0..2 {
+            stand_in_filter(&mut world, main, eye, true);
+            let e = world.entity(eye);
+            assert!(!e.contains::<DlssUpscaling>() && e.contains::<TemporalAa>() && e.contains::<TemporalJitter>());
+        }
+        stand_in_filter(&mut world, main, eye, false);
+        assert!(!world.entity(eye).contains::<TemporalAa>());
+        assert!(world.entity(eye).contains::<TemporalJitter>(), "the upscaler's, copied again each frame");
+        // Without an upscaler the player's own anti-aliasing is left alone.
+        let (plain, eye) = (world.spawn_empty().id(), world.spawn(crate::taa::components()).id());
+        stand_in_filter(&mut world, plain, eye, false);
+        assert!(!world.entity(eye).contains::<TemporalAa>() && !world.entity(eye).contains::<TemporalJitter>());
     }
 
     #[test]

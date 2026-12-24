@@ -5,9 +5,11 @@
 //! first [observed: the user's FNVVR fork, src/d3d9/vr/vr_options_menu.cpp and vr_options.h];
 //! those two are here as Reborn has them. Snap turn angle, Interface distance and Interface
 //! size are this port's own (the snap step and the interface panel, vr/input.rs and
-//! vr/stereo.rs). Reborn's foveated rendering row is not listed (no shading rate in wgpu,
-//! docs/design/vr.md), its performance mode is the Graphics tab's World decal limit, and its
-//! DLSS row is the Graphics tab's Upscaling rows here.
+//! vr/stereo.rs), and so is Foveated rendering, which draws the edges into a smaller image
+//! (vr/fovea.rs) where Reborn's row of that name lowers their shading rate (not in wgpu, and
+//! not wanted: docs/design/vr-foveated-rendering.md). Reborn's performance mode is the
+//! Graphics tab's World decal limit, and its DLSS row is the Graphics tab's Upscaling rows
+//! here.
 //!
 //! The rows register only in a VR run, on the table's VR tab after Controls, where Reborn's
 //! VR entry stands (nvf_settings_layout `VR_TAB`, its sections and the Simple view's list);
@@ -64,6 +66,28 @@ pub struct VrComfort {
     pub reticle: Reticle,
     /// Amber shapes over the places the hands work (vr/highlights.rs).
     pub highlight: Highlights,
+    /// The middle of each eye drawn sharp, its edges coarser (vr/fovea.rs).
+    pub foveation: Foveation,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Foveation {
+    #[default]
+    Off,
+    /// The sharp middle stays about the lens axis.
+    Fixed,
+}
+
+const FOVEATION_NAMES: [&str; 2] = ["Off", "Fixed"];
+
+fn foveation_chosen(w: &World) -> String {
+    FOVEATION_NAMES[comfort(w).foveation as usize].to_string()
+}
+
+fn take_foveation(w: &mut World, name: &str) -> bool {
+    let Some(i) = FOVEATION_NAMES.iter().position(|n| n.eq_ignore_ascii_case(name.trim())) else { return false };
+    with_comfort(w, |c| c.foveation = [Foveation::Off, Foveation::Fixed][i]);
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -142,6 +166,7 @@ impl Default for VrComfort {
             live_vigor: true,
             reticle: Reticle::Full,
             highlight: Highlights::Off,
+            foveation: Foveation::Off,
         }
     }
 }
@@ -452,6 +477,20 @@ pub fn register(app: &mut App) {
             slider: Some(list_slider!(PIPBOY_ANGLES, pipboy_angle, degrees)),
         },
     );
+    add_choice_list(
+        app,
+        Setting {
+            key: "vr-foveation",
+            group: GROUP_VR,
+            label: "Foveated rendering",
+            note: "Fixed: the middle of each eye is drawn at full sharpness, the edges at less. While it is on, no upscaler is used.",
+            switches: "",
+            get: |_| false,
+            set: |_, _| {},
+            slider: None,
+        },
+        ChoiceList { names: |_| FOVEATION_NAMES.iter().map(|s| s.to_string()).collect(), chosen: foveation_chosen, pick: take_foveation, save: foveation_chosen, load: take_foveation, ask_keep: false },
+    );
 }
 
 fn percent(v: f32) -> String {
@@ -620,6 +659,9 @@ mod tests {
         assert!(take_turning(w, "smooth"));
         assert!(w.resource::<VrComfort>().smooth_turn);
         assert!(!take_turning(w, "Fast"));
+        assert_eq!(foveation_chosen(w), "Off");
+        assert!(take_foveation(w, "fixed") && !take_foveation(w, "Moving"));
+        assert_eq!((foveation_chosen(w).as_str(), w.resource::<VrComfort>().foveation), ("Fixed", Foveation::Fixed));
         let speed = list_slider!(SPEEDS, smooth_speed, |v: f32| format!("{v:.0}°/s"));
         assert_eq!(speed.text((speed.get)(w)), "120°/s");
         (speed.set)(w, 1.0);

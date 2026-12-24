@@ -664,6 +664,7 @@ mod shared_table_tests {
         ("vr-snap-turn-angle", "VR"),
         ("vr-interface-distance", "VR"),
         ("vr-interface-size", "VR"),
+        ("vr-foveation", "VR"),
         ("vr-sneak", "VR"),
         ("vr-roomscale", "VR"),
         ("vr-hand-hud", "VR"),

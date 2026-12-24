@@ -127,7 +127,8 @@ vibration). A row with C alone has not been seen working.
 ## Left out on purpose
 
 - The decal limit and performance mode's hidden decals: the owner's choice.
-- Foveation by a lower shading rate: not wanted; the plan for the real thing is
-  [vr-foveated-rendering.md](vr-foveated-rendering.md).
+- Foveation by a lower shading rate: not wanted. The real thing is being built in phases: the
+  VR tab's Foveated rendering, Fixed (vr/fovea.rs, checked on the rig, not yet in a headset);
+  following the gaze is still to come ([vr-foveated-rendering.md](vr-foveated-rendering.md)).
 - What only the 32-bit game needs: its heap, timers, occlusion and engine patches, the launcher in the
   headset, the 4 GB patch, patches for other mods' plugins, the OpenVR backend.
