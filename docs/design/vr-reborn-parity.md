@@ -345,3 +345,24 @@ Several rows above said "ported" for modules whose behaviours were not all there
   (vr/free_hands.rs `rig_to_hand`).
 - **A stool taken for the table**: a card table's own stools are named after it, and a menu opened
   without its table picked the nearest of them (nvf_play `roulette::table_model`).
+- **The load in the hand could not be seen** (`placeMagazine`'s `m_shownRound`): the game's clips
+  switch a speed loader, a stripper clip or a missile's shapes off, and the reload clip that
+  switches them on again is not played when the hands reload. A new missile, mini-nuke or speed
+  loader was an empty hand, and after its first shot a launcher looked empty for ever, while the
+  log said the round was pushed home. What the hand holds is seen now, and a launcher's round in
+  its tube (player_body.rs `first_person_shapes_under`, vr/magazine.rs).
+- **The grenade machinegun could not be reloaded** (`readHinge`, `closedAtStart`): its model has the
+  lid over the drum open, which was taken for shut, and its turn was read the long way round
+  (215 degrees), so the lid did not follow the hand and the drum had no way out (vr/reload.rs
+  `find_opening`, `short_turn`). The minigun's was right.
+- **Shells and speed loaders floated beside the hand** on the weapons that open: they hang from
+  the crane or the barrels, which had swung out, and the hand's place was worked out with them
+  shut. A caravan shotgun's shell was a hand's breadth above the fingers (vr/magazine.rs
+  `drawn_of`).
+- **The lever-action shotgun's lever** (`readRack`, `placeRack`): it stood open when the hand took
+  it and shut when pulled, because its way was read from the middle of its meshes. By its node's
+  place, as Reborn reads it, it has none, and it comes 4 cm straight back like every part no clip
+  pulls.
+- **The right hand on a launcher** had its fingers stretched past the grip: the launchers' aim clip
+  keys the left hand's fingers only, and the idle's open hand showed, out of view on the flat
+  screen. The fingers stay as the draw clip leaves them (player_body.rs `drawn_fingers_clip`).

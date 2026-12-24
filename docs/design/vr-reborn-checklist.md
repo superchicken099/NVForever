@@ -65,7 +65,7 @@ vibration). A row with C alone has not been seen working.
 | Both hands on long guns, a braced pistol; both steadier | vr/input.rs `TwoHands` | P, U |
 | Holsters at the hip and the shoulder; the weapon stays drawn otherwise | vr/hands.rs, vr/weapon_drawn.rs | P, L (the shoulder), U |
 | A heavy weapon just drawn stays out of view until the game has it in the hand | vr/weapon_drawn.rs `Settle` | P, L |
-| Reload by hand: magazines, racks, round by round, break actions, revolvers, launchers, box locks, jams | vr/reload.rs, vr/magazine.rs | P, L (a 10mm pistol: magazine out, a new one in, racked), U (the others) |
+| Reload by hand: magazines, racks, round by round, break actions, revolvers, launchers, box locks, jams | vr/reload.rs, vr/magazine.rs | P, L (23 weapons, one or more of every kind: pistol, rifles, lever guns, pump, drum and break-action shotguns, four revolvers, energy weapons, launchers, both box locks; the BB gun has no part Reborn knows either; jams of a worn-out pistol, laser rifle and revolver, each cleared its own way) |
 | A works the weapon while it would use nothing; the parts to work glow; the no-ammunition message | vr/reload.rs `WeaponButton`, vr/highlights.rs | P, L (a 10mm pistol: the magazine dropped, the slide glowing, let go), U |
 | Ammunition kinds by X with the label over the hand | vr/magazine.rs, vr/ammo_label.rs | P |
 | Melee by the swing, a hit once a swing, the tip tested finely, blocking before the face | nvf_play `hand_melee`, vr/hands.rs | P, L (a sledge, fists, the block), U |

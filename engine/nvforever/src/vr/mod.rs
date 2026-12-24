@@ -70,6 +70,7 @@ pub mod stereo;
 pub mod table_signals;
 pub mod terminal_room;
 mod test_head;
+mod test_parts;
 pub mod throw_arm;
 pub mod throw_parts;
 pub mod use_anim;

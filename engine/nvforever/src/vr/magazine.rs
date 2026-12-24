@@ -15,11 +15,12 @@
 //!   the part and on its named parents, sampled 60 times a second in the weapon's frame. The
 //!   magazine's way out and when it goes out and in (`find_magazine_timing`); a round's or
 //!   speed loader's place and way in (`find_round_timing`); the rack part's way back, travel
-//!   and poses along it (`find_rack_motion`); the open pose of the action (the turn furthest
-//!   from rest, at least 10°; for a revolver the speed loader's named parent turned most)
-//!   and of the lock; the loop that loads one round (to its `Hit` key, or 0.2 s past the
-//!   round's place). Without a clip that moves the magazine it comes straight out under the
-//!   weapon (the hand's down) [design: Reborn takes the way away from the model's middle].
+//!   and poses along it (`find_rack_motion`; 4 cm straight back when no clip pulls it, as a
+//!   lever that only turns); the open pose of the action and of the lock (`find_opening`; for
+//!   a revolver the speed loader's named parent turned most); the loop that loads one round
+//!   (to its `Hit` key, or 0.2 s past the round's place). Without a clip that moves the
+//!   magazine it comes straight out under the weapon (the hand's down) [design: Reborn takes
+//!   the way away from the model's middle].
 //! - **Their sounds**: the clip's `Sound:` keys within 0.4 s of those times (the magazine out
 //!   and in, the rack from its start to its return, the action and the lock opening and
 //!   shutting; every key of the loading loop, as the loop crosses it), played where the
@@ -29,7 +30,8 @@
 //!   of the grip), and is gone from the weapon while out; the rack part is pulled back along
 //!   its poses (all the way while locked back, 30 % while jammed); the lock turns; an open
 //!   action takes the clip's open pose; a break action's other shells are gone while it is
-//!   emptied.
+//!   emptied. The game's clips hide some loads but for the reload clip, which is not played:
+//!   what the hand holds is shown whatever they say, and so is a launcher's round in its tube.
 //! - **The parts to work glow** in the HUD's colour, pulsing as the enemy bar's ticks do
 //!   (Reborn's "as V.A.T.S. highlights a limb"; here the parts' own surfaces lit [design]).
 //! - **No rounds**: reaching behind the back with none left shows the game's
@@ -54,8 +56,6 @@ use super::VrState;
 const SAMPLES: f32 = 60.0;
 /// Sounds within this of a part's time are its (Reborn's `SoundWindow`).
 const SOUND_WINDOW: f32 = 0.4;
-/// The least turn of an opening action, radians (Reborn's `MinHingeAngle`, 10°).
-const MIN_HINGE: f32 = 0.1745;
 /// A loop without a `Hit` key after the round's place ends this long after it (Reborn's
 /// `LoopAfterPlace`).
 const LOOP_AFTER_PLACE: f32 = 0.2;
@@ -89,6 +89,9 @@ impl Part {
     }
 }
 
+/// The way back in the weapon's frame, and how far (metres), of a rack part the reload clip does
+/// not pull (Reborn's `FallbackRackAxis`, `FallbackRackTravel`).
+const RACK_FALLBACK: (Vec3, f32) = (Vec3::NEG_X, 0.04);
 /// The way in from the port's mouth of a round going in, metres (Reborn's
 /// `RoundPortEntrance`).
 const ROUND_ENTRANCE: f32 = 0.04;
@@ -108,8 +111,8 @@ struct Read {
     rack: Option<(Vec3, f32, Vec<(f32, Transform)>)>,
     /// The action's (or crane's) part and its open local pose.
     hinge_open: Option<(usize, Transform)>,
-    /// The lock's open local pose, axis and angle.
-    lock: Option<(Transform, Vec3, f32)>,
+    /// The lock over the magazine.
+    lock: Option<LockRead>,
     round_loop: Option<LoopTiming>,
     /// Where a round or speed loader comes to rest: its centre, and its node's pose.
     round_place: Option<Vec3>,
@@ -151,6 +154,19 @@ enum CueKey {
     HingeClose,
     LockOpen,
     LockClose,
+}
+
+/// The lock over a magazine as the reload clip turns it. Shut is how the clip starts with it,
+/// which is not always how the model has it: the grenade machinegun's stands open there
+/// (Reborn's `readHinge` with `closedAtStart`).
+#[derive(Debug, Clone, Copy)]
+struct LockRead {
+    /// Its local poses.
+    shut: Transform,
+    open: Transform,
+    /// The unit axis it opens about, in the weapon node's frame, and how far (radians).
+    axis: Vec3,
+    angle: f32,
 }
 
 /// The weapon in the hand, its parts and what its clip said.
@@ -276,6 +292,7 @@ pub fn reload_hands(
         rate: 1.0,
     };
     let ev = r.manual.update(&frame, &mut game);
+    super::test_parts::write(state.to_world(&Transform::IDENTITY), &frame, &r.manual);
     r.take_a = a && button;
     let x = vr.x && on;
     let press_x = x && !r.x_was;
@@ -466,6 +483,20 @@ pub fn weapon_parts(
     }
     let Ok(root) = transforms.get(rig.root).map(|t| t.compute_affine()) else { return };
     let root_scale = root.matrix3.x_axis.length().max(1e-6);
+    // A rack part no clip pulls comes straight back along the barrel (Reborn's `placeRack`).
+    if let (Some(ri), None, Some(_)) = (f.rack, f.read.rack.as_ref(), f.clip) {
+        let parts = &f.parts;
+        let rest_of = |e: Entity| parts.iter().find(|p| p.e == e).map(|p| p.rest);
+        let at = |e: Entity| under_root(e, rig.root, &parents, &transforms, &rest_of);
+        let weapon = body.as_ref().and_then(|b| b.first_person_weapon_node()).and_then(|n| at(n.0));
+        if let Some((weapon, parent)) = weapon.zip(parents.get(parts[ri].e).ok().and_then(|p| at(p.parent()))) {
+            let back = weapon.transform_vector3(RACK_FALLBACK.0).normalize_or_zero() * (RACK_FALLBACK.1 * upm / root_scale);
+            let rest = parts[ri].rest;
+            let pulled = Transform { translation: rest.translation + parent.inverse().transform_vector3(back), ..rest };
+            info!("VR: no clip pulls the rack part {}: it comes {:.0} cm back along the barrel", parts[ri].name, RACK_FALLBACK.1 * 100.0);
+            f.read.rack = Some((RACK_FALLBACK.0, RACK_FALLBACK.1, vec![(0.0, rest), (RACK_FALLBACK.1, pulled)]));
+        }
+    }
     let Some(mi) = f.magazine else {
         r.geometry = None;
         return;
@@ -489,11 +520,12 @@ pub fn weapon_parts(
             g.rack = Some((world_point(at.transform_point3(parts[ri].centre())), world_dir(from_weapon(*axis)), *travel));
         }
     }
-    if let (Some(li), Some((_, axis, angle))) = (f.lock, f.read.lock.as_ref()) {
-        if let Some(at) = at_root(li) {
+    if let (Some(li), Some(lock)) = (f.lock, f.read.lock) {
+        let parent = parents.get(parts[li].e).ok().and_then(|p| under_root(p.parent(), rig.root, &parents, &transforms, &rest_of));
+        if let Some(at) = parent.map(|pa| pa * lock.shut.compute_affine()) {
             let pivot = Vec3::from(at.translation);
             let mid = at.transform_point3(parts[li].centre());
-            g.lock = Some((world_point(pivot), world_dir(from_weapon(*axis)), to_bevy * Vec3::from(root.transform_vector3(mid - pivot)), *angle));
+            g.lock = Some((world_point(pivot), world_dir(from_weapon(lock.axis)), to_bevy * Vec3::from(root.transform_vector3(mid - pivot)), lock.angle));
         }
     }
     // The barrel, from the breech to the muzzle.
@@ -532,7 +564,18 @@ pub fn weapon_parts(
             f.parts[i].written = Some(t);
         }
     };
-    let parent_at = |i: usize| parents.get(parts[i].e).ok().and_then(|p| under_root(p.parent(), rig.root, &parents, &transforms, &rest_of));
+    let dt = time.delta_secs();
+    // The action swings open and shut over 0.15 s, eased (Reborn's `openAction`).
+    f.action_swing = if m.action_open() { (f.action_swing + dt / ACTION_SWING).min(1.0) } else { (f.action_swing - dt / ACTION_SWING).max(0.0) };
+    let opened = f.read.hinge_open.map(|(hi, open)| {
+        let s = f.action_swing;
+        let u = s * s * (3.0 - 2.0 * s);
+        let rest = parts[hi].rest;
+        (hi, Transform { translation: rest.translation.lerp(open.translation, u), rotation: rest.rotation.slerp(open.rotation, u), scale: rest.scale })
+    });
+    // A part's parent as it is drawn: a speed loader hangs from the crane, which swings out.
+    let drawn_of = |e: Entity| opened.filter(|(hi, _)| parts[*hi].e == e).map(|(_, t)| t).or_else(|| rest_of(e));
+    let parent_at = |i: usize| parents.get(parts[i].e).ok().and_then(|p| under_root(p.parent(), rig.root, &parents, &transforms, &drawn_of));
     let mag_parent = parent_at(mi);
     let rack_parent = f.rack.and_then(parent_at);
     // The left hand on a part it holds, where the part is drawn (Reborn's `placeOtherHand`
@@ -542,7 +585,6 @@ pub fn weapon_parts(
     // A handful going in: the round leaves the fingers for the port.
     let loading = m.kind() == reload::ReloadKind::Rounds && m.rounds.state() == reload::RoundState::Loading;
     let state_now = m.magazine_state();
-    let dt = time.delta_secs();
     // Between the well and the hand the magazine blends from where it was drawn.
     let moving = matches!((f.mag_was, state_now), (MagazineState::Seating, MagazineState::InHand) | (MagazineState::InHand, MagazineState::Seating)) || (loading != f.loading_was && state_now == MagazineState::InHand);
     f.loading_was = loading;
@@ -634,6 +676,17 @@ pub fn weapon_parts(
     if let Ok(mut v) = vis.get_mut(parts[mi].e) {
         v.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
     }
+    // The game's clips show and hide its shapes: a speed loader but for the reload, a missile
+    // from the shot to the reload, which is not played here. In the hand it is seen whatever
+    // they say, and a launcher's round is where it was pushed in (Reborn's `placeMagazine`).
+    if let Some(b) = body.as_ref() {
+        let by_hand = m.kind() != reload::ReloadKind::None && (matches!(state_now, MagazineState::InHand | MagazineState::Seating) || (f.fired && state_now == MagazineState::InWeapon));
+        for (e, by_clips, with_part) in b.first_person_shapes_under(&parts[mi].name) {
+            if let Ok(mut v) = vis.get_mut(e) {
+                v.set_if_neq(if by_hand && with_part || by_clips { Visibility::Inherited } else { Visibility::Hidden });
+            }
+        }
+    }
     // The hand holding it takes the clip's fingers.
     let holding = matches!(state_now, MagazineState::InHand | MagazineState::Seating) && free.placed[0];
     r.hold_fingers = f.read.hold.as_ref().filter(|_| holding).map(|h| h.fingers.clone());
@@ -661,21 +714,17 @@ pub fn weapon_parts(
         super::free_hands::place_left_hand(b, &mut transforms, root, posed, Mat3::from_quat(turn), at);
         r.hold_fingers = Some(hold.fingers);
     }
-    if let (Some(li), Some((open, _, _))) = (f.lock, f.read.lock.clone()) {
-        let turn = m.lock.turn();
-        if turn > 0.0 || parts[li].written.is_some() {
-            let rest = parts[li].rest;
-            write(f, li, Transform { translation: rest.translation.lerp(open.translation, turn), rotation: rest.rotation.slerp(open.rotation, turn), scale: rest.scale }, &mut transforms);
+    if let (Some(li), Some(LockRead { shut, open, .. })) = (f.lock, f.read.lock) {
+        if m.kind() != reload::ReloadKind::None {
+            let turn = m.lock.turn();
+            write(f, li, Transform { translation: shut.translation.lerp(open.translation, turn), rotation: shut.rotation.slerp(open.rotation, turn), scale: shut.scale }, &mut transforms);
+        } else if parts[li].written.is_some() {
+            write(f, li, parts[li].rest, &mut transforms);
         }
     }
-    // The action swings open and shut over 0.15 s, eased (Reborn's `openAction`).
-    f.action_swing = if m.action_open() { (f.action_swing + dt / ACTION_SWING).min(1.0) } else { (f.action_swing - dt / ACTION_SWING).max(0.0) };
-    if let Some((hi, open)) = f.read.hinge_open {
+    if let Some((hi, t)) = opened {
         if f.action_swing > 0.0 || parts[hi].written.is_some() {
-            let s = f.action_swing;
-            let u = s * s * (3.0 - 2.0 * s);
-            let rest = parts[hi].rest;
-            write(f, hi, Transform { translation: rest.translation.lerp(open.translation, u), rotation: rest.rotation.slerp(open.rotation, u), scale: rest.scale }, &mut transforms);
+            write(f, hi, t, &mut transforms);
         }
     }
     // Sounds.
@@ -918,7 +967,6 @@ fn find_parts(f: &mut Found, root: Entity, nodes: &Query<(Option<&Name>, Option<
 
 /// Reads the reload clip (module notes).
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn read_clip(f: &mut Found, clip: &Clip, root: Entity, weapon: Option<Entity>, parents: &Query<&ChildOf>, transforms: &Query<&mut Transform>, looping: bool, hand: Option<(Entity, Vec<(String, Entity)>)>, name_of: &dyn Fn(Entity) -> Option<String>) {
     let mut read = Read::default();
     let length = clip.length();
@@ -937,7 +985,9 @@ fn read_clip(f: &mut Found, clip: &Clip, root: Entity, weapon: Option<Entity>, p
     let rest_pose = |e: Entity| under_root(e, root, parents, transforms, &rest_local);
     let samples_of = |i: usize, from_place: bool| -> Vec<Sample> {
         let p = &parts[i];
-        let place = if from_place { Some(Vec3::ZERO) } else { rest_pose(p.e).map(|a| a.transform_point3(p.centre())) };
+        // A magazine moves away from where the clip has it at its start, which is not always
+        // where the model has it (the grenade machinegun's).
+        let place = if from_place { Some(Vec3::ZERO) } else { pose(p.e, times[0]).map(|a| a.transform_point3(p.centre())) };
         times.iter().filter_map(|&t| Some(Sample { time: t, offset: (pose(p.e, t)?.transform_point3(p.centre()) - place?) * m_per_unit })).collect()
     };
     let keys = sound_keys(clip);
@@ -1070,7 +1120,10 @@ fn read_clip(f: &mut Found, clip: &Clip, root: Entity, weapon: Option<Entity>, p
     }
     let mut rack_times = None;
     if let Some(ri) = f.rack {
-        let s = samples_of(ri, false);
+        // By its node's own place, not its meshes' centre (Reborn's `readRack`): a lever that
+        // only turns (the lever-action shotgun's, open as its clip starts) has no way back.
+        let place = pose(parts[ri].e, times[0]).map(|a| a.translation);
+        let s: Vec<Sample> = times.iter().filter_map(|&t| Some(Sample { time: t, offset: Vec3::from(pose(parts[ri].e, t)?.translation - place?) * m_per_unit })).collect();
         if let Some(k) = reload::find_rack_motion(&s) {
             let own = tracks.iter().find(|(e, _, _)| *e == parts[ri].e);
             let mut most = 0.0f32;
@@ -1098,10 +1151,10 @@ fn read_clip(f: &mut Found, clip: &Clip, root: Entity, weapon: Option<Entity>, p
             }
         }
     }
-    let turn_of = |e: Entity, t: f32| -> Option<(f32, Transform)> {
+    // A part's own poses through the clip, one for each of `times`.
+    let local_poses = |e: Entity| -> Option<Vec<Transform>> {
         let (_, tr, rest) = tracks.iter().find(|(x, _, _)| *x == e)?;
-        let p = pose_at(tr, t, *rest);
-        Some((rest.rotation.angle_between(p.rotation), p))
+        Some(times.iter().map(|&t| pose_at(tr, t, *rest)).collect())
     };
     // The part that opens: a break action's stock, a revolver's gate, or the named parent of
     // its speed loader the clip turns most.
@@ -1117,18 +1170,19 @@ fn read_clip(f: &mut Found, clip: &Clip, root: Entity, weapon: Option<Entity>, p
             }
         }
     }
-    let mut best: Option<(usize, f32, Transform, usize)> = None;
+    let placed = mag_times.map_or(0.0, |t| t.1);
+    let mut best: Option<(usize, reload::Opening, Transform)> = None;
     for i in candidates {
-        for (j, &t) in times.iter().enumerate() {
-            if let Some((a, p)) = turn_of(parts[i].e, t) {
-                if best.is_none_or(|b| a > b.1) {
-                    best = Some((i, a, p, j));
-                }
+        let Some(poses) = local_poses(parts[i].e) else { continue };
+        let turns: Vec<Quat> = poses.iter().map(|p| p.rotation).collect();
+        if let Some(o) = reload::find_opening(&times, &turns, parts[i].rest.rotation, placed) {
+            if best.is_none_or(|b| o.widest > b.1.widest) {
+                best = Some((i, o, poses[o.open]));
             }
         }
     }
     let mut hinge_times = None;
-    if let Some((i, a, p, j)) = best.filter(|b| b.1 >= MIN_HINGE) {
+    if let Some((i, opening, p)) = best {
         read.hinge_open = Some((i, p));
         if f.swing && f.hinge.is_none() {
             f.hinge = Some(i);
@@ -1141,37 +1195,26 @@ fn read_clip(f: &mut Found, clip: &Clip, root: Entity, weapon: Option<Entity>, p
             let z = |m: Affine3A| (to_weapon * m).translation.z;
             let side = mag.zip(mag_times).and_then(|(e, (_, placed))| Some(z(pose(e, placed)?) - z(rest_pose(e)?))).filter(|s| s.abs() >= 0.1);
             let own = || {
-                let (axis, _) = (p.rotation * parts[i].rest.rotation.inverse()).to_axis_angle();
+                let (axis, _) = reload::short_turn(parts[i].rest.rotation, p.rotation);
                 let parent = parents.get(parts[i].e).ok().and_then(|x| rest_pose(x.parent()))?;
                 Some(way(Vec3::from(parent.transform_vector3(axis))).x).filter(|x| x.abs() > 0.1)
             };
             read.flick = side.or_else(own).map(f32::signum);
         }
-        let e = parts[i].e;
-        let first = (0..=j).find(|&k| turn_of(e, times[k]).is_some_and(|x| x.0 >= 0.1 * a)).unwrap_or(j);
-        let last = (j..times.len()).rev().find(|&k| turn_of(e, times[k]).is_some_and(|x| x.0 >= 0.1 * a));
-        hinge_times = Some((times[first], last.map(|k| times[(k + 1).min(times.len() - 1)])));
+        hinge_times = Some((opening.from, opening.to));
     }
     let mut lock_times = None;
     if let Some(li) = f.lock {
         let e = parts[li].e;
-        let mut most: Option<(f32, Transform, usize)> = None;
-        for (j, &t) in times.iter().enumerate() {
-            if let Some((a, p)) = turn_of(e, t) {
-                if most.is_none_or(|m| a > m.0) {
-                    most = Some((a, p, j));
-                }
-            }
-        }
-        if let Some((a, p, j)) = most.filter(|m| m.0 > 0.05) {
-            let rest = parts[li].rest.rotation;
-            let (axis_local, angle) = (rest.inverse() * p.rotation).to_axis_angle();
+        let poses = local_poses(e).unwrap_or_default();
+        let turns: Vec<Quat> = poses.iter().map(|p| p.rotation).collect();
+        if let Some((o, &shut)) = poses.first().and_then(|shut| Some((reload::find_opening(&times, &turns, shut.rotation, placed)?, shut))) {
+            let open = poses[o.open];
+            let (axis, angle) = reload::short_turn(shut.rotation, open.rotation);
             let parent = parents.get(e).ok().and_then(|x| rest_pose(x.parent()));
-            let axis = parent.map_or(rest * axis_local, |pa| Vec3::from(pa.transform_vector3(rest * axis_local))).normalize_or_zero();
-            read.lock = Some((p, way(axis), angle));
-            let first = (0..=j).find(|&k| turn_of(e, times[k]).is_some_and(|x| x.0 >= 0.5 * a)).unwrap_or(j);
-            let last = (j..times.len()).rev().find(|&k| turn_of(e, times[k]).is_some_and(|x| x.0 >= 0.5 * a)).unwrap_or(j);
-            lock_times = Some((times[first], times[last]));
+            let axis = parent.map_or(axis, |pa| Vec3::from(pa.transform_vector3(axis))).normalize_or_zero();
+            read.lock = Some(LockRead { shut, open, axis: way(axis), angle });
+            lock_times = Some((o.from, o.to));
         }
     }
     // The sounds, each taken once.
@@ -1202,7 +1245,9 @@ fn read_clip(f: &mut Found, clip: &Clip, root: Entity, weapon: Option<Entity>, p
     if let Some((from, to)) = lock_times {
         let o = reload::sound_during(&others, from, from, SOUND_WINDOW, None);
         give(&mut read, &mut taken, CueKey::LockOpen, o);
-        give(&mut read, &mut taken, CueKey::LockClose, reload::sound_during(&others, to, to, SOUND_WINDOW, o));
+        if let Some(to) = to {
+            give(&mut read, &mut taken, CueKey::LockClose, reload::sound_during(&others, to, to, SOUND_WINDOW, o));
+        }
     }
     if let Some(l) = read.round_loop {
         read.loop_sounds = keys.iter().filter(|(t, _)| *t < l.length).cloned().collect();

@@ -129,6 +129,8 @@ const TAG_AIM: u32 = 40; // + 0 level, + 1 up, + 2 down
 const TAG_GRIP: u32 = 45;
 /// The weapon type's idle clip, its weapon-part tracks only ([`ClipKey::WeaponParts`]).
 const TAG_WEAPON_PARTS: u32 = 46;
+/// The right fingers as the draw clip leaves them ([`ClipKey::DrawnFingers`]).
+const TAG_DRAWN_FINGERS: u32 = 47;
 const TAG_HOLSTER: u32 = 50;
 const TAG_EQUIP: u32 = 60;
 const TAG_ATTACK: u32 = 70; // + 0 level, + 1 up, + 2 down
@@ -664,6 +666,9 @@ enum ClipKey {
     /// The weapon type's idle (`1hmidle.kf`, `sneak1hmidle.kf`) with only its tracks on
     /// weapon parts (`##…` nodes): the Ripper's running chain (#5805).
     WeaponParts(Stance, &'static str),
+    /// The right hand's fingers as the draw clip leaves them, where the aim clip has none
+    /// ([`drawn_fingers_clip`]).
+    DrawnFingers(Stance, &'static str),
 }
 
 impl ClipKey {
@@ -699,6 +704,7 @@ impl ClipKey {
                 let own = (s == Stance::Sneak).then(|| format!("sneak{p}idle.kf"));
                 own.into_iter().chain([format!("{p}idle.kf")]).collect()
             }
+            ClipKey::DrawnFingers(s, p) => equip_clips(s, p, true),
             ClipKey::PipBoyCheck => vec![crate::pipboy_check::GLANCE_CLIP.to_string()],
             ClipKey::PipBoy(female) => {
                 let own = if female { vec!["locomotion\\female\\pipboyfemale.kf".to_string()] } else { Vec::new() };
@@ -717,11 +723,31 @@ fn other_side(d: Dir) -> Dir {
     }
 }
 
+/// The end pose of the draw clip's right fingers that the aim clip does not key, over the
+/// arms-down idle, as strong as the aim clip; `None` when it keys them all, as every weapon
+/// type's but the launchers' does [observed: `_1stperson\2hlaim.kf` has the left hand's twelve
+/// finger tracks and none of the right's; `2hlequip.kf` and the body's `2hlaim.kf` have both;
+/// hypothesis: in the game, as for the `Weapon` node, the last clip's pose stays]. The idle's
+/// open hand showed there: out of view on the flat screen, before the eyes in a headset.
+fn drawn_fingers_clip(draw: &Clip, aim: &Clip) -> Option<Clip> {
+    let finger = |n: &str| ["bip01 r finger", "bip01 r thumb"].iter().any(|p| n.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p)));
+    let mut c = only_tracks(draw, |n| finger(n) && !aim.tracks.iter().any(|(a, _)| a.eq_ignore_ascii_case(n)))?;
+    c.priorities.fill(aim.priorities.iter().copied().max().unwrap_or_default());
+    c.start = (c.stop - 0.001).max(c.start);
+    Some(c)
+}
+
 /// `clip` with only its transform tracks on weapon parts (nodes named `##…`), nothing
 /// else; `None` when it has none.
 fn weapon_parts_clip(clip: &Clip) -> Option<Clip> {
+    only_tracks(clip, |n| n.starts_with("##"))
+}
+
+/// `clip` with only its transform tracks on the nodes `kept`, nothing else; `None` when it has
+/// none.
+fn only_tracks(clip: &Clip, kept: impl Fn(&str) -> bool) -> Option<Clip> {
     let mut c = clip.clone();
-    let keep: Vec<bool> = c.tracks.iter().map(|(n, _)| n.starts_with("##")).collect();
+    let keep: Vec<bool> = c.tracks.iter().map(|(n, _)| kept(n)).collect();
     if !keep.contains(&true) {
         return None;
     }
@@ -1010,6 +1036,18 @@ fn held_model_root(view: View, root: Affine3A) -> Transform {
 enum View {
     Third,
     First,
+}
+
+impl WeaponPart {
+    /// Whether it hangs under the model's node `name`, or is it.
+    fn under(&self, name: &str) -> bool {
+        self.tags.iter().any(|(t, _)| t == name)
+    }
+
+    /// Whether the clips show it, `but` for what they say of that node.
+    fn shown_by_clips(&self, but: Option<&str>) -> bool {
+        !self.never && self.tags.iter().all(|(t, on)| *on || but == Some(t))
+    }
 }
 
 /// One shape of the weapon model.
@@ -1754,6 +1792,12 @@ impl Rig {
                 debug!("player rig: {path} moves {} weapon parts while the weapon is in hand", clip.tracks.len());
                 return Some(Arc::new(ClipInfo::new(path, Arc::new(clip), None)));
             }
+            if let ClipKey::DrawnFingers(stance, prefix) = key {
+                let aim = self.clip(ctx, ClipKey::Aim(stance, prefix, Aim::Level, false))?;
+                let clip = drawn_fingers_clip(ctx.clip(&path)?.as_ref(), &aim.clip)?;
+                info!("player {:?} rig: {} keys no right fingers ({}): they stay as {path} leaves them", self.view, aim.path, clip.tracks.len());
+                return Some(Arc::new(ClipInfo::new(path, Arc::new(clip), None)));
+            }
             let norm = fnv_vfs::normalize(&path);
             if let Some(cached) = self.clip_info_by_path.get(&norm) {
                 return cached.clone();
@@ -2234,6 +2278,13 @@ impl PlayerBody {
     pub fn first_person_weapon_node(&self) -> Option<(Entity, Transform)> {
         let rig = self.body.as_ref()?.first.as_ref()?;
         Some((*rig.animator.nodes.get(rig.weapon_node?)?, rig.weapon_root))
+    }
+
+    /// VR's hands (vr/magazine.rs): the first-person weapon's shapes under its node `name`,
+    /// each with whether the clips show it now, and whether they would if they showed `name`.
+    pub fn first_person_shapes_under(&self, name: &str) -> Vec<(Entity, bool, bool)> {
+        let Some(rig) = self.body.as_ref().and_then(|b| b.first.as_ref()) else { return Vec::new() };
+        rig.weapon_parts.iter().filter(|p| p.under(name)).map(|p| (p.entity, p.shown_by_clips(None), p.shown_by_clips(Some(name)))).collect()
     }
 
     /// VR's hands (vr/magazine.rs): the weapon's reload clip and, for one loaded round by
@@ -4441,6 +4492,9 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
                 if let Some(c) = rig.clip(ctx, ClipKey::Aim(f.stance, f.prefix, aim, sights_clips)) {
                     want.push((c, TAG_AIM + i as u32, w, Mode::Loop));
                 }
+            }
+            if let Some(c) = (rig.view == View::First).then(|| rig.clip(ctx, ClipKey::DrawnFingers(f.stance, f.prefix))).flatten() {
+                want.push((c, TAG_DRAWN_FINGERS, 1.0, Mode::Loop));
             }
             // The weapon type's idle, its weapon-part tracks only, going round under the
             // rest: the Ripper's chain runs while it is in hand [observed: `1hmidle.kf`
@@ -7031,7 +7085,7 @@ fn drive_body(
                     *on = v;
                 }
             }
-            let shown = !p.never && p.tags.iter().all(|(_, on)| *on);
+            let shown = p.shown_by_clips(None);
             if p.shown != Some(shown) {
                 if let Ok(mut v) = visibility.get_mut(p.entity) {
                     *v = if shown { Visibility::Inherited } else { Visibility::Hidden };
@@ -7832,6 +7886,53 @@ mod tests {
         // No Hit key (or one outside the clip): the original's share of the clip.
         assert!((pipboy_time_in(0.0, stop, None, HOLD_SECONDS) - stop * HOLD_SECONDS / CLIP_SECONDS).abs() < 1e-6);
         assert!((pipboy_time_in(0.0, stop, Some(5.0), HOLD_SECONDS) - stop * HOLD_SECONDS / CLIP_SECONDS).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_part_the_clips_hide_can_be_shown_in_the_hand() {
+        let part = |tags: &[(&str, bool)], never| WeaponPart { entity: Entity::PLACEHOLDER, tags: tags.iter().map(|(t, on)| (t.to_string(), *on)).collect(), on_bone: false, never, shown: None };
+        // A speed loader, which only the reload clip shows.
+        let loader = part(&[("##SpeedLoader", false), ("##SpeedLoader:0", true)], false);
+        assert!(loader.under("##SpeedLoader") && !loader.under("##swmCrane"));
+        assert!(!loader.shown_by_clips(None) && loader.shown_by_clips(Some("##SpeedLoader")));
+        // What hides it besides stays hidden.
+        assert!(!part(&[("##SpeedLoader", false), ("##Gun", false)], false).shown_by_clips(Some("##SpeedLoader")));
+        assert!(!part(&[("##SpeedLoader", false)], true).shown_by_clips(Some("##SpeedLoader")));
+    }
+
+    #[test]
+    fn the_right_fingers_an_aim_clip_leaves_out_stay_as_drawn() {
+        use fnv_nif::anim::{Channel, TransformTrack};
+        let clip = |names: &[&str], priority: i32| Clip {
+            name: "Aim".into(),
+            start: 0.0,
+            stop: 1.0,
+            frequency: 1.0,
+            cycle_type: 0,
+            tracks: names
+                .iter()
+                .map(|n| ((*n).into(), Arc::new(TransformTrack { translation: Channel::Static(None), rotation: Channel::Static(None), euler: None, scale: Channel::Static(None), per_cycle: None })))
+                .collect(),
+            priorities: vec![priority; names.len()],
+            skipped: 0,
+            accum_root: None,
+            text_keys: vec![(0.0, "start".into())],
+            visibility: Vec::new(),
+            emitters: Vec::new(),
+            materials: Vec::new(),
+            lights: Vec::new(),
+            free: Vec::new(),
+            free_visibility: Vec::new(),
+        };
+        let draw = clip(&["Bip01 R Hand", "Bip01 R Finger0", "Bip01 R Finger11", "Bip01 L Finger0", "Weapon"], 40);
+        // The launchers' aim clip: the left fingers only.
+        let c = drawn_fingers_clip(&draw, &clip(&["Bip01 R Hand", "Bip01 L Finger0"], 30)).unwrap();
+        assert_eq!(c.tracks.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Bip01 R Finger0", "Bip01 R Finger11"]);
+        assert_eq!(c.priorities, [30, 30], "as strong as the aim clip, under the draw, shots and reloads");
+        assert!(c.start > 0.99 && c.start < c.stop, "the draw clip's end pose");
+        assert!(c.text_keys.is_empty(), "no sound or event of the draw again");
+        // Every other weapon type's aim clip has them all.
+        assert!(drawn_fingers_clip(&draw, &clip(&["bip01 r finger0", "Bip01 R Finger11"], 30)).is_none());
     }
 
     #[test]

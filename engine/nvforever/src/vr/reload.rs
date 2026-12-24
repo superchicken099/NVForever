@@ -881,6 +881,59 @@ pub fn find_magazine_timing(s: &[Sample]) -> Option<MagazineTiming> {
     Some(MagazineTiming { out: s[first].time, r#in: s[last + 1].time, grip: s[grip].time, axis })
 }
 
+/// The turn that brings `from` to `to` the short way round: its unit axis and its angle, at most
+/// half a turn. (A quaternion and its negative are the same turn; read as it stands, one of the
+/// two gives the long way round about the other axis.)
+pub fn short_turn(from: Quat, to: Quat) -> (Vec3, f32) {
+    let turn = to * from.inverse();
+    (if turn.w < 0.0 { -turn } else { turn }).to_axis_angle()
+}
+
+/// How a reload clip opens a part: an action, a crane, a gate, the lock over a magazine
+/// ([`find_opening`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Opening {
+    /// The sample it stands open in, and how far it is turned then (radians).
+    pub open: usize,
+    pub angle: f32,
+    /// How far it turns at most.
+    pub widest: f32,
+    /// When it starts to turn, and when it is closed again (none: it stays open).
+    pub from: f32,
+    pub to: Option<f32>,
+}
+
+/// Reborn's `readHinge`: how the part turned by `turns` at `times` opens, away from `closed`.
+/// Open is how it stands when the magazine or the shells are in their place (`placed`), or as
+/// far as it goes if it is not open then.
+pub fn find_opening(times: &[f32], turns: &[Quat], closed: Quat, placed: f32) -> Option<Opening> {
+    /// The least it turns (10 degrees), and the share of its turn past which it has moved.
+    const LEAST: f32 = 0.1745;
+    const MOVED: f32 = 0.1;
+    let angles: Vec<f32> = turns.iter().map(|&t| short_turn(closed, t).1).collect();
+    let widest = angles.iter().copied().fold(0.0, f32::max);
+    if widest < LEAST {
+        return None;
+    }
+    let (mut widest_at, mut placed_at, mut from, mut to) = (0, 0, None, None);
+    for (i, (&angle, &time)) in angles.iter().zip(times).enumerate() {
+        if from.is_none() && angle > MOVED * widest {
+            from = Some(time);
+        }
+        if angle > angles[widest_at] {
+            widest_at = i;
+        }
+        if time <= placed {
+            placed_at = i;
+        }
+        if to.is_none() && time > placed && from.is_some() && angle <= MOVED * widest {
+            to = Some(time);
+        }
+    }
+    let open = if angles[placed_at] >= 0.5 * widest { placed_at } else { widest_at };
+    Some(Opening { open, angle: angles[open], widest, from: from?, to })
+}
+
 /// Reborn's `vrFindRoundTiming`: where a round comes to rest (within 3 mm for 0.1 s) after
 /// being 3 cm away; the way it came from. Returns the timing and the sample of its place.
 pub fn find_round_timing(s: &[Sample]) -> Option<(MagazineTiming, usize)> {
@@ -1097,6 +1150,26 @@ pub enum WeaponButton {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_opens_the_short_way_round_from_where_it_is_shut() {
+        // The grenade machinegun's lock: shut at the clip's start, 145 degrees open while the
+        // box is changed, some of the poses written as their negatives.
+        let full = 145f32.to_radians();
+        let times: Vec<f32> = (0..=40).map(|i| i as f32 * 0.1).collect();
+        let share = |t: f32| if t < 1.0 { 0.0 } else if t < 1.5 { (t - 1.0) * 2.0 } else if t < 3.0 { 1.0 } else { (1.0 - (t - 3.0) * 2.0).max(0.0) };
+        let shut = Quat::from_rotation_x(2.0);
+        let turns: Vec<Quat> = times.iter().enumerate().map(|(i, &t)| (Quat::from_axis_angle(Vec3::NEG_Y, full * share(t)) * shut) * if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let o = find_opening(&times, &turns, shut, 2.5).unwrap();
+        assert!((o.angle - full).abs() < 1e-3 && (o.widest - full).abs() < 1e-3, "{o:?}");
+        assert!((1.0..1.2).contains(&o.from) && o.to.is_some_and(|t| (3.4..3.6).contains(&t)), "{o:?}");
+        let (axis, angle) = short_turn(shut, -turns[o.open]);
+        assert!((axis - Vec3::NEG_Y).length() < 1e-3 && (angle - full).abs() < 1e-3, "{axis} {angle}");
+        // Nearly shut again when the box is in its place: open is as far as it goes.
+        assert!((find_opening(&times, &turns, shut, 3.9).unwrap().angle - full).abs() < 1e-3);
+        // Hardly moved: it does not open.
+        assert_eq!(find_opening(&times, &vec![Quat::from_rotation_y(0.1); times.len()], Quat::IDENTITY, 2.0), None);
+    }
 
     #[test]
     fn a_speed_loader_is_home_where_the_model_has_it_not_where_the_hand_holds_it_still() {
