@@ -69,3 +69,12 @@ fn catmull_rom(t: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> {
     }
     return vec4<f32>(c, 1.0);
 }
+
+// Test aid NVF_VR_TEST_FOVEA_SHOT: a part as it is, into an image of its own size.
+@fragment fn whole_part(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureLoad(whole, vec2<i32>(at.xy), 0).rgb, 1.0);
+}
+
+@fragment fn inset_part(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureLoad(inset, vec2<i32>(at.xy), 0).rgb, 1.0);
+}

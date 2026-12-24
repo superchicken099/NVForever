@@ -2,9 +2,9 @@
 
 A plan, built in phases [design, owner 2026-12-23: "a plan to add actual foveated rendering (not
 foveated VRS) … a better overall visual experience at the same GPU load"]. Phase 0 (the
-measuring) and phase 1 (a fixed middle, without an upscaler) are done: the VR tab's Foveated
-rendering, off by default. What phase 1 is and what it costs: "Phase 1, as built". The rest of
-this note is the plan.
+measuring), phase 1 (a fixed middle, without an upscaler) and phase 3 (FSR and DLSS in it) are
+done: the VR tab's Foveated rendering, off by default. What they are and what they cost: "Phase
+1, as built" and "Phase 3, as built". The rest of this note is the plan.
 
 **The idea.** Each eye is drawn twice: the whole field of view at a low pixel density, and a
 small part of it, where the player looks, at a high one. The two are shown as one picture. The
@@ -140,9 +140,9 @@ cases that ought to be equal came out 0.35 ms apart: smaller differences say not
 - `VrEye` stays the whole eye's camera and `VrInset` is a component of its own: the hidden
   area, the Pip-Boy's readiness and the preview look for whole eyes only. (The plan had one
   `VrView` list for both.)
-- An upscaler the player has chosen is set aside while the mode is on and comes back after it.
-  The eyes take the temporal filter in its place; without an upscaler they keep the player's
-  own anti-aliasing.
+- An upscaler the player has chosen was set aside while the mode was on; since phase 3 only
+  those that cannot run last are (SGSR 2, Bilinear, MetalFX). The eyes take the temporal filter
+  in its place; without an upscaler they keep the player's own anti-aliasing.
 - Two faults of the eyes' found on the way and put right for every VR run: the temporal
   filter followed the monitor's camera only (its pose, its field of view), so in a headset it
   looked for the last frame in the wrong place; and a graphics choice switched off in the
@@ -193,13 +193,101 @@ null headset does not hold frames back, so refreshes really missed cannot be cou
 less than the edge: the blur's radius is a part of the picture's height (`imagespace_blur.wesl`),
 and the middle's picture is shorter. That is phase 2's, with the other passes in its table.
 
+## Phase 3, as built
+
+FSR and DLSS upscale all four pictures, each by itself and last, as they do a whole eye
+(`LateUpscale`), each with a history and, for DLSS, a viewport of its own (0 to 3, the most
+`dlss/win.rs` makes). The join reads what they put out.
+
+- The two parts take other modes than the player's (`fovea.rs` `split`), chosen so that both
+  together cost about what the player's mode costs over the whole eye:
+
+| The player's mode | Edges (half the eye image's side) | Middle | Its half angle |
+|---|---|---|---|
+| Ultra Performance | Performance | Performance | 25° |
+| Performance | Performance | Quality | 30° |
+| Balanced | Performance | Native AA | 25° |
+| Quality | Performance | Native AA | 30° |
+| Native AA | Quality | Native AA | 30° |
+
+- `OptimalSizes` (dlss/sizing.rs) kept the answer for one size only. It keeps four now, or the
+  views would have driven out each other's.
+- The upscalers were told the angle of the whole frustum for a camera that draws a part of it.
+  They get the part's own now (`prep.rs` `seen_fov`). It matters to FSR, which tells newly
+  uncovered ground by it, and to a real headset's lopsided eyes without foveation as well.
+
+**Is the middle sharper at the same GPU time?** Yes, which is the plan's question. Fine detail
+(what a blur of 1.5 pixels takes away) in the middle of the left eye, correlated with a
+reference drawn at four times the pixels; 100 % is the reference itself, the mean of four frames.
+The measure was tried first on a made-up picture: drawn at half the size it gives 58 %, at a
+third 33 % [observed: rig 2026-12-24, 3024² an eye, null headset, head still]:
+
+| Middle of the eye | Freeside, south gate | The doctor's house |
+|---|---|---|
+| DLSS Ultra Performance | 41 % | 49 % |
+| **the same, foveated** | **57 %** | **70 %** |
+| DLSS Performance | 57 % | 70 % |
+| **the same, foveated** | **67 %** | **82 %** |
+| DLSS Quality | 65 % | 81 % |
+| **the same, foveated** (Native AA in the middle) | **75 %** | **91 %** |
+| native, temporal filter | 82 % | 96 % |
+
+(In Freeside dust and people move, so frames of the reference agree among themselves to 68 %
+only; the order of the rows is what counts there.)
+
+What it costs, optimized build, medians of 6 s, two runs, the second in the opposite order
+[observed: rig 2026-12-24, RTX 4070 SUPER]. "Late" is the share of frames longer than 11.1 ms:
+
+| | Goodsprings | Freeside | The Strip, night | Frame time | Late |
+|---|---|---|---|---|---|
+| DLSS Ultra Performance | 6.6, 6.7 ms | 6.2, 6.1 ms | 6.0, 6.0 ms | 8.1 to 8.8 ms | 0 to 1 % |
+| the same, foveated | 7.2, 7.2 ms | 5.9, 6.2 ms | 6.3, 6.0 ms | 8.8 to 9.6 ms | 0 to 4 % |
+| DLSS Performance | 7.8, 7.8 ms | 7.4, 7.5 ms | 7.1, 7.1 ms | 8.7 to 9.3 ms | 0 to 5 % |
+| the same, foveated | 8.2, 8.3 ms | 7.6, 7.4 ms | 7.5, 7.6 ms | 9.1 to 10.0 ms | 1 to 8 % |
+
+In Freeside, one run each: Balanced 8.4 ms, foveated 8.0; Quality 9.6 ms, foveated 9.6, both late
+in 58 to 67 % of the frames.
+
+- The GPU pays from 0.3 ms less to 0.6 ms more than for the player's mode. It is still less than
+  the mode costs whose middle it has: Ultra Performance's against Performance in all three
+  places, Performance's against Quality in Freeside, the only place Quality was run.
+- **The edges pay for it.** Beyond 32° from the middle, correlated with the native picture: 39 %
+  in Freeside and 55 % in the house, against 50 % and 68 % for Ultra Performance over the whole
+  eye and 60 % and 82 % for Performance. Whether that shows through the lenses only a headset
+  can tell.
+- **The processor pays too:** frames are up to 1.2 ms longer, most on the Strip. With this
+  processor that is now the nearer limit at 90 Hz, and phase 4's work.
+
+**The seam.** Measured as in phase 1, on blocks that lie at the seam, in pixels of the eye's
+image. The edge's picture is upscaled from a quarter of the eye image's side here, so one pixel
+drawn there is four of these:
+
+| | Median | 9 of 10 under | Worst |
+|---|---|---|---|
+| DLSS, Goodsprings, still | 0.13 | 0.34 | 0.97 |
+| DLSS, the head turning up to 40° a second | 0.08 | 0.30 | 0.64 |
+| DLSS, the doctor's house, turning | 0.07 | 0.40 | 2.29 |
+| FSR, Goodsprings, still | 0.18 | 0.46 | 1.41 |
+| FSR, turning | 0.22 | 0.55 | 1.20 |
+| FSR, the doctor's house, turning | 0.25 | 0.73 | 1.55 |
+
+The worst blocks are single ones that lie apart from their neighbours. A picture that trailed the
+other by one frame would lie about 15 pixels off at that speed, and the median shift was under
+0.06 with DLSS and 0.15 with FSR. In Goodsprings the brightness of the two parts differs by 1.6 to 1.7 % still
+and 1.7 to 1.9 % turning (FSR 2.0 to 2.2 and 2.1 to 2.4), and no trail is to be seen in the
+pictures. FSR shows stairs on slanted edges outside the middle while the head turns; DLSS does
+not.
+
+Also looked at: every change between foveated, plain, DLSS, FSR, SGSR 2 and another mode from
+the pause menu, the main menu, the Pip-Boy on the wrist and a round lens mask.
+
 ## Design
 
 ### The views
 
-- `VrEye(i)` stays the whole-view camera, `VrInset(i)` is the middle's. For the upscalers (phase
-  3) what counts to two today must take four: `LateImages`, `LATE_RENDER_SIZES`
-  (upscaler/prep.rs), `DlssViewport` (0 to 3).
+- `VrEye(i)` stays the whole-view camera, `VrInset(i)` is the middle's. For the upscalers what
+  counted to two counts to four: the images the eyes draw into (`EyeImages`),
+  `LATE_RENDER_SIZES` (upscaler/prep.rs), `DlssViewport` (0 to 3).
 - An inset has **the eye's own pose**. Only its rectangle in the eye's tangent space differs. A
   pose of its own would shift near things against the edge picture.
 - The rectangle is a `SubCameraView` of the same full frustum the eye uses (`eye_frustum`), so
@@ -295,7 +383,7 @@ Each ends in something to look at and a rule for stopping.
 | 0 | **Done 2026-12-24, not stopped.** Spikes, thrown away: (a) two projection layers with a test pattern (dropped, see "Joining the pictures"); (b) the cost of two more views; (c) the sub-view frustum | (b) and (c) in ms in this note | two more views cost more CPU than the headset's rate leaves in the crowded places and (c) does not cure it: take the density mask instead |
 | 1 | **Done 2026-12-24** ("Phase 1, as built"). Fixed inset, no upscaler, temporal filter, joined | a debug tint shows the parts line up to under a pixel at the seam, near and far, both eyes | |
 | 2 | One look: the table above, a line at a time | with both parts at the same density, the joined picture and the plain one differ by no more than two plain runs do, in six scenes (day, night, interior with lamps, water, foliage, scope) | bloom or fog cannot be shared without redoing them |
-| 3 | Upscalers a view | FSR and DLSS in all four views, no ghosting at the seam in a turning view | at equal GPU time it is no sharper in the middle than DLSS on the whole eye: the plan ends here |
+| 3 | **Done 2026-12-24, not stopped** ("Phase 3, as built"). Upscalers a view | FSR and DLSS in all four views, no ghosting at the seam in a turning view | at equal GPU time it is no sharper in the middle than DLSS on the whole eye: the plan ends here |
 | 4 | Cost (its CPU half may come right after phase 1, since phase 0 found the reserve narrow): cull the inset from the whole view's list, share light clusters, leave out of the whole view what lies wholly in the inset | two more views cost under 0.8 ms GPU (1.5 now) and under 0.5 ms on the main and 1 ms on the render thread on the Strip at night (0.7 to 1.3 and 1.9 to 2.3 now) | |
 | 5 | Eye tracking | inset follows the gaze in the headset; blink and lost gaze handled | the gaze arrives too late to hide the seam: fixed only |
 | 6 | Settings, balance, defaults | see "How it is judged" | |

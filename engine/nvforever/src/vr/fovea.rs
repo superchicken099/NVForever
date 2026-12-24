@@ -1,4 +1,4 @@
-//! Foveated rendering (docs/design/vr-foveated-rendering.md, phase 1): each eye is drawn
+//! Foveated rendering (docs/design/vr-foveated-rendering.md, phases 1 and 3): each eye is drawn
 //! twice, the whole field of view into a small image and its middle, where the lens is sharp
 //! and the eye mostly looks, into one of full density. The two are laid together as the eye's
 //! picture ([`join`], `fovea_join.wgsl`), which goes to the runtime as the eye's image always
@@ -9,12 +9,14 @@
 //! it), so a direction falls on the same point of the joined picture in both, near or far.
 //! stereo.rs `sync_eyes` keeps it as it keeps the eyes; it is there only while the mode is on.
 //!
-//! Without an upscaler so far (phase 3): while the player has one chosen, the eyes are
-//! smoothed by the game's temporal filter in its place (`sync_eyes`, taa.rs).
+//! With FSR or DLSS each of the four pictures is upscaled by itself, last, as a whole eye is
+//! (upscaler/prep.rs `LateUpscale`), with a history of its own; the two parts take different
+//! quality modes ([`split`]). The other upscalers are set aside while the mode is on, and the
+//! game's temporal filter smooths the eyes in their place (stereo.rs `stand_in_filter`).
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::primitives::Frustum;
-use bevy::camera::{ImageRenderTarget, ManualTextureViewHandle, RenderTarget, SubCameraView};
+use bevy::camera::{ManualTextureViewHandle, SubCameraView};
 use bevy::prelude::*;
 use bevy::render::extract_component::ExtractComponent;
 use bevy::render::gpu_readback::{ReadbackComplete, ReadbackOnce};
@@ -26,6 +28,8 @@ use openxr as xr;
 use wgpu::util::DeviceExt;
 
 use super::VrState;
+use crate::upscaler::prep::{LateUpscale, PreparedUpscale};
+use crate::upscaler::UpscaleQuality;
 
 /// The camera that draws the sharp middle of eye 0 (left) or 1 (right).
 #[derive(Component)]
@@ -53,18 +57,46 @@ impl Default for Shape {
     }
 }
 
-/// The shape in use: test aid `NVF_VR_TEST_FOVEA=<edge>,<centre>,<half angle>` in its place.
-fn shape() -> Shape {
-    static SHAPE: std::sync::OnceLock<Shape> = std::sync::OnceLock::new();
-    *SHAPE.get_or_init(|| {
-        let own = Shape::default();
-        let Ok(v) = std::env::var("NVF_VR_TEST_FOVEA") else { return own };
-        let v: Vec<f32> = v.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-        let [edge, centre, half] = v[..] else { return own };
-        let s = Shape { edge: edge.clamp(0.1, 1.0), centre: centre.clamp(0.1, 2.0), half: half.clamp(5.0, 60.0).to_radians(), ..own };
-        info!("test aid NVF_VR_TEST_FOVEA: {s:?}");
-        s
+/// How an eye is divided with FSR or DLSS, for the mode the player chose, and the modes of the
+/// whole picture and of the middle: the densities are of the pictures the upscaler puts out.
+/// [design: each costs the graphics card about what the player's mode costs over the whole eye,
+/// and draws the middle from more pixels; docs/design/vr-foveated-rendering.md "Phase 3, as
+/// built" has the measurements.]
+pub fn split(chosen: UpscaleQuality) -> (Shape, [UpscaleQuality; 2]) {
+    use UpscaleQuality::*;
+    let (half, modes) = match chosen {
+        NativeAa => (30f32, [Quality, NativeAa]),
+        Quality => (30.0, [Performance, NativeAa]),
+        Balanced => (25.0, [Performance, NativeAa]),
+        Performance => (30.0, [Performance, Quality]),
+        UltraPerformance => (25.0, [Performance, Performance]),
+    };
+    (Shape { edge: 0.5, half: half.to_radians(), ..default() }, modes)
+}
+
+/// Test aid `NVF_VR_TEST_FOVEA=<edge>,<centre>,<half angle>[,<edge mode>,<middle mode>]`:
+/// another division, and with the modes (0 Native AA to 4 Ultra Performance) other ones.
+fn asked() -> Option<(Shape, Option<[UpscaleQuality; 2]>)> {
+    static ASKED: std::sync::OnceLock<Option<(Shape, Option<[UpscaleQuality; 2]>)>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let v = std::env::var("NVF_VR_TEST_FOVEA").ok()?;
+        let asked = parse_asked(&v);
+        info!("test aid NVF_VR_TEST_FOVEA: {asked:?}");
+        asked
     })
+}
+
+fn parse_asked(v: &str) -> Option<(Shape, Option<[UpscaleQuality; 2]>)> {
+    let v: Vec<f32> = v.split(',').map(|p| p.trim().parse().ok()).collect::<Option<_>>()?;
+    let [edge, centre, half, ref modes @ ..] = v[..] else { return None };
+    let shape = Shape { edge: edge.clamp(0.1, 1.0), centre: centre.clamp(0.1, 2.0), half: half.clamp(5.0, 60.0).to_radians(), ..default() };
+    let mode = |m: f32| [UpscaleQuality::NativeAa, UpscaleQuality::Quality, UpscaleQuality::Balanced, UpscaleQuality::Performance, UpscaleQuality::UltraPerformance].get(m as usize).copied();
+    Some((shape, if let [a, b] = *modes { mode(a).zip(mode(b)).map(|(a, b)| [a, b]) } else { None }))
+}
+
+/// The upscaler's mode for a part of a foveated eye ([`split`], or the test aid's).
+pub fn mode(chosen: UpscaleQuality, middle: bool) -> UpscaleQuality {
+    asked().and_then(|a| a.1).unwrap_or_else(|| split(chosen).1)[middle as usize]
 }
 
 /// Pixels of its own the inset is drawn past what is seen of it, for the passes that read
@@ -127,30 +159,30 @@ pub fn inset_view(whole: &SubCameraView, p: &Plan) -> SubCameraView {
     }
 }
 
-/// An eye while it is foveated.
-#[derive(Clone)]
-pub struct EyeFovea {
-    pub plan: Plan,
-    pub whole: Handle<Image>,
-    pub inset: Handle<Image>,
-    /// Test aid (`shots`): the joined picture once more, to be read back.
-    joined: Option<Handle<Image>>,
-}
-
 /// Both eyes while they are foveated; `None` while the mode is off.
 #[derive(Resource, Default)]
-pub struct Fovea(pub Option<[EyeFovea; 2]>);
+pub struct Fovea(pub Option<[Plan; 2]>);
 
-/// What [`join`] needs, on the inset's camera (the later of the two to draw).
-#[derive(Component, Clone, ExtractComponent)]
+/// What [`join`] needs, on the inset's camera (the later of the two to draw): stereo.rs
+/// `late_targets` writes it, which gives every camera its image.
+#[derive(Component, Clone, ExtractComponent, PartialEq)]
 #[extract_app(RenderApp)]
 pub struct JoinView {
-    eye: EyeFovea,
+    pub plan: Plan,
+    /// The images the whole eye's camera and the inset's draw into.
+    pub parts: [Handle<Image>; 2],
+    /// Both are upscaled last: what is joined is what FSR or DLSS put out for them, under
+    /// these numbers (`LateUpscale::slot`).
+    pub late: Option<[usize; 2]>,
     /// The eye's swapchain image (stereo.rs `EyeHandles`).
-    swapchain: u32,
+    pub swapchain: u32,
+    /// Test aid (`shots`): the whole picture, the inset and the joined one once more, to be
+    /// read back.
+    pub copies: Option<[Handle<Image>; 3]>,
 }
 
-fn picture(world: &mut World, size: UVec2) -> Handle<Image> {
+/// An image a camera draws an eye's part into.
+pub fn picture(world: &mut World, size: UVec2) -> Handle<Image> {
     let mut image = Image::new_fill(
         Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 },
         TextureDimension::D2,
@@ -162,8 +194,8 @@ fn picture(world: &mut World, size: UVec2) -> Handle<Image> {
     world.resource_mut::<Assets<Image>>().add(image)
 }
 
-/// The mode switched on or off (vr/comfort.rs `Foveation`) and the images kept at the sizes
-/// the headset's field of view asks for. Before stereo.rs `sync_eyes`, which places the insets.
+/// The mode switched on or off (vr/comfort.rs `Foveation`) and the division kept as the
+/// headset's field of view asks for. Before stereo.rs `sync_eyes`, which places the insets.
 pub fn foveate(world: &mut World) {
     world.init_resource::<Fovea>();
     let wanted = world.get_resource::<super::comfort::VrComfort>().is_some_and(|c| c.foveation == super::comfort::Foveation::Fixed);
@@ -179,53 +211,41 @@ pub fn foveate(world: &mut World) {
         }
         return;
     }
-    let (Some(eye), Some(handles)) = (world.get_resource::<super::stereo::EyeSize>().map(|s| s.0), world.get_resource::<super::stereo::EyeHandles>().map(|h| h.0)) else { return };
+    let Some(eye) = world.get_resource::<super::stereo::EyeSize>().map(|s| s.0) else { return };
     let fovs = world.resource::<VrState>().fovs;
-    let shape = shape();
+    let shape = asked().map(|a| a.0).unwrap_or_else(|| super::stereo::upscaled_last(world).map_or_else(Shape::default, |q| split(q).0));
     let [Some(left), Some(right)] = fovs.map(|f| plan(&f, eye, &shape)) else { return };
     let plans = [left, right];
-    if world.resource::<Fovea>().0.as_ref().is_some_and(|e| e[0].plan == plans[0] && e[1].plan == plans[1]) {
+    if world.resource::<Fovea>().0 == Some(plans) {
         return;
     }
-    let old = world.resource_mut::<Fovea>().0.take();
-    let eyes: [EyeFovea; 2] = std::array::from_fn(|i| {
-        let p = plans[i];
-        // The images stay while their sizes do.
-        let kept = old.as_ref().map(|o| o[i].clone());
-        let whole = kept.as_ref().filter(|o| o.plan.whole == p.whole).map(|o| o.whole.clone()).unwrap_or_else(|| picture(world, p.whole));
-        let inset = kept.as_ref().filter(|o| o.plan.inset == p.inset).map(|o| o.inset.clone()).unwrap_or_else(|| picture(world, p.inset));
-        let joined = shots::folder().map(|_| kept.and_then(|o| o.joined).unwrap_or_else(|| picture(world, p.eye)));
+    let insets: Vec<usize> = world.query::<&VrInset>().iter(world).map(|i| i.0).collect();
+    for (i, p) in plans.iter().enumerate() {
         info!(
-            "VR: foveated rendering: eye {i}: {}x{} drawn {}x{}, its middle {}x{} at {},{} drawn {}x{}",
+            "VR: foveated rendering: eye {i}: {}x{} from {}x{}, its middle {}x{} at {},{} from {}x{}",
             p.eye.x, p.eye.y, p.whole.x, p.whole.y, p.size.x, p.size.y, p.at.x, p.at.y, p.inset.x, p.inset.y
         );
-        EyeFovea { plan: p, whole, inset, joined }
-    });
-    let insets: Vec<(Entity, usize)> = world.query::<(Entity, &VrInset)>().iter(world).map(|(e, i)| (e, i.0)).collect();
-    for (i, eye) in eyes.iter().enumerate() {
-        let entity = match insets.iter().find(|(_, n)| *n == i) {
-            Some((e, _)) => *e,
-            None => world
-                .spawn((
-                    Name::new(if i == 0 { "VR left eye's middle" } else { "VR right eye's middle" }),
-                    VrInset(i),
-                    Camera3d::default(),
-                    // After both eyes: the join, at the end of the inset's own passes, reads
-                    // the eye's picture. Not drawing until `sync_eyes` has placed it.
-                    Camera { order: inset_order(i), is_active: false, ..default() },
-                    Projection::Perspective(PerspectiveProjection { near: 5.0, ..default() }),
-                    Transform::default(),
-                    // The sun's shadow maps and the exposure are the left eye's, as for the
-                    // right eye (stereo.rs `spawn_eyes`): one scene, one look.
-                    crate::shadow_rate::ShadowShareView,
-                    bevy::post_process::auto_exposure::AutoExposureSharing::Receiver,
-                    crate::menu_view::DrawsUnderMenu,
-                ))
-                .id(),
-        };
-        world.entity_mut(entity).insert((RenderTarget::Image(ImageRenderTarget::from(eye.inset.clone())), JoinView { eye: eye.clone(), swapchain: handles[i] }));
+        if insets.contains(&i) {
+            continue;
+        }
+        world.spawn((
+            Name::new(if i == 0 { "VR left eye's middle" } else { "VR right eye's middle" }),
+            VrInset(i),
+            Camera3d::default(),
+            // After both eyes: the join, at the end of the inset's own passes, reads the eye's
+            // picture. Not drawing until `sync_eyes` has placed it.
+            Camera { order: inset_order(i), is_active: false, ..default() },
+            Projection::Perspective(PerspectiveProjection { near: 5.0, ..default() }),
+            Transform::default(),
+            // The sun's shadow maps and the exposure are the left eye's, as for the right eye
+            // (stereo.rs `spawn_eyes`): one scene, one look.
+            crate::shadow_rate::ShadowShareView,
+            bevy::post_process::auto_exposure::AutoExposureSharing::Receiver,
+            crate::menu_view::DrawsUnderMenu,
+            crate::upscaler::prep::DlssViewport(2 + i as u32),
+        ));
     }
-    world.resource_mut::<Fovea>().0 = Some(eyes);
+    world.resource_mut::<Fovea>().0 = Some(plans);
 }
 
 /// An inset's place in the frame: after both eyes (-10 and -9, stereo.rs).
@@ -266,16 +286,18 @@ fn tinted() -> bool {
     *ON.get_or_init(|| std::env::var("NVF_VR_FOVEA_TINT").is_ok_and(|v| v == "1"))
 }
 
-/// [`join`]'s layout, sampler and a pipeline per image format.
+/// [`join`]'s layout, sampler and a pipeline per entry point and image format.
 #[derive(Default)]
 pub struct Join {
     parts: Option<(wgpu::BindGroupLayout, wgpu::Sampler)>,
-    pipelines: Vec<(TextureFormat, wgpu::RenderPipeline)>,
+    pipelines: Vec<((&'static str, TextureFormat), wgpu::RenderPipeline)>,
 }
 
 /// An eye's two pictures into its swapchain image, once the inset, the later one, is drawn.
+#[allow(clippy::too_many_arguments)]
 pub fn join(
     view: bevy::render::renderer::ViewQuery<&JoinView>,
+    upscaled: Query<(&PreparedUpscale, &LateUpscale)>,
     images: Res<RenderAssets<GpuImage>>,
     manual: Res<ManualTextureViews>,
     device: Res<bevy::render::renderer::RenderDevice>,
@@ -283,26 +305,37 @@ pub fn join(
     mut ctx: bevy::render::renderer::RenderContext,
 ) {
     let view = view.into_inner();
-    let (Some(whole), Some(inset)) = (images.get(&view.eye.whole), images.get(&view.eye.inset)) else { return };
+    // The two pictures: the upscaler's of this frame, once it has made ones of these sizes
+    // (the frame after a change none is joined, as none is shown of a whole eye: `late_blit`).
+    let part = |i: usize, size: UVec2| match view.late {
+        Some(slots) => upscaled.iter().find(|(p, l)| l.slot == slots[i] && p.output_size == size).and_then(|(p, _)| Some(p.late.as_ref()?.view.clone())),
+        None => images.get(&view.parts[i]).map(|g| (*g.texture_view).clone()),
+    };
+    let (Some(whole), Some(inset)) = (part(0, view.plan.whole), part(1, view.plan.inset)) else { return };
     let Some(target) = manual.get(&ManualTextureViewHandle(view.swapchain)) else { return };
     let device = device.wgpu_device();
     let (layout, sampler) = kept.parts.get_or_insert_with(|| make_parts(device)).clone();
-    // The runtime's image, and with the test aid one that can be read back.
-    let again = view.eye.joined.as_ref().and_then(|j| images.get(j));
-    let targets = [Some((&target.texture_view, target.view_format)), again.map(|g| (&g.texture_view, g.texture_descriptor.format))];
-    for (_, format) in targets.iter().flatten() {
-        if !kept.pipelines.iter().any(|(f, _)| f == format) {
-            let pipeline = crate::upscaler::prep::fullscreen_pipeline(device, "vr_fovea_join", include_str!("fovea_join.wgsl"), &layout, "fragment", &[(*format, wgpu::ColorWrites::ALL)]);
-            kept.pipelines.push((*format, pipeline));
+    // The runtime's image, and with the test aid copies that can be read back.
+    let mut targets = vec![("fragment", &*target.texture_view, target.view_format)];
+    if let Some(copies) = &view.copies {
+        for (entry, copy) in ["whole_part", "inset_part", "fragment"].into_iter().zip(copies) {
+            targets.extend(images.get(copy).map(|g| (entry, &*g.texture_view, g.texture_descriptor.format)));
         }
     }
-    let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("vr_fovea_join"), contents: &uniform(&view.eye.plan, tinted()), usage: wgpu::BufferUsages::UNIFORM });
+    for (entry, _, format) in &targets {
+        let key = (*entry, *format);
+        if !kept.pipelines.iter().any(|(k, _)| *k == key) {
+            let pipeline = crate::upscaler::prep::fullscreen_pipeline(device, "vr_fovea_join", include_str!("fovea_join.wgsl"), &layout, entry, &[(*format, wgpu::ColorWrites::ALL)]);
+            kept.pipelines.push((key, pipeline));
+        }
+    }
+    let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("vr_fovea_join"), contents: &uniform(&view.plan, tinted()), usage: wgpu::BufferUsages::UNIFORM });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("vr_fovea_join"),
         layout: &layout,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&whole.texture_view) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&inset.texture_view) },
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&whole) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&inset) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             wgpu::BindGroupEntry { binding: 3, resource: uniform.as_entire_binding() },
         ],
@@ -312,8 +345,8 @@ pub fn join(
     use bevy::render::diagnostic::RecordDiagnostics;
     let encoder = ctx.command_encoder();
     let span = diagnostics.time_span(encoder, "vr_fovea_join");
-    for (to, format) in targets.into_iter().flatten() {
-        let Some((_, pipeline)) = kept.pipelines.iter().find(|(f, _)| *f == format) else { continue };
+    for (entry, to, format) in targets {
+        let Some((_, pipeline)) = kept.pipelines.iter().find(|(k, _)| *k == (entry, format)) else { continue };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("vr_fovea_join"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -377,9 +410,18 @@ pub mod shots {
         FOLDER.get_or_init(|| std::env::var("NVF_VR_TEST_FOVEA_SHOT").ok().filter(|f| !f.is_empty())).as_deref()
     }
 
-    pub fn take(mut commands: Commands, fovea: Option<Res<Fovea>>, play: Option<Res<State<nvf_play::PlayState>>>, time: Res<Time<Real>>, mut due: Local<(f32, u32)>) {
-        let (Some(folder), Some(eyes)) = (folder(), fovea.as_ref().and_then(|f| f.0.as_ref())) else { return };
-        if play.is_some_and(|p| *p.get() != nvf_play::PlayState::Playing) {
+    /// The images [`join`] copies an eye's pictures into for `take`; none without the aid.
+    pub fn copies(world: &mut World, p: &Plan, kept: Option<&JoinView>) -> Option<[Handle<Image>; 3]> {
+        folder()?;
+        if let Some(k) = kept.filter(|k| k.plan == *p) {
+            return k.copies.clone();
+        }
+        Some([p.whole, p.inset, p.eye].map(|size| picture(world, size)))
+    }
+
+    pub fn take(mut commands: Commands, eyes: Query<(&VrInset, &JoinView)>, play: Option<Res<State<nvf_play::PlayState>>>, time: Res<Time<Real>>, mut due: Local<(f32, u32)>) {
+        let Some(folder) = folder() else { return };
+        if eyes.is_empty() || play.is_some_and(|p| *p.get() == nvf_play::PlayState::Loading) {
             return;
         }
         due.0 += time.delta_secs();
@@ -388,10 +430,10 @@ pub mod shots {
         }
         due.0 = 0.0;
         due.1 += 1;
-        for (i, eye) in eyes.iter().enumerate() {
-            let p = eye.plan;
-            for (what, image, size) in [("whole", Some(&eye.whole), p.whole), ("inset", Some(&eye.inset), p.inset), ("joined", eye.joined.as_ref(), p.eye)] {
-                let Some(image) = image else { continue };
+        for (VrInset(i), join) in &eyes {
+            let (p, i) = (join.plan, *i);
+            let Some(copies) = &join.copies else { continue };
+            for (what, image, size) in [("whole", &copies[0], p.whole), ("inset", &copies[1], p.inset), ("joined", &copies[2], p.eye)] {
                 let path = format!("{folder}/{}-{}-{what}-{}x{}-at{},{},{}x{}.raw", due.1, ["left", "right"][i], size.x, size.y, p.at.x, p.at.y, p.size.x, p.size.y);
                 commands.spawn(ReadbackOnce::texture(image.clone())).observe(move |read: On<ReadbackComplete>, mut commands: Commands| {
                     match std::fs::write(&path, &read.data) {
@@ -512,6 +554,26 @@ mod tests {
         });
         let p = plan(&lenses()[0], UVec2::splat(3024), &Shape::default()).unwrap();
         assert_eq!(size, Some(uniform(&p, false).len()));
+    }
+
+    #[test]
+    fn the_middle_is_never_upscaled_from_less_than_the_edge() {
+        for q in UpscaleQuality::ALL {
+            let (s, [edge, middle]) = split(q);
+            assert!(s.centre / middle.ratio() > s.edge / edge.ratio(), "{q:?}");
+            // More pixels in the middle than the player's own mode gives it over the whole eye
+            // (there are none left to add to Native AA).
+            let (own, now) = (1.0 / q.ratio(), s.centre / middle.ratio());
+            assert!(now > own || (q == UpscaleQuality::NativeAa && now == own), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn the_test_aids_division_is_read() {
+        let (s, m) = parse_asked("0.5, 1.2,25").unwrap();
+        assert!((s.edge, s.centre, m) == (0.5, 1.2, None) && (s.half.to_degrees() - 25.0).abs() < 1e-3);
+        assert_eq!(parse_asked("0.5,1,30,3,1").unwrap().1, Some([UpscaleQuality::Performance, UpscaleQuality::Quality]));
+        assert!(parse_asked("0.5,1").is_none() && parse_asked("a,1,30").is_none());
     }
 
     #[test]

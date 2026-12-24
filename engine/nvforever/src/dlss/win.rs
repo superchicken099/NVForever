@@ -1173,7 +1173,7 @@ fn evaluator_for<'a>(first: &'a mut Evaluator, extra: &'a mut Vec<Evaluator>, vi
         if extra.len() >= 3 {
             return None;
         }
-        note(Level::INFO, format!("viewport {viewport}: a second DLSS view (VR's right eye) gets its own options and history"));
+        note(Level::INFO, format!("viewport {viewport}: another DLSS view (VR's right eye, or the middle of a foveated eye) gets its own options and history"));
         extra.push(first.for_viewport(viewport));
     }
     extra.iter_mut().find(|e| e.viewport == viewport)

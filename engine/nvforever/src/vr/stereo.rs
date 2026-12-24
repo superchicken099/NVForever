@@ -12,7 +12,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ImageRenderTarget, ManualTextureViewHandle, RenderTarget, SubCameraView};
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use bevy::render::render_resource::TextureFormat;
 use bevy::render::texture::{ManualTextureView, ManualTextureViews};
 use bevy::transform::TransformSystems;
 use bevy::ui::IsDefaultUiCamera;
@@ -125,8 +125,36 @@ fn upscales(world: &World, camera: Entity) -> bool {
         || c.contains::<crate::upscaler::scale::RenderScale>()
 }
 
-/// A foveated eye has no upscaler yet (fovea.rs): in the place of the player's it is smoothed
-/// by the temporal filter, which needs no multisampling either (`plain`); and back.
+/// Whether the camera's upscaler can run last (`late_targets`): FSR (not through MetalFX) or
+/// DLSS.
+fn upscales_last(world: &World, camera: Entity) -> bool {
+    late_upscale_on() && guessed_render_size(world.get::<crate::fsr::FsrUpscaling>(camera), world.get::<crate::upscaler::DlssUpscaling>(camera), UVec2::splat(1024)).is_some()
+}
+
+/// The mode the player chose when it can ([`upscales_last`]): the world camera's, whose
+/// components the eyes copy.
+pub(super) fn upscaled_last(world: &mut World) -> Option<crate::upscaler::UpscaleQuality> {
+    let main = world.query_filtered::<Entity, (With<FlyCam>, With<Camera3d>, Without<VrEye>)>().iter(world).next()?;
+    if !upscales_last(world, main) {
+        return None;
+    }
+    world.get::<crate::upscaler::DlssUpscaling>(main).map(|d| d.quality).or_else(|| world.get::<crate::fsr::FsrUpscaling>(main).map(|f| f.quality))
+}
+
+/// The mode a part of a foveated eye is upscaled in, in the place of the player's (fovea.rs
+/// `split`).
+fn part_mode(world: &mut World, eye: Entity, middle: bool) {
+    if let Some(mut d) = world.get_mut::<crate::upscaler::DlssUpscaling>(eye) {
+        d.quality = super::fovea::mode(d.quality, middle);
+    }
+    if let Some(mut f) = world.get_mut::<crate::fsr::FsrUpscaling>(eye) {
+        f.quality = super::fovea::mode(f.quality, middle);
+    }
+}
+
+/// An upscaler that cannot run last is not used for a foveated eye (fovea.rs): in the place of
+/// the player's it is smoothed by the temporal filter, which needs no multisampling either
+/// (`plain`); and back.
 fn stand_in_filter(world: &mut World, main: Entity, eye: Entity, plain: bool) {
     use bevy::render::camera::{MipBias, TemporalJitter};
     if plain {
@@ -457,9 +485,9 @@ fn sync_eyes(world: &mut World) {
     let mut eyes: Vec<(Entity, usize, bool)> = world.query::<(Entity, &VrEye)>().iter(world).map(|(e, v)| (e, v.0, false)).collect();
     eyes.extend(world.query::<(Entity, &super::fovea::VrInset)>().iter(world).map(|(e, v)| (e, v.0, true)));
     drop_lost(world, main, &eyes.iter().map(|e| e.0).collect::<Vec<_>>());
-    let plans = world.get_resource::<super::fovea::Fovea>().and_then(|f| f.0.as_ref()).map(|e| [e[0].plan, e[1].plan]);
-    // (While foveated an upscaler is set aside.)
-    let plain = plans.is_some() && upscales(world, main);
+    let plans = world.get_resource::<super::fovea::Fovea>().and_then(|f| f.0);
+    // (While foveated an upscaler other than FSR and DLSS is set aside.)
+    let plain = plans.is_some() && upscales(world, main) && !upscales_last(world, main);
     let (tracking, yaw_base, center, game_eye, eye_poses, fovs, tilt, portrait) = {
         let s = world.resource::<VrState>();
         (s.tracking, s.yaw_base, s.center, s.eye_base(), s.eyes, s.fovs, s.tilt, s.portrait)
@@ -525,6 +553,9 @@ fn sync_eyes(world: &mut World) {
             b.deny::<(bevy::camera::primitives::Frustum, bevy::camera::visibility::VisibleEntities)>();
         });
         stand_in_filter(world, main, eye, plain);
+        if plans.is_some() {
+            part_mode(world, eye, middle);
+        }
         let layers = if let Some(((_, _, l, _, _), _)) = &scene {
             l.clone().with(HUD_LAYER).with(EYE_LAYERS[i])
         } else if menu {
@@ -623,9 +654,23 @@ fn late_upscale_on() -> bool {
     *ON.get_or_init(|| std::env::var("NVF_VR_LATE_UPSCALE").map_or(true, |v| v != "0"))
 }
 
-/// Each eye's render-size target while it upscales last: the image and its size.
+/// The images the eyes draw into while they do not draw into the runtime's: at the render size
+/// while they upscale last, else the two parts of a foveated eye. The whole eyes', then their
+/// middles' (`LateUpscale::slot`).
 #[derive(Resource, Default)]
-struct LateImages([Option<(Handle<Image>, UVec2)>; 2]);
+struct EyeImages([Option<(Handle<Image>, UVec2)>; 4]);
+
+impl EyeImages {
+    /// The image of `slot` at `size`, made when it has none of that size.
+    fn at(world: &mut World, slot: usize, size: UVec2) -> Handle<Image> {
+        if let Some((image, _)) = world.resource::<EyeImages>().0[slot].as_ref().filter(|(_, s)| *s == size) {
+            return image.clone();
+        }
+        let image = super::fovea::picture(world, size);
+        world.resource_mut::<EyeImages>().0[slot] = Some((image.clone(), size));
+        image
+    }
+}
 
 /// The render size an upscaler draws an eye of `output` at, before the render world has said
 /// its policy's (`prep::late_render_size`): FSR's ratio, or DLSS's usual one for the mode.
@@ -645,41 +690,44 @@ fn guessed_render_size(fsr: Option<&crate::fsr::FsrUpscaling>, dlss: Option<&cra
 }
 
 /// The eyes' targets: a render-size image and [`crate::upscaler::prep::LateUpscale`] while the
-/// eye upscales last with FSR or DLSS, else the eye's swapchain image as usual.
+/// eye upscales last with FSR or DLSS, else the eye's swapchain image as usual. A foveated
+/// eye's two parts each their own image in either case, which fovea.rs `join` lays together.
 fn late_targets(world: &mut World) {
     let Some(handles) = world.get_resource::<EyeHandles>().map(|h| h.0) else { return };
     let eye_size = world.get_resource::<EyeSize>().map_or(UVec2::splat(2048), |s| s.0);
-    world.init_resource::<LateImages>();
+    world.init_resource::<EyeImages>();
     world.init_resource::<SceneView>();
-    let eyes: Vec<(Entity, usize)> = world.query::<(Entity, &VrEye)>().iter(world).map(|(e, v)| (e, v.0)).collect();
-    let foveated = world.get_resource::<super::fovea::Fovea>().and_then(|f| f.0.as_ref()).map(|e| [e[0].whole.clone(), e[1].whole.clone()]);
-    for (eye, i) in eyes {
+    let plans = world.get_resource::<super::fovea::Fovea>().and_then(|f| f.0);
+    // Each camera: its eye, its number and the size of the picture it puts out.
+    let mut eyes: Vec<(Entity, usize, usize, UVec2)> = world.query::<(Entity, &VrEye)>().iter(world).map(|(e, v)| (e, v.0, v.0, plans.map_or(eye_size, |p| p[v.0].whole))).collect();
+    if let Some(p) = &plans {
+        eyes.extend(world.query::<(Entity, &super::fovea::VrInset)>().iter(world).map(|(e, v)| (e, v.0, 2 + v.0, p[v.0].inset)));
+    } else {
+        let images = &mut world.resource_mut::<EyeImages>().0;
+        (images[2], images[3]) = (None, None);
+    }
+    let mut last = false;
+    for &(eye, i, slot, output) in &eyes {
         let wanted = late_upscale_on()
-            .then(|| guessed_render_size(world.get::<crate::fsr::FsrUpscaling>(eye), world.get::<crate::upscaler::DlssUpscaling>(eye), eye_size))
+            .then(|| guessed_render_size(world.get::<crate::fsr::FsrUpscaling>(eye), world.get::<crate::upscaler::DlssUpscaling>(eye), output))
             .flatten()
-            .map(|guess| crate::upscaler::prep::late_render_size(i).unwrap_or(guess));
+            .map(|guess| crate::upscaler::prep::late_render_size(slot).unwrap_or(guess));
+        last = wanted.is_some();
         let target = match wanted {
             Some(size) => {
-                let current = world.resource::<LateImages>().0[i].clone();
-                let image = match current {
-                    Some((image, s)) if s == size => image,
-                    _ => {
-                        let mut image = Image::new_fill(
-                            Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 },
-                            TextureDimension::D2,
-                            &[0, 0, 0, 255],
-                            TextureFormat::Rgba8UnormSrgb,
-                            RenderAssetUsages::RENDER_WORLD,
-                        );
-                        image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
-                        let image = world.resource_mut::<Assets<Image>>().add(image);
-                        info!("VR: eye {i} draws at {}x{} and is upscaled last to {}x{}", size.x, size.y, eye_size.x, eye_size.y);
-                        world.resource_mut::<LateImages>().0[i] = Some((image.clone(), size));
-                        image
-                    }
-                };
-                let late = crate::upscaler::prep::LateUpscale { output: eye_size, swapchain: handles[i], slot: i };
-                if world.get::<crate::upscaler::prep::LateUpscale>(eye) != Some(&late) {
+                let had = world.resource::<EyeImages>().0[slot].as_ref().map(|(_, s)| *s);
+                let image = EyeImages::at(world, slot, size);
+                let late = crate::upscaler::prep::LateUpscale { output, swapchain: plans.is_none().then_some(handles[i]), slot };
+                let new = world.get::<crate::upscaler::prep::LateUpscale>(eye) != Some(&late);
+                if new || had != Some(size) {
+                    let part = match slot / 2 {
+                        0 if plans.is_none() => "",
+                        0 => "'s whole picture",
+                        _ => "'s middle",
+                    };
+                    info!("VR: eye {i}{part} draws at {}x{} and is upscaled last to {}x{}", size.x, size.y, output.x, output.y);
+                }
+                if new {
                     world.entity_mut(eye).insert(late);
                 }
                 RenderTarget::Image(ImageRenderTarget::from(image))
@@ -687,12 +735,13 @@ fn late_targets(world: &mut World) {
             None => {
                 if world.get::<crate::upscaler::prep::LateUpscale>(eye).is_some() {
                     world.entity_mut(eye).remove::<crate::upscaler::prep::LateUpscale>();
-                    world.resource_mut::<LateImages>().0[i] = None;
                 }
-                match &foveated {
-                    // Its small whole picture, joined with its middle afterwards (fovea.rs).
-                    Some(whole) => RenderTarget::Image(ImageRenderTarget::from(whole[i].clone())),
-                    None => RenderTarget::TextureView(ManualTextureViewHandle(handles[i])),
+                if plans.is_some() {
+                    // Joined with the eye's other part afterwards.
+                    RenderTarget::Image(ImageRenderTarget::from(EyeImages::at(world, slot, output)))
+                } else {
+                    world.resource_mut::<EyeImages>().0[slot] = None;
+                    RenderTarget::TextureView(ManualTextureViewHandle(handles[i]))
                 }
             }
         };
@@ -703,6 +752,26 @@ fn late_targets(world: &mut World) {
         };
         if !same {
             world.entity_mut(eye).insert(target);
+        }
+    }
+    // What the join of each foveated eye reads (fovea.rs), on its middle's camera.
+    let Some(plans) = plans else { return };
+    for &(eye, i, slot, _) in &eyes {
+        if slot < 2 {
+            continue;
+        }
+        let kept = world.get::<super::fovea::JoinView>(eye).cloned();
+        let images = &world.resource::<EyeImages>().0;
+        let (Some((whole, _)), Some((inset, _))) = (images[i].clone(), images[slot].clone()) else { continue };
+        let join = super::fovea::JoinView {
+            plan: plans[i],
+            parts: [whole, inset],
+            late: last.then_some([i, slot]),
+            swapchain: handles[i],
+            copies: super::fovea::shots::copies(world, &plans[i], kept.as_ref()),
+        };
+        if kept.as_ref() != Some(&join) {
+            world.entity_mut(eye).insert(join);
         }
     }
 }
@@ -1112,7 +1181,61 @@ mod tests {
         assert!(world.entity(eyes[0]).contains::<Name>() && world.entity(eyes[0]).contains::<Children>());
     }
 
-    /// Foveated, an eye trades the player's upscaler for the temporal filter, and gets it back.
+    /// Foveated with an upscaler that can run last, the eye's two parts draw into images of
+    /// their own render sizes, each under its own number, and are joined; whole again after.
+    #[test]
+    fn a_foveated_eyes_parts_are_upscaled_each_by_itself() {
+        use super::super::fovea::{Fovea, JoinView, Plan, VrInset};
+        use crate::upscaler::{prep::LateUpscale, DlssUpscaling, UpscaleQuality};
+        let mut world = World::new();
+        world.init_resource::<Assets<Image>>();
+        world.insert_resource(EyeHandles([7, 8]));
+        world.insert_resource(EyeSize(UVec2::splat(3000)));
+        let plan = Plan { eye: UVec2::splat(3000), whole: UVec2::splat(1500), at: UVec2::splat(600), size: UVec2::splat(1800), inset: UVec2::splat(1800), shown: Vec4::ONE, fade: Vec2::ONE };
+        world.insert_resource(Fovea(Some([plan; 2])));
+        let dlss = |quality| (Camera::default(), DlssUpscaling { quality });
+        let cams: Vec<Entity> = vec![
+            world.spawn((VrEye(0), dlss(UpscaleQuality::Performance))).id(),
+            world.spawn((VrEye(1), dlss(UpscaleQuality::Performance))).id(),
+            world.spawn((VrInset(0), dlss(UpscaleQuality::Quality))).id(),
+            world.spawn((VrInset(1), dlss(UpscaleQuality::Quality))).id(),
+        ];
+        late_targets(&mut world);
+        let image = |world: &World, e: Entity| match world.get::<RenderTarget>(e) {
+            Some(RenderTarget::Image(i)) => i.handle.clone(),
+            other => panic!("{other:?}"),
+        };
+        for (slot, &e) in cams.iter().enumerate() {
+            let late = *world.get::<LateUpscale>(e).unwrap();
+            let output = UVec2::splat(if slot < 2 { 1500 } else { 1800 });
+            assert_eq!(late, LateUpscale { output, swapchain: None, slot });
+            let drawn = world.resource::<Assets<Image>>().get(&image(&world, e)).unwrap().size();
+            assert_eq!(drawn, UVec2::splat(if slot < 2 { 750 } else { 1200 }));
+        }
+        for i in 0..2 {
+            let join = world.get::<JoinView>(cams[2 + i]).unwrap();
+            assert_eq!((join.late, join.swapchain), (Some([i, 2 + i]), 7 + i as u32));
+            assert_eq!(join.parts, [image(&world, cams[i]), image(&world, cams[2 + i])]);
+        }
+        // Without an upscaler the parts are drawn at the sizes they are joined in.
+        for &e in &cams {
+            world.entity_mut(e).remove::<DlssUpscaling>();
+        }
+        late_targets(&mut world);
+        assert!(cams.iter().all(|&e| world.get::<LateUpscale>(e).is_none()));
+        assert_eq!(world.get::<JoinView>(cams[2]).unwrap().late, None);
+        assert_eq!(world.resource::<Assets<Image>>().get(&image(&world, cams[2])).unwrap().size(), plan.inset);
+        // Switched off: the runtime's images again, and none of ours kept.
+        world.insert_resource(Fovea(None));
+        world.despawn(cams[2]);
+        world.despawn(cams[3]);
+        late_targets(&mut world);
+        assert!(matches!(world.get::<RenderTarget>(cams[1]), Some(RenderTarget::TextureView(ManualTextureViewHandle(8)))));
+        assert!(world.resource::<EyeImages>().0.iter().all(Option::is_none));
+    }
+
+    /// Foveated, an eye trades an upscaler that cannot run last for the temporal filter, and
+    /// gets it back.
     #[test]
     fn a_foveated_eye_sets_the_upscaler_aside() {
         use crate::{taa::TemporalAa, upscaler::{DlssUpscaling, UpscaleQuality}};
@@ -1121,7 +1244,9 @@ mod tests {
         let dlss = || (DlssUpscaling { quality: UpscaleQuality::Performance }, TemporalJitter::default(), MipBias(-1.0));
         let main = world.spawn(dlss()).id();
         let eye = world.spawn((VrEye(0), dlss())).id();
-        assert!(upscales(&world, main));
+        assert!(upscales(&world, main) && upscales_last(&world, main), "DLSS is not set aside");
+        let bilinear = world.spawn(crate::upscaler::scale::BilinearUpscaling(UpscaleQuality::Quality)).id();
+        assert!(upscales(&world, bilinear) && !upscales_last(&world, bilinear), "this one is");
         for _ in 0..2 {
             stand_in_filter(&mut world, main, eye, true);
             let e = world.entity(eye);

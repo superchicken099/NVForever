@@ -483,7 +483,7 @@ pub fn register(app: &mut App) {
             key: "vr-foveation",
             group: GROUP_VR,
             label: "Foveated rendering",
-            note: "Fixed: the middle of each eye is drawn at full sharpness, the edges at less. While it is on, no upscaler is used.",
+            note: "Fixed: the middle of each eye is drawn sharper, the edges softer. DLSS and FSR upscale both parts, at about the cost of the mode you chose. Other upscalers are not used meanwhile.",
             switches: "",
             get: |_| false,
             set: |_, _| {},

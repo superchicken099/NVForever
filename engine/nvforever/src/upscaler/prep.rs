@@ -254,7 +254,7 @@ pub(crate) fn extract(
             translation: transform.translation(),
             rotation: transform.rotation(),
             near: projection.near,
-            fov: projection.fov,
+            fov: seen_fov(projection.fov, camera.sub_camera_view.as_ref()),
             frame: frame.0,
             delta_ms: (time.delta_secs() * 1000.0).max(1.0),
             loading_generation: loading.as_ref().map_or(0, |loading| loading.shown),
@@ -276,7 +276,17 @@ pub(crate) fn extract(
     }
 }
 
-/// The Streamline viewport a DLSS camera draws in (VR's right eye: 1); none is viewport 0.
+/// The height of the view in radians: of the part of the frustum the camera draws, where it
+/// draws a part (a headset's lopsided eye and the middle of a foveated one, `vr/stereo.rs`).
+/// FSR tells newly uncovered ground by it. The part's own height over the frustum's, about its
+/// middle: exact for a part around the axis.
+fn seen_fov(fov: f32, part: Option<&bevy::camera::SubCameraView>) -> f32 {
+    let Some(part) = part.filter(|p| p.full_size.y > 0 && p.size.y > 0) else { return fov };
+    2.0 * ((fov * 0.5).tan() * part.size.y as f32 / part.full_size.y as f32).atan()
+}
+
+/// The Streamline viewport a DLSS camera draws in (VR's right eye: 1; the foveated eyes' sharp
+/// middles, `vr/fovea.rs`: 2 and 3); none is viewport 0.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct DlssViewport(pub u32);
 
@@ -284,19 +294,20 @@ pub struct DlssViewport(pub u32);
 /// pass included, at the render size into a render-size target, and the upscaler then
 /// reconstructs the finished picture into a texture of its own of size `output`
 /// ([`PreparedUpscale::late`]), which `vr` copies into the eye's swapchain image (`swapchain`,
-/// its manual texture view handle). Without it the upscaler runs before bloom as usual, on the
+/// its manual texture view handle; `None`: a part of a foveated eye, which `vr/fovea.rs` `join`
+/// reads). Without it the upscaler runs before bloom as usual, on the
 /// render rectangle of display-size main textures.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LateUpscale {
     pub output: UVec2,
-    pub swapchain: u32,
-    /// Which eye (index into [`LATE_RENDER_SIZES`]).
+    pub swapchain: Option<u32>,
+    /// Which view (index into [`LATE_RENDER_SIZES`]): the eye, or 2 + the eye for its middle.
     pub slot: usize,
 }
 
 /// The render size the backend's policy wants for each late-upscaled view (x << 32 | y; 0 not
 /// known yet), written by [`prepare`] and read by the main world to size the view's target.
-pub static LATE_RENDER_SIZES: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+pub static LATE_RENDER_SIZES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The policy's render size for a late view `slot`, once the render world has prepared one.
 pub fn late_render_size(slot: usize) -> Option<UVec2> {
@@ -755,6 +766,19 @@ mod tests {
 
     fn fsr(quality: UpscaleQuality) -> UpscaleSettings {
         UpscaleSettings::Fsr(FsrUpscaling { quality, ..default() })
+    }
+
+    /// The upscalers are told the angle a camera really shows: the projection matrix's.
+    #[test]
+    fn a_part_of_the_frustum_has_its_own_angle() {
+        use bevy::camera::{CameraProjection, SubCameraView};
+        let projection = PerspectiveProjection { fov: 88f32.to_radians(), aspect_ratio: 1.0, near: 5.0, ..default() };
+        assert_eq!(seen_fov(projection.fov, None), projection.fov);
+        for (offset, size) in [(0.0, 3024), (607.0, 1810), (1000.0, 1024), (0.0, 1500)] {
+            let part = SubCameraView { full_size: UVec2::splat(3024), offset: Vec2::splat(offset), size: UVec2::splat(size) };
+            let seen = 2.0 * (1.0 / projection.get_clip_from_view_for_sub(&part).y_axis.y).atan();
+            assert!((seen_fov(projection.fov, Some(&part)) - seen).abs() < 1e-5, "{size} px at {offset}: {seen}");
+        }
     }
 
     /// VR's depth pass takes no depth for a squeezed one; the flat game's is the file as it is.

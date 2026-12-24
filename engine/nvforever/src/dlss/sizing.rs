@@ -160,20 +160,25 @@ pub(crate) fn policy(quality: UpscaleQuality, output: UVec2, optimal: Option<Opt
     Some(Policy { render_size: render, jitter_phases: jitter_phases(quality, render, output), mip_bias: mip_bias(render, output) })
 }
 
-/// The optimal settings for the last [`Key`] asked (render world): asked again only when the
-/// mode, the output size or the HDR-ness changes, so `slDLSSGetOptimalSettings` runs once per
-/// change, before the render targets and uniforms are prepared (`prep::prepare`). A failed
-/// query or an unusable size is kept too, so its line is said once.
+/// How many [`Key`]s [`OptimalSizes`] keeps: one for each view DLSS can draw in a frame (a
+/// headset's two foveated eyes, `vr/fovea.rs`, are four views of two or more sizes).
+const KEPT: usize = 4;
+
+/// The optimal settings for the last [`KEPT`] [`Key`]s asked, the newest last (render world):
+/// asked again only when a view's mode, output size or HDR-ness changes, so
+/// `slDLSSGetOptimalSettings` runs once per change, before the render targets and uniforms are
+/// prepared (`prep::prepare`). A failed query or an unusable size is kept too, so its line is
+/// said once.
 #[derive(Resource, Default)]
 pub(crate) struct OptimalSizes {
-    last: Option<(Key, Result<Optimal, String>)>,
+    kept: Vec<(Key, Result<Optimal, String>)>,
 }
 
 impl OptimalSizes {
     /// The optimal settings for `key`, asked through `query` only on a change; the render size
     /// validated ([`validate`]).
     pub(crate) fn get(&mut self, key: Key, query: impl FnOnce(Key) -> Result<Optimal, String>) -> Result<Optimal, String> {
-        if let Some((_, result)) = self.last.as_ref().filter(|(last, _)| *last == key) {
+        if let Some((_, result)) = self.kept.iter().find(|(kept, _)| *kept == key) {
             return result.clone();
         }
         let result = query(key).and_then(|optimal| validate(optimal.render, key.output).map(|_| optimal));
@@ -184,17 +189,17 @@ impl OptimalSizes {
             ),
             Err(why) => note(Level::WARN, format!("optimal settings: {}: {why}; the view renders natively", key.describe())),
         }
-        self.last = Some((key, result.clone()));
+        if self.kept.len() >= KEPT {
+            drop(self.kept.remove(0));
+        }
+        self.kept.push((key, result.clone()));
         result
     }
 
     /// The settings kept for `key`, if they were asked and usable (the options and the pass
     /// read them; they never ask).
     pub(crate) fn cached(&self, key: Key) -> Option<Optimal> {
-        match &self.last {
-            Some((last, Ok(optimal))) if *last == key => Some(*optimal),
-            _ => None,
-        }
+        self.kept.iter().find(|(kept, _)| *kept == key).and_then(|(_, result)| result.as_ref().ok()).copied()
     }
 
     /// [`Self::get`] through Streamline (`win.rs`; off Windows, never).
@@ -259,12 +264,21 @@ mod tests {
         for changed in [key(Balanced, hd, true), key(Balanced, UVec2::new(1920, 1080), true), key(Balanced, UVec2::new(1920, 1080), false)] {
             sizes.get(changed, |k| ask(k, &mut asked)).unwrap();
             assert_eq!(asked.last(), Some(&changed));
-            assert_eq!(sizes.cached(a), None, "the old key is gone");
+            assert_eq!(sizes.cached(a), Some(first), "the other views' keys stay");
         }
         assert_eq!(asked.len(), 4);
-        // Back to the first: asked again (one key is kept).
+        // Four views turn about in every frame: none is asked again.
+        for _ in 0..3 {
+            for k in [a, key(Balanced, hd, true), key(Balanced, UVec2::new(1920, 1080), true)] {
+                sizes.get(k, |k| ask(k, &mut asked)).unwrap();
+            }
+        }
+        assert_eq!(asked.len(), 4);
+        // A fifth: the oldest is gone, and asked again when it comes back.
+        sizes.get(key(Performance, hd, true), |k| ask(k, &mut asked)).unwrap();
+        assert_eq!(sizes.cached(a), None);
         sizes.get(a, |k| ask(k, &mut asked)).unwrap();
-        assert_eq!(asked.len(), 5);
+        assert_eq!(asked.len(), 6);
     }
 
     #[test]

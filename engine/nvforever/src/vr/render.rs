@@ -289,7 +289,8 @@ pub fn late_blit(
 ) {
     let (prepared, late) = view.into_inner();
     let Some(output) = &prepared.late else { return };
-    let Some(target) = manual.get(&ManualTextureViewHandle(late.swapchain)) else { return };
+    // (A foveated eye's parts are joined instead: fovea.rs.)
+    let Some(target) = late.swapchain.and_then(|s| manual.get(&ManualTextureViewHandle(s))) else { return };
     let device = device.wgpu_device();
     let layout = blit.layout.get_or_insert_with(|| {
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

@@ -1890,14 +1890,19 @@ rate at the edges; the row of that name here draws them into a smaller image ins
 
 ### `vr-foveation`: Foveated rendering
 
-- On the page: Fixed: the middle of each eye is drawn at full sharpness, the edges at less.
-  While it is on, no upscaler is used.
+- On the page: Fixed: the middle of each eye is drawn sharper, the edges softer. DLSS and
+  FSR upscale both parts, at about the cost of the mode you chose. Other upscalers are not
+  used meanwhile.
 - In full: Off by default, and still being built. Fixed draws each eye twice: the whole view
-  at two fifths of the headset's resolution along each side, and what lies within 30° of the
-  middle of the lens at all of it, faded into the rest over the last 3°. An upscaler you
-  have chosen is kept but not used meanwhile; temporal anti-aliasing smooths the picture in
-  its place. The two extra views cost processor time, so it helps only where the graphics
-  card is what holds the frame rate back.
+  at two fifths of the headset's resolution along each side (half with DLSS or FSR), and what
+  lies within 30° of the middle of the lens (25° in some upscaling modes) at all of it, faded
+  into the rest over the last 3°. With DLSS or FSR the middle is upscaled in a better mode
+  than the one you chose and the edges from fewer pixels, which costs the graphics card about
+  the same: with Ultra Performance the middle gets Performance, with Performance it gets
+  Quality, with Balanced or Quality it gets Native AA. Any other upscaler is kept but not
+  used meanwhile; temporal anti-aliasing smooths the picture in its place. The two extra
+  views cost processor time, so it helps only where the graphics card is what holds the frame
+  rate back.
 - Registered in `engine/nvforever/src/vr/comfort.rs`
 
 ## VR › Body
