@@ -169,6 +169,29 @@ impl MoveSpeeds {
         let mult = run_mult.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(DEFAULT_MOVE_RUN_MULT);
         MoveSpeeds { walk: base, run: base * mult }
     }
+
+    /// [`Self::OBSERVED`] in proportion to the two settings as they are now, a plugin's or a
+    /// script's SetNumericGameSetting: with FalloutNV.esm's values the observed speeds
+    /// themselves [hypothesis: the speeds are proportional to the settings; observed in the
+    /// original under FNVVR Reborn, 2026-12-07: `fMoveRunMult` 6 for 4 runs 1.25 to 1.5 times
+    /// as fast once the speed is worked out again].
+    pub fn observed_with(base: Option<f32>, run_mult: Option<f32>) -> MoveSpeeds {
+        let (now, stock) = (Self::from_settings(base, run_mult), Self::from_settings(None, None));
+        MoveSpeeds { walk: Self::OBSERVED.walk * now.walk / stock.walk, run: Self::OBSERVED.run * now.run / stock.run }
+    }
+}
+
+/// Keep the player's [`MoveSpeeds`] on `fMoveBaseSpeed` and `fMoveRunMult` as they are now
+/// ([`MoveSpeeds::observed_with`]): a mod's sprint script raises the second while it lasts.
+pub(crate) fn sync_move_speeds(sim: Option<Res<SimState>>, script: Option<Res<crate::script::ScriptState>>, speeds: Option<ResMut<MoveSpeeds>>) {
+    let Some(mut speeds) = speeds else { return };
+    let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game.world);
+    let of = |name: &str| game.and_then(|w| w.setting_f32(name)).or_else(|| sim.as_deref().and_then(|s| s.world.setting_f32(name)));
+    let now = MoveSpeeds::observed_with(of("fMoveBaseSpeed"), of("fMoveRunMult"));
+    if *speeds != now {
+        info!("player speeds: walk {:.1}, run {:.0} units/s (fMoveBaseSpeed or fMoveRunMult changed)", now.walk, now.run);
+        *speeds = now;
+    }
 }
 
 /// `SetPCToddler` state mirrored from scripts each frame, plus the active toddler walk
@@ -577,7 +600,7 @@ impl Plugin for PlayerPlugin {
             .add_message::<crate::seamless::PlaceSwap>()
             .add_systems(
                 Update,
-                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, sync_swim_jump, step, crate::phys::settle_created, sync_sim, log_status)
+                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, sync_swim_jump, sync_move_speeds, step, crate::phys::settle_created, sync_sim, log_status)
                     .chain()
                     .in_set(PlaySet::Physics)
                     .after(crate::phys::PhysSystems),
@@ -830,7 +853,7 @@ fn init_player(mut commands: Commands, d: Res<PlayWorld>, sim: Res<SimState>, mu
     }
     commands.insert_resource(Player { heading, pitch: d.pitch_deg.to_radians(), eye_height: EYE_HEIGHT, feet, body_eye: None, body_view: None, placed: None });
     let settings = MoveSpeeds::from_settings(sim.forms.setting_f32("fMoveBaseSpeed"), sim.forms.setting_f32("fMoveRunMult"));
-    let speeds = MoveSpeeds::OBSERVED;
+    let speeds = MoveSpeeds::observed_with(sim.forms.setting_f32("fMoveBaseSpeed"), sim.forms.setting_f32("fMoveRunMult"));
     info!(
         "player speeds: walk {:.1}, run {:.0} units/s (measured in game; fMoveBaseSpeed and fMoveRunMult give {:.0} and {:.0})",
         speeds.walk, speeds.run, settings.walk, settings.run
@@ -1089,6 +1112,14 @@ pub fn aiming_walks(control: Res<PlayerControl>, mut intent: ResMut<MoveIntent>,
 /// `crate::tweaks`) [design: docs/design/tweaks.md].
 pub static OVERENCUMBERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// What the player carries as a part of the carry limit (`f32` bits), read with it.
+static CARRIED_SHARE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What the player carries as a part of the carry limit (1: at the limit), as last read.
+pub fn carried_share() -> f32 {
+    f32::from_bits(CARRIED_SHARE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 pub fn encumbered_walks(time: Res<Time>, sim: Option<ResMut<crate::sim::SimState>>, mut intent: ResMut<MoveIntent>, mut st: Local<(f32, bool)>, tweaks: Option<Res<crate::tweaks::TweakSettings>>, grab: Option<Res<crate::grab::GrabState>>) {
     let Some(mut sim) = sim else { return };
     st.0 -= time.delta_secs();
@@ -1105,6 +1136,8 @@ pub fn encumbered_walks(time: Res<Time>, sim: Option<ResMut<crate::sim::SimState
             e.weight += f64::from(weight) * f64::from(count.max(1));
             e.over |= e.weight > e.capacity;
         }
+        let share = e.as_ref().filter(|e| e.capacity > 0.0).map_or(0.0, |e| (e.weight / e.capacity) as f32);
+        CARRIED_SHARE.store(share.to_bits(), std::sync::atomic::Ordering::Relaxed);
         let over = e.as_ref().is_some_and(|e| e.over) && !crate::combat::god_mode();
         if over != st.1 {
             st.1 = over;
@@ -2614,6 +2647,16 @@ fn log_status(time: Res<Time>, phys: Res<PhysState>, player: Res<Player>, mut st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_players_speeds_follow_the_two_game_settings() {
+        assert_eq!(MoveSpeeds::observed_with(None, None), MoveSpeeds::OBSERVED);
+        assert_eq!(MoveSpeeds::observed_with(Some(77.0), Some(4.0)), MoveSpeeds::OBSERVED);
+        let sprint = MoveSpeeds::observed_with(Some(77.0), Some(6.0));
+        assert_eq!((sprint.walk, sprint.run.round()), (MoveSpeeds::OBSERVED.walk, 516.0));
+        let slower = MoveSpeeds::observed_with(Some(38.5), Some(4.0));
+        assert!((slower.walk - 43.4).abs() < 0.01 && (slower.run - 172.0).abs() < 0.01, "{slower:?}");
+    }
 
     /// The swim jump reads the load order's `fJumpSwimmingMult`, a run-time change before
     /// the plugins' value, and the built-in 2 without either (#7377 gap 5); the sync puts

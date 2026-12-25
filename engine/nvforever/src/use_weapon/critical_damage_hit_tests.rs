@@ -286,7 +286,8 @@ fn hit(value: Option<u16>, critical: bool) -> f64 {
         assert_eq!((last.attacker, last.weapon, last.critical), (Some(SHOOTER), Some(CLUB), critical));
     }
     assert_jip_hit(&mut a, SHOOTER, CLUB, before - after, critical);
-    assert_eq!(a.world().resource::<Combat>().forms.weapons[&CLUB].crit_damage, 11);
+    // Combat's own table is as the script set it (docs/spec-notes/script-record-changes.md).
+    assert_eq!(a.world().resource::<Combat>().forms.weapons[&CLUB].crit_damage, u32::from(value.unwrap_or(11)));
     assert_eq!(a.world().resource::<Shooters>().stats.landed, 1);
     assert_eq!(a.world().resource::<CombatStats>().actor_strikes, 1);
     before - after

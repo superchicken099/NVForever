@@ -269,7 +269,7 @@ fn play(
     mut amb: ResMut<Ambient>,
     places: Option<Res<AudioPlaces>>,
     sfx: Option<ResMut<Sfx>>,
-    (d, loc, sim): (Res<PlayWorld>, Res<Location>, Res<SimState>),
+    (d, loc, sim, strays): (Res<PlayWorld>, Res<Location>, Res<SimState>, Option<Res<crate::strays::Strays>>),
     (state, paused, poker): (Res<State<PlayState>>, Res<Paused>, Option<Res<crate::poker::PokerScreen>>),
     (player, intro, second): (Option<Res<Player>>, Option<Res<crate::intro::Intro>>, Option<Res<SecondListener>>),
     data: Option<Res<nvf_assets::GameData>>,
@@ -363,13 +363,21 @@ fn play(
     }
     let PlayScratch { heard, sent, sent_sorted, sounding } = &mut *scratch;
     heard.clear();
+    // A marker a script moved sounds from where it is now, not from its place in the
+    // plugins (`crate::strays`).
+    let moved = strays.as_deref().map(|s| &s.sounds);
     heard.extend(
         amb.near
             .iter()
             .map(|&i| &markers[i as usize])
+            .filter(|m| moved.is_none_or(|s| !s.contains_key(&m.ref_id)))
             .filter(|m| sim.world.is_enabled(FormId(m.ref_id)).unwrap_or(!m.initially_disabled))
             .map(|m| Heard { key: u64::from(m.ref_id), sound: m.sound, at: m.position, source: false, looping: false }),
     );
+    if let Some(moved) = moved.filter(|_| settings.play) {
+        let here = moved.iter().filter(|(id, s)| s.space == space && sim.present(**id));
+        heard.extend(here.map(|(&id, s)| Heard { key: u64::from(id), sound: s.sound, at: s.at, source: false, looping: false }));
+    }
     sent.clear();
     for s in sources.read() {
         sent.insert(s.key, Heard { key: s.key, sound: s.sound.0, at: s.at, source: true, looping: s.looping });

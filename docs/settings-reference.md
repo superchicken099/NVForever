@@ -619,6 +619,40 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   SystemSave to the system slot, ForceSave as a new save.
 - Registered in `engine/nvf-play/src/save.rs`
 
+### `autosave-minutes`: Autosave every
+
+- On the page: The game saves to the autosave slot after this long without a save, up to 30 minutes; not in a
+  fight. Off: never. (Stewie's Tweaks Auto-Save Manager)
+- In full: only time in play counts (no menu, conversation or loading screen), and any save
+  written starts the time again. Off by default.
+- Registered in `engine/nvf-play/src/save/manager.rs`
+
+### `autosave-slots`: Autosaves kept
+
+- On the page: How many autosaves are kept, up to 50: each new one takes the place of the oldest. 1 keeps a
+  single autosave. (Stewie's Tweaks Auto-Save Manager)
+- In full: every autosave, whatever asked for it, goes to the oldest of `autosave`,
+  `autosave 2`, … up to this many. 1 by default.
+- Registered in `engine/nvf-play/src/save/manager.rs`
+
+### `autosave-level-up`: Save before a level-up
+
+- On the page: On: the game saves to the autosave slot as a new level is announced, before its menu opens.
+  (Stewie's Tweaks Auto-Save Manager)
+- Registered in `engine/nvf-play/src/save/manager.rs`
+
+### `autosave-quiet`: No autosave message
+
+- On the page: On: an autosave shows no message; one that fails still does. (Stewie's Tweaks Auto-Save
+  Manager)
+- Registered in `engine/nvf-play/src/save/manager.rs`
+
+### `save-mark-active`: Mark the current save
+
+- On the page: On: the save lists mark the save your game was last loaded from or saved to. (Stewie's Tweaks
+  Auto-Save Manager)
+- Registered in `engine/nvf-play/src/save/manager.rs`
+
 ## Gameplay › Combat
 
 ### `localized-dt-dr`: Localized armor DT/DR
@@ -1928,6 +1962,16 @@ rate at the edges; the row of that name here draws them into a smaller image ins
   it is 12 cm away, at up to 5 m a second, through the same collision as walking with the
   stick; once a wall or an actor has stopped it for a tenth of a second, the view stops 25
   cm from it. Off, your head moves the view alone, through walls as well.
+- Registered in `engine/nvforever/src/vr/comfort.rs`
+
+### `vr-jog-in-place`: Jog in place (VR StrideS)
+
+- On the page: For VR StrideS and other walking aids: jogging counts as a full push of the
+  left stick, your thumb as a little less.
+- In full: Off by default. A walking aid moves the left stick while your thumb is off it. On,
+  such a push (over 0.3) goes to the game as a full one, so jogging runs, and a push by your
+  thumb goes no further than 0.92 of the way, which still runs. A script can tell them
+  apart (GetLeftStickX and GetLeftStickY), as a mod that makes jogging a sprint does.
 - Registered in `engine/nvforever/src/vr/comfort.rs`
 
 ## VR › Hands

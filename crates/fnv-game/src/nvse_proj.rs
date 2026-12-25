@@ -40,6 +40,15 @@ pub struct Shot {
     /// weapon fired [hypothesis: the engine does not say which round it fired]
     /// (GetProjectileRefAmmo, `crate::nvse_one111`).
     pub ammo: Option<FormId>,
+    /// `Some` for a projectile a script placed ([`Game::projectile_placed`]).
+    pub placed: Option<Placed>,
+}
+
+/// A projectile a script placed in the world: nothing flies, but its fuse can burn down.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Placed {
+    /// Seconds until it goes off: the PROJ's own timer, or SetDetonationTimer's.
+    pub fuse: Option<f32>,
 }
 
 /// This file's session state (not saved: shots do not outlive a save's load).
@@ -53,9 +62,14 @@ pub struct ProjState {
     pub gone: std::collections::HashSet<FormId>,
 }
 
+/// PROJ `DATA/flags` bits [documented: xEdit PROJ].
+const EXPLODES: u16 = 1 << 1;
+const ALT_TRIGGER: u16 = 1 << 2;
+const DETONATES: u16 = 1 << 10;
+
 impl Game<'_> {
     pub(crate) fn projectile_placed_by_script(&mut self, r: FormId, at: [f32; 3]) {
-        if self.gaps.projs.shots.contains_key(&r) {
+        if self.gaps.projs.shots.get(&r).is_some_and(|s| s.placed.is_none()) {
             self.gaps.projs.position_sets.insert(r, at);
         }
     }
@@ -71,13 +85,106 @@ impl Game<'_> {
             st.shot = true;
         }
         let ammo = if crate::functions::items::equipped_weapon(self, source) == Some(weapon) { self.ammo_in_use(source) } else { None };
-        self.gaps.projs.shots.insert(r, Shot { source, weapon, damage, speed_mult: 1.0, age: 0.0, travelled: 0.0, left: None, impact: None, ammo });
+        self.gaps.projs.shots.insert(r, Shot { source, weapon, damage, speed_mult: 1.0, age: 0.0, travelled: 0.0, left: None, impact: None, ammo, placed: None });
+        self.showoff_projectile_create(r, source, weapon);
         // NPC shots and scripted FireWeapon shots enter `fnv-game` here rather than
         // through `Game::weapon_fired`; same-frame deduplication prevents double-firing
         // after `weapon_fired` or across a shotgun's pellets.
         self.fire_weapon_jip_event(source, weapon, true);
         self.showoff_on_fire_weapon(source, weapon, true);
         Some(r)
+    }
+
+    /// A script placed the projectile `r` of the PROJ base `proj` (PlaceAtMe): it is a live
+    /// projectile like a shot, so the projectile functions work on it [observed: Critical
+    /// and Effects places its critical effects' projectiles, gives them a source with
+    /// SetProjectileRefSource and sets them off with SetDetonationTimer 0]. Nobody's, of its
+    /// PROJ's default weapon, until a script says otherwise [design]. An explosive that goes
+    /// off by its timer alone (a grenade, no proximity) starts burning at once [design: as a
+    /// thrown one's]; a mine waits to be stepped on (`nvf_play::mines`), a charge for its
+    /// detonator.
+    pub(crate) fn projectile_placed(&mut self, r: FormId, proj: FormId) {
+        let Some(t) = self.projectile_traits(proj) else { return };
+        let flags = self.projectile_flags(proj).unwrap_or(0);
+        let timed = flags & EXPLODES != 0 && flags & ALT_TRIGGER != 0 && flags & DETONATES == 0 && t.alt_trigger_proximity <= 0.0;
+        let weapon = match crate::nvse::record_value(self, proj, "DATA", "default_weapon_source") {
+            Some(XVal::Ref(w)) => FormId(w),
+            _ => FormId(0),
+        };
+        let damage = match crate::nvse::record_value(self, weapon, "DATA", "base_damage") {
+            Some(XVal::Num(d)) => d as f32,
+            _ => 0.0,
+        };
+        let placed = Some(Placed { fuse: (timed && t.alt_trigger_timer > 0.0).then_some(t.alt_trigger_timer) });
+        self.gaps.projs.shots.insert(r, Shot { source: FormId(0), weapon, damage, speed_mult: 1.0, age: 0.0, left: None, impact: None, travelled: 0.0, ammo: None, placed });
+        self.showoff_projectile_create(r, FormId(0), weapon);
+    }
+
+    /// GetDetonationTimer for a placed one: the seconds left; FLOAT_MAX for a mine or a
+    /// proximity charge not set off; -1 for the rest [documented].
+    pub(crate) fn placed_fuse_left(&self, r: FormId) -> f64 {
+        if let Some(left) = self.gaps.projs.shots.get(&r).and_then(|s| s.placed?.fuse) {
+            return f64::from(left);
+        }
+        let waits = self.world.peek(r).is_some_and(|w| {
+            let set = EXPLODES | ALT_TRIGGER;
+            self.projectile_flags(w.base).is_some_and(|f| f & set == set) && self.projectile_traits(w.base).is_some_and(|t| t.alt_trigger_proximity > 0.0)
+        });
+        if waits { f64::from(f32::MAX) } else { -1.0 }
+    }
+
+    /// The projectiles scripts placed whose fuse burns: mines among them go off by it, not
+    /// by who comes near.
+    pub fn placed_fuses(&self) -> impl Iterator<Item = FormId> + '_ {
+        self.gaps.projs.shots.iter().filter(|(_, s)| s.placed.is_some_and(|p| p.fuse.is_some())).map(|(r, _)| *r)
+    }
+
+    /// One frame of `dt` seconds for the placed projectiles' fuses. One that burnt down goes
+    /// off where it stands, its explosion the hits of its source with its weapon
+    /// ([`crate::combat::CombatRequest::Burst`]), unless ShowOff:OnPreProjectileExplode's
+    /// handlers prevent it: then they are asked again the next frame [documented: GECK wiki
+    /// ShowOff:OnPreProjectileExplode, a prevented grenade is held a frame and asked again].
+    fn placed_fuses_tick(&mut self, dt: f32) {
+        let (mut due, mut over) = (Vec::new(), Vec::new());
+        for (r, s) in self.gaps.projs.shots.iter_mut() {
+            if s.placed.is_none() {
+                continue;
+            }
+            // Taken away (by a script, or picked up), or a mine that went off
+            // (`nvf_play::mines` disables it); a fuse a script disabled stands still.
+            match self.world.peek(*r) {
+                Some(w) if !w.deleted() && w.enabled() => {}
+                Some(w) if !w.deleted() && s.placed.is_some_and(|p| p.fuse.is_some()) => continue,
+                _ => {
+                    over.push(*r);
+                    continue;
+                }
+            }
+            s.age += dt;
+            if let Some(left) = s.placed.as_mut().and_then(|p| p.fuse.as_mut()) {
+                *left -= dt;
+                if *left <= 0.0 {
+                    due.push(*r);
+                }
+            }
+        }
+        over.sort_unstable();
+        for r in over {
+            self.projectile_gone(r);
+        }
+        due.sort_unstable();
+        for r in due {
+            let Some((base, at)) = self.world.peek(r).map(|w| (w.base, w.pos)) else { continue };
+            let Some(source) = self.gaps.projs.shots.get(&r).map(|s| s.source) else { continue };
+            if !self.pre_projectile_explode(r, (source != FormId(0)).then_some(source)) {
+                continue;
+            }
+            let explosion = self.projectile_traits(base).and_then(|t| t.explosion).filter(|_| self.projectile_flags(base).is_some_and(|f| f & EXPLODES != 0));
+            let Some(s) = self.projectile_gone(r) else { continue };
+            if let Some(explosion) = explosion {
+                self.combat_requests.push(crate::combat::CombatRequest::Burst { explosion, at, source, weapon: s.weapon });
+            }
+        }
     }
 
     /// The engine's frame for a shot in flight: its place, its age and how far it went.
@@ -114,6 +221,7 @@ impl Game<'_> {
         for r in done {
             self.projectile_gone(r);
         }
+        self.placed_fuses_tick(dt);
     }
 
     /// The shot hit `what` (0: the terrain or nothing placed) of Havok material `material`:
@@ -134,9 +242,16 @@ impl Game<'_> {
         self.gaps.projs.shots.get(&r).cloned()
     }
 
+    /// Whose a live shot is and with which weapon, as scripts left them
+    /// (SetProjectileRefSource, SetProjectileRefWeapon).
+    pub fn shot_of(&self, r: FormId) -> Option<(FormId, FormId)> {
+        self.gaps.projs.shots.get(&r).map(|s| (s.source, s.weapon))
+    }
+
     /// The shot is over: its reference goes [observed: proj1, IsFormValid 0 on the kept
     /// reference 30 frames on]. What the scripts left set on it, for the hit.
     pub fn projectile_gone(&mut self, r: FormId) -> Option<Shot> {
+        self.showoff_projectile_destroy(r);
         self.gaps.projs.position_sets.remove(&r);
         let s = self.gaps.projs.shots.remove(&r)?;
         self.retire_projectile(r);
@@ -150,6 +265,7 @@ impl Game<'_> {
         if !self.world.peek(r).is_some_and(|s| s.shot && s.deleted()) {
             return false;
         }
+        self.showoff_projectile_destroy(r);
         self.gaps.projs.shots.remove(&r);
         self.retire_projectile(r);
         true

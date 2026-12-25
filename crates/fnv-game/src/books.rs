@@ -78,6 +78,7 @@ impl Game<'_> {
             self.count_stat(crate::misc_stats::BOOKS_READ, 1.0);
         }
         self.emit(EventKind::BookRead { actor, book, skill, points, value: after, perks: perks.clone() });
+        self.showoff_read_book(actor, book);
         Some(BookRead { book, skill, worth, points, before, after, perks })
     }
 }

@@ -89,6 +89,9 @@ pub struct RowView {
     /// A perk that cannot be taken now: drawn faint [documented: the perk row's
     /// `_TextAlpha`; observed: about half as bright on the owner's screenshots].
     pub dim: bool,
+    /// The row as mods' scripts left its tile (`super::tiles`): its text's opacity and the
+    /// small square's picture, in place of `dim` and `marked`.
+    pub seen: Option<(f32, Option<String>)>,
 }
 
 /// What the menu shows, read from its state and the game.
@@ -243,6 +246,7 @@ impl LevelUp {
                         plus: false,
                         marked: p.chosen.contains(id),
                         dim: !p.available[i],
+                        seen: None,
                     })
                     .collect();
                 let id = p.perks.get(self.selected).copied();
@@ -264,6 +268,7 @@ impl LevelUp {
                         plus: skills.can_raise(i),
                         marked: false,
                         dim: false,
+                        seen: None,
                     })
                     .collect();
                 let a = skills.skills.get(self.selected).and_then(|&s| g.data.actor_value_info(s));

@@ -212,6 +212,41 @@ impl TileMenus {
         enabled
     }
 
+    /// The same for menus a mod's UIO list puts tiles into, by the lists' entries that hold
+    /// (`uio\public\*.txt`): the hand-built drawing of such a menu would leave the mod's
+    /// tiles out. Not the HUD: mods' tiles are drawn over the hand-built HUD already
+    /// (`super::draw::Select::Mods`); nor the menus with no tile drawing, which
+    /// `super::mod_overlay` serves [design].
+    pub fn enable_injected(&mut self, uio: &fnv_ui::uio::Report) -> Vec<&'static str> {
+        use fnv_ui::uio::Target;
+        let into = |menu: &str| uio.decisions.iter().any(|d| d.enabled && matches!(&d.entry.target, Target::Menu(m) if m.eq_ignore_ascii_case(menu)));
+        let mut enabled = Vec::new();
+        for (menu, on) in [
+            (super::menus::MESSAGE_MENU, &mut self.message),
+            (super::menus::QUANTITY_MENU, &mut self.quantity),
+            (super::wait_menu::SLEEP_WAIT_MENU, &mut self.sleep_wait),
+            (super::tutorial_menu::TUTORIAL_MENU, &mut self.tutorial),
+            (super::container_menu::CONTAINER_MENU, &mut self.container),
+            (super::barter_menu::BARTER_MENU, &mut self.barter),
+            (super::recipe_menu::RECIPE_MENU, &mut self.recipe),
+            (super::trait_menu::TRAIT_MENU, &mut self.traits),
+            (super::tag_menu::TAG_MENU, &mut self.tags),
+            (super::stats_menu::STATS_MENU, &mut self.stats),
+            (super::dialog_menu::DIALOG_MENU, &mut self.dialog),
+            (super::inventory_menu::INVENTORY_MENU, &mut self.inventory),
+            (super::repair_services_menu::REPAIR_SERVICES_MENU, &mut self.repair_services),
+            (super::repair_menu::REPAIR_MENU, &mut self.repair_menu),
+            (super::item_mod_menu::ITEM_MOD_MENU, &mut self.item_mod),
+            (super::map_menu::MAP_MENU, &mut self.map),
+        ] {
+            if !*on && into(menu) {
+                *on = true;
+                enabled.push(menu);
+            }
+        }
+        enabled
+    }
+
     /// Detect loose (mod-overridden) XMLs or prefab includes for `HUDMainMenu`,
     /// `DialogMenu`, `InventoryMenu`, `BarterMenu`, and `ContainerMenu` [design, #6769].
     /// Returns all `false` on unmodded vanilla.
@@ -238,6 +273,26 @@ pub struct ModXmlOverrides {
     pub container: bool,
 }
 
+/// The player gave no list of their own, so the menus mods change may be switched on
+/// ([`TileMenus::auto_enable_mod_overrides`], [`TileMenus::enable_injected`]).
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct FollowMods(pub bool);
+
+/// [`TileMenus::enable_injected`] once a game's menu files and UIO lists are read.
+pub(crate) fn follow_injections(follow: Option<Res<FollowMods>>, menus: Option<ResMut<TileMenus>>, script: Res<crate::script::ScriptState>, mut done: Local<bool>) {
+    if *done || !follow.is_some_and(|f| f.0) {
+        return;
+    }
+    let (Some(mut menus), Some(rt)) = (menus, script.rt.as_ref().filter(|rt| rt.game.ui_files.is_some())) else { return };
+    *done = true;
+    let mut now = *menus;
+    let enabled = now.enable_injected(&rt.game.ui_tree.uio);
+    if !enabled.is_empty() {
+        info!("tiles: drawn from their files, as mods put tiles into them: {}", enabled.join(", "));
+        *menus = now;
+    }
+}
+
 /// Read the switch once at start and tell it.
 pub(crate) fn setup(app: &mut App) {
     let unattended = crate::test_aid::Unattended::from_env().0;
@@ -245,6 +300,7 @@ pub(crate) fn setup(app: &mut App) {
     let explicit = list.is_some();
     let (menus, other) = TileMenus::for_run(list.as_ref().map(|(l, _)| l.as_str()));
     app.insert_resource(menus);
+    app.insert_resource(FollowMods(!explicit));
     app.add_systems(Startup, move |mut menus: ResMut<TileMenus>, data: Option<Res<nvf_assets::GameData>>| {
         if !explicit {
             if let Some(data) = data.as_deref() {
@@ -388,7 +444,8 @@ pub fn root_drawn(ui: &Ui, menu: TileId) -> bool {
 pub(crate) fn hide_hand_built(
     menus: Res<TileMenus>,
     script: Res<crate::script::ScriptState>,
-    mut nodes: Query<&mut Visibility, (Or<(With<DrawnByTiles>, With<EnemyPiece>, With<WordsRoot>, With<LimbRoot>, With<MeterRoot>, With<PromptTexts>, With<MessagesArea>, With<QuestArea>, With<BreathRoot>)>, Without<SubtitlesArea>)>,
+    mut nodes: Query<&mut Visibility, (Or<(With<DrawnByTiles>, With<EnemyPiece>, With<WordsRoot>, With<LimbRoot>, With<MeterRoot>, With<PromptTexts>, With<QuestArea>, With<BreathRoot>)>, Without<SubtitlesArea>, Without<MessagesArea>)>,
+    mut messages: Query<&mut Visibility, (With<MessagesArea>, Without<SubtitlesArea>)>,
     mut subtitles: Query<&mut Visibility, With<SubtitlesArea>>,
 ) {
     let menu = script.rt.as_ref().filter(|rt| rt.game.ui_files.is_some()).and_then(|rt| rt.game.ui_tree.menu(super::draw::HUD_MENU).map(|m| (&rt.game.ui_tree, m)));
@@ -398,10 +455,16 @@ pub(crate) fn hide_hand_built(
     subtitles.iter_mut().for_each(|mut v| {
         v.set_if_neq(subtitles_visibility(hide));
     });
+    // Its drawer gives the area back each frame (`corner_messages::draw`).
+    if !hide.pieces && menu.is_some_and(|(ui, _)| crate::reticle::hud_messages_moved_away(ui)) {
+        for mut v in &mut messages {
+            v.set_if_neq(Visibility::Hidden);
+        }
+    }
     if !hide.pieces {
         return;
     }
-    for mut v in &mut nodes {
+    for mut v in nodes.iter_mut().chain(&mut messages) {
         v.set_if_neq(Visibility::Hidden);
     }
 }
@@ -913,5 +976,24 @@ mod tests {
         let enabled_all = custom.auto_enable_mod_overrides(all);
         assert_eq!(enabled_all, vec!["HUDMainMenu", "DialogMenu", "InventoryMenu", "BarterMenu", "ContainerMenu"]);
         assert!(custom.hud && custom.dialog && custom.inventory && custom.barter && custom.container);
+    }
+
+    /// A mod's UIO list with a condition that holds and a file that is there switches its
+    /// menu to the tile drawing; one that does not apply, and the HUD, change nothing.
+    #[test]
+    fn a_menu_a_mod_puts_tiles_into_is_drawn_from_its_file() {
+        let src = fnv_ui::MemSource::default()
+            .with("menus/prefabs/needs.xml", "<rect name=\"needs\"/>")
+            .with("uio/public/a.txt", "needs.xml::SleepWaitMenu::SWM_MainRect\ntrue\nneeds.xml::chargenmenu\n!?Other.esp")
+            .with("uio/public/b.txt", "needs.xml::HUDMainMenu\ntrue\nneeds.xml::ContainerMenu\n?Other.esp\ngone.xml::BarterMenu\ntrue\nneeds.xml::HackingMenu\ntrue");
+        let uio = fnv_ui::uio::Report::read(&src, &|_| false);
+        let (mut menus, _) = TileMenus::for_run(None);
+        let before = menus;
+        assert_eq!(menus.enable_injected(&uio), ["SleepWaitMenu", "CharGenMenu"]);
+        assert_eq!(menus, TileMenus { sleep_wait: true, tags: true, ..before });
+        assert!(menus.enable_injected(&uio).is_empty(), "switched on once");
+        let (mut plain, _) = TileMenus::for_run(None);
+        assert!(plain.enable_injected(&Default::default()).is_empty());
+        assert_eq!(plain, before);
     }
 }

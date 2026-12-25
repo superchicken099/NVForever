@@ -18,11 +18,22 @@ use bevy::window::PrimaryWindow;
 #[cfg(windows)]
 use bevy::window::RawHandleWrapper;
 
-use fnv_game::fos_convert::{convert_fos, ConvertOptions};
+use fnv_game::fos_convert::{convert_fos_with_cosave, ConvertOptions};
 use fnv_save::fos::{self, Fos, FosHeader};
+use fnv_save::nvse::NvseCosave;
 use fnv_util::words::{tr, trf};
 
 const SAVE_PATH: &str = "My Games/FalloutNV/Saves";
+
+/// The Mod Organizer 2 profile's own saves folder, when the session plays one (`--mo2`).
+static PROFILE_SAVES: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The played Mod Organizer 2 profile keeps its saves in `dir`: Import original game save
+/// lists them too. Started from MO2 itself its file system already maps them over the
+/// game's own folder. The folder is only read.
+pub fn set_profile_saves(dir: PathBuf) {
+    let _ = PROFILE_SAVES.set(dir);
+}
 
 fn standard_dirs() -> Vec<PathBuf> {
     let user = directories::UserDirs::new();
@@ -56,7 +67,24 @@ fn scan_dirs() -> Vec<PathBuf> {
             Vec::new()
         }
         Some(dir) => vec![PathBuf::from(dir)],
-        None => standard_dirs(),
+        None => PROFILE_SAVES.get().cloned().into_iter().chain(standard_dirs()).collect(),
+    }
+}
+
+/// The script extender's co-save beside `source`, when there is one that reads; a broken
+/// one is named in the log and the save is converted without it.
+fn cosave_beside(source: &Path) -> (bool, Option<NvseCosave>) {
+    let path = source.with_extension("nvse");
+    if !path.is_file() {
+        return (false, None);
+    }
+    let read = fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| NvseCosave::parse(&bytes).map_err(|e| e.to_string()));
+    match read {
+        Ok(cosave) => (true, Some(cosave)),
+        Err(e) => {
+            bevy::log::warn!("save import: co-save {}: {e}", path.display());
+            (true, None)
+        }
     }
 }
 
@@ -197,12 +225,13 @@ fn convert(source: &Path, dir: &Path, context: Context) -> Result<Imported, Box<
     }
 
     let fos = Fos::parse(&fs::read(source)?)?;
+    let (cosave_present, cosave) = cosave_beside(source);
     let options = ConvertOptions {
         plugins: context.plugins,
-        cosave_present: source.with_extension("nvse").is_file(),
+        cosave_present,
         ..Default::default()
     };
-    let converted = convert_fos(&fos, context.data, context.forms, context.refs, &options)?;
+    let converted = convert_fos_with_cosave(&fos, cosave.as_ref(), context.data, context.forms, context.refs, &options)?;
     let body = serde_json::to_vec(&converted.body)?;
     let verified: fnv_save::SaveBody<fnv_game::game::GameSnapshot> = serde_json::from_slice(&body)?;
     verified.game.check()?;
@@ -522,6 +551,7 @@ fn finish(
         Outcome::Failed => list.import.status = Some(Status::Failed),
         Outcome::Converted(result) => {
             list.import.close_panel();
+            list.who = None;
             list.refresh(dir);
             *selected = list
                 .saves
@@ -845,6 +875,15 @@ mod tests {
         assert_eq!(saves[0].header.level, 5);
         assert_eq!(saves[0].header.location, "Test Room");
         assert_eq!(saves[0].header.save_number, 12);
+    }
+
+    #[test]
+    fn a_broken_cosave_is_there_but_not_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("Test.fos");
+        assert_eq!(cosave_beside(&source), (false, None));
+        fs::write(source.with_extension("nvse"), b"authored cosave").unwrap();
+        assert_eq!(cosave_beside(&source), (true, None));
     }
 
     #[test]

@@ -20,6 +20,12 @@
 //! stood upright). Presence comes from the simulation, so a save with the parent already
 //! enabled is drawn here, posed, too.
 //!
+//! Drawn here too: a placed reference of any kind a script moved into another cell, there,
+//! while its own cell is not loaded (`crate::strays`: Honest Hearts' rain, held at the
+//! player by its quest's script). It stays under the cell it was first drawn in while that
+//! is loaded, moved as the script moves it ([`follow`]), so its particles go on without a
+//! break as the player walks from cell to cell [design].
+//!
 //! Not drawn here: actors (ACHR/ACRE; `actors.rs` builds them), SpeedTrees, markers, and
 //! lights' light sources (only a light's model). The enabled-at-start rule is a copy of
 //! world.rs's (`WorldData::enabled`) [coordination: one shared function would keep the
@@ -124,6 +130,9 @@ pub struct ScriptDrawn {
     cells: HashMap<RenderCell, Vec<Dormant>>,
     /// Drawn: reference → (root, the cell entity it hangs under).
     pub drawn: BTreeMap<u32, (Entity, Entity)>,
+    /// The references met in other cells than their own (`crate::strays`): what to draw,
+    /// `None` for one that shows nothing.
+    strays: HashMap<u32, Option<Dormant>>,
     /// References whose stored pose was logged (once per reference, however often its
     /// cell comes back).
     posed_told: HashSet<u32>,
@@ -177,21 +186,42 @@ fn dormant_in(play: &PlayWorld, sim: &SimState, cell: RenderCell) -> Vec<Dormant
             .cloned()
             .unwrap_or_default(),
     };
-    ids.into_iter()
-        .filter_map(|r| {
-            let p = play.index.placement(play.lo, play.schema, r.0)?;
-            // A primitive enabled by a script still shows nothing (level-design.md §4.1).
-            if &p.sig != b"REFR" || p.deleted() || !p.draws_base_model() || enabled_at_start(play, &p, 0) {
-                return None;
-            }
-            let b = base_object(play.lo, play.schema, p.base?)?;
-            if !drawn_type(&b) {
-                return None;
-            }
-            let path = b.world_model_path().filter(|m| !is_marker(m) && !m.ends_with(".spt"))?;
-            Some(Dormant { placement: p, path, sig: b.sig })
-        })
-        .collect()
+    ids.into_iter().filter_map(|r| drawable(play, r.0).filter(|d| !enabled_at_start(play, &d.placement, 0))).collect()
+}
+
+/// What of a placed reference this module can draw.
+fn drawable(play: &PlayWorld, id: u32) -> Option<Dormant> {
+    let p = play.index.placement(play.lo, play.schema, id)?;
+    // A primitive enabled by a script still shows nothing (level-design.md §4.1).
+    if &p.sig != b"REFR" || p.deleted() || !p.draws_base_model() {
+        return None;
+    }
+    let b = base_object(play.lo, play.schema, p.base?)?;
+    if !drawn_type(&b) {
+        return None;
+    }
+    let path = b.world_model_path().filter(|m| !is_marker(m) && !m.ends_with(".spt"))?;
+    Some(Dormant { placement: p, path, sig: b.sig })
+}
+
+/// What to do about one reference this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Nothing,
+    Drop,
+    Draw,
+}
+
+/// `drawn` under a cell's entity (`None`: not drawn); `to`: the entity of the loaded cell
+/// it stands in, its own cell (`own`) or one a script moved it into, where it stays under
+/// the entity it has while that is there ([`follow`] moves it).
+fn step(drawn: Option<Entity>, want: bool, own: bool, to: Option<Entity>) -> Step {
+    match (drawn, to.filter(|_| want)) {
+        (None, Some(_)) => Step::Draw,
+        (None, None) => Step::Nothing,
+        (Some(e), Some(to)) if !own || e == to => Step::Nothing,
+        (Some(_), _) => Step::Drop,
+    }
 }
 
 /// Reference pose in game space (the simulation's position and rotation once it holds
@@ -241,6 +271,7 @@ pub(crate) fn sync(
     mut state: ResMut<ScriptDrawn>,
     mut models: ModelCtx,
     fades: Option<Res<crate::fade::Fades>>,
+    strays: Option<Res<crate::strays::Strays>>,
 ) {
     if script.rt.is_none() {
         return;
@@ -249,90 +280,127 @@ pub(crate) fn sync(
     let loaded: HashMap<RenderCell, (Entity, Vec3)> = cells.iter().map(|(e, c, t)| (*c, (e, t.translation))).collect();
     // Drawn under a cell entity that went (render streaming, travel): gone with it.
     st.drawn.retain(|_, (root, cell_e)| roots.contains(*root) && loaded.values().any(|(e, _)| e == cell_e));
-    for (&cell, &(cell_e, origin)) in &loaded {
-        let dormant = st.cells.entry(cell).or_insert_with(|| dormant_in(&play, &sim, cell));
-        for d in dormant.iter() {
-            let id = d.placement.form_id;
-            // One fading out (Disable 1, `crate::fade`) stays until its fade is over
-            // [from the branch claude/script-params-engine].
-            let want = sim.present(id) || fades.as_ref().is_some_and(|f| f.fading_out(id));
-            match st.drawn.get(&id) {
-                Some(&(root, e)) if !want || e != cell_e => {
-                    commands.entity(root).try_despawn();
-                    st.drawn.remove(&id);
-                    info!("reference 0x{id:08X} no longer drawn by scripts (disabled or moved cell)");
-                }
-                Some(_) => {}
-                None if want => {
-                    let Some(model) = models.model(&d.path) else {
-                        warn_once!("reference 0x{id:08X}: model {} could not be loaded", d.path);
-                        continue;
-                    };
-                    let t = Transform::from_matrix(Mat4::from(Affine3A::from_translation(-origin) * pose(&sim, &d.placement)));
-                    let root = commands.spawn((Name::new(format!("Enabled {id:08X}")), ScriptDrawnRoot(id), ScriptDrawnModel(d.path.clone()), t, Visibility::default(), ChildOf(cell_e))).id();
-                    // A rig that only plays the model as an effect (`Rig::effect`, a mine's light
-                    // controller) is not drawn as one: as render streaming, a reference's own node
-                    // hierarchy is for an idle, a door or script groups, and the flat shapes keep a
-                    // mine's light parts (`crate::mines::MineLight`).
-                    // A moveable static of loose parts too: its bodies move its nodes once
-                    // they fall ([`ScriptDrawnLoose`]).
-                    let loose = falls_loose(&d.sig, &model);
-                    let shapes = match model.rig.as_ref().filter(|rig| rig.idle.is_some() || rig.door.is_some() || !rig.groups.is_empty() || loose) {
-                        Some(rig) => {
-                            let (r, drawn, nodes) = rig.spawn_nodes(&mut commands, root, Transform::IDENTITY, &d.path, 0.0);
-                            commands.entity(r).insert(RefVisual(id));
-                            if !rig.groups.is_empty() {
-                                commands.entity(r).insert(ScriptDrawnRig { reference: id, path: d.path.clone(), nodes: nodes.clone() });
-                            }
-                            // Its nodes by name, for what follows one (`crate::RefNodes`): the
-                            // map spawn_nodes made, kept rather than dropped.
-                            // A door that opens in place: nvforever's door drawing poses it
-                            // as it does render streaming's (#2420: Ranger Station
-                            // Charlie's door, enabled with its enable parent, stayed drawn
-                            // shut while it opened and its collision swung away).
-                            if rig.door.is_some() {
-                                commands.entity(r).insert(ScriptDrawnDoor { reference: id, path: d.path.clone(), nodes: nodes.clone(), open_by_default: d.placement.open_by_default });
-                            }
-                            if loose {
-                                commands.entity(r).insert(ScriptDrawnLoose { reference: id, path: d.path.clone(), nodes: nodes.clone() });
-                            }
-                            commands.entity(r).insert(crate::RefNodes { reference: id, nodes });
-                            for e in &drawn {
-                                commands.entity(*e).insert(RefVisual(id));
-                            }
-                            drawn.len()
-                        }
-                        None => {
-                            // A jointed object left posed by its designer (`XRGD`), as render
-                            // streaming draws one enabled from the start (issue #2339).
-                            let posed = stored_pose(&play, d, &model, || clutter_pose::body_nodes(&models.data, &d.path));
-                            if let Some(p) = posed.as_ref().filter(|_| st.posed_told.insert(id)) {
-                                info!("clutter pose: 0x{id:08X} {} drawn in its stored pose, enabled at run time ({} bodies)", d.path, p.bodies);
-                            }
-                            // Shapes below a billboard node under an entity for it that
-                            // turns to the camera, as render streaming draws them (#2549).
-                            let mut boards = nvf_assets::model::BakedBillboards::default();
-                            for s in &model.shapes {
-                                let shape = clutter_pose::shape_transform(posed.as_ref(), s);
-                                let (parent, shape) = posed.is_none().then(|| boards.place(&mut commands, root, &model, Affine3A::IDENTITY, s, ())).flatten().unwrap_or((root, shape));
-                                let e = commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(Mat4::from(shape)), RefVisual(id), ChildOf(parent))).id();
-                                if let Some(x) = d.placement.emittance.filter(|_| s.external_emittance) {
-                                    commands.entity(e).insert(WantsEmittance(x));
-                                }
-                                if let Some(l) = crate::mines::MineLight::of(s.name.as_deref(), &s.ancestors) {
-                                    commands.entity(e).insert(l);
-                                }
-                            }
-                            model.shapes.len()
-                        }
-                    };
-                    info!("reference 0x{id:08X} drawn (enabled at run time): {}, {shapes} shapes, in {cell:?}", d.path);
-                    st.drawn.insert(id, (root, cell_e));
-                }
-                None => {}
+    for &cell in loaded.keys() {
+        st.cells.entry(cell).or_insert_with(|| dormant_in(&play, &sim, cell));
+    }
+    let moved = strays.as_deref().map(|s| &s.refs);
+    for &id in moved.into_iter().flat_map(|m| m.keys()) {
+        st.strays.entry(id).or_insert_with(|| drawable(&play, id));
+    }
+    let at_home = loaded.iter().flat_map(|(cell, &at)| st.cells[cell].iter().map(move |d| (d, true, Some(at))));
+    // Moved into another cell: drawn there while their own is not loaded (when it is, what
+    // draws that cell's references moves them).
+    let elsewhere = moved.into_iter().flatten().filter(|(_, s)| s.home.is_none_or(|h| !loaded.contains_key(&h)));
+    let elsewhere = elsewhere.filter_map(|(id, s)| Some((st.strays.get(id)?.as_ref()?, false, loaded.get(&s.now).copied())));
+    let mut met = HashSet::new();
+    for (d, own, to) in at_home.chain(elsewhere) {
+        let id = d.placement.form_id;
+        // One fading out (Disable 1, `crate::fade`) stays until its fade is over
+        // [from the branch claude/script-params-engine].
+        let want = sim.present(id) || fades.as_ref().is_some_and(|f| f.fading_out(id));
+        let drawn = st.drawn.get(&id).map(|&(_, e)| e);
+        match (step(drawn, want, own, to.map(|t| t.0)), to) {
+            (Step::Draw, Some((cell_e, origin))) => {
+                let Some((root, shapes)) = draw(&mut commands, &play, &sim, &mut models, &mut st.posed_told, d, cell_e, origin) else { continue };
+                let why = if own { "enabled at run time" } else { "moved here by a script" };
+                info!("reference 0x{id:08X} drawn ({why}): {}, {shapes} shapes, at {:?}", d.path, pose(&sim, &d.placement).translation);
+                st.drawn.insert(id, (root, cell_e));
+                met.insert(id);
             }
+            (Step::Nothing, _) if drawn.is_some() => {
+                met.insert(id);
+            }
+            _ => {}
         }
     }
+    // Disabled, back in its own cell, or gone where nothing is loaded.
+    st.drawn.retain(|id, (root, _)| {
+        let keep = met.contains(id);
+        if !keep {
+            commands.entity(*root).try_despawn();
+            info!("reference 0x{id:08X} no longer drawn by scripts (disabled or moved cell)");
+        }
+        keep
+    });
+}
+
+/// Draw a reference under a cell's entity: its root and how many shapes it has, or `None`
+/// for a model that could not be read.
+#[allow(clippy::too_many_arguments)]
+fn draw(
+    commands: &mut Commands,
+    play: &PlayWorld,
+    sim: &SimState,
+    models: &mut ModelCtx,
+    posed_told: &mut HashSet<u32>,
+    d: &Dormant,
+    cell_e: Entity,
+    origin: Vec3,
+) -> Option<(Entity, usize)> {
+    let id = d.placement.form_id;
+    let Some(model) = models.model(&d.path) else {
+        warn_once!("reference 0x{id:08X}: model {} could not be loaded", d.path);
+        return None;
+    };
+    let t = Transform::from_matrix(Mat4::from(Affine3A::from_translation(-origin) * pose(sim, &d.placement)));
+    let root = commands.spawn((Name::new(format!("Enabled {id:08X}")), ScriptDrawnRoot(id), ScriptDrawnModel(d.path.clone()), t, Visibility::default(), ChildOf(cell_e))).id();
+    // A rig that only plays the model as an effect (`Rig::effect`, a mine's light
+    // controller) is not drawn as one: as render streaming, a reference's own node
+    // hierarchy is for an idle, a door or script groups, and the flat shapes keep a
+    // mine's light parts (`crate::mines::MineLight`).
+    // A moveable static of loose parts too: its bodies move its nodes once
+    // they fall ([`ScriptDrawnLoose`]).
+    let loose = falls_loose(&d.sig, &model);
+    let shapes = match model.rig.as_ref().filter(|rig| rig.idle.is_some() || rig.door.is_some() || !rig.groups.is_empty() || loose) {
+        Some(rig) => {
+            let (r, drawn, nodes) = rig.spawn_nodes(commands, root, Transform::IDENTITY, &d.path, 0.0);
+            commands.entity(r).insert(RefVisual(id));
+            if !rig.groups.is_empty() {
+                commands.entity(r).insert(ScriptDrawnRig { reference: id, path: d.path.clone(), nodes: nodes.clone() });
+            }
+            // Its nodes by name, for what follows one (`crate::RefNodes`): the
+            // map spawn_nodes made, kept rather than dropped.
+            // A door that opens in place: nvforever's door drawing poses it
+            // as it does render streaming's (#2420: Ranger Station
+            // Charlie's door, enabled with its enable parent, stayed drawn
+            // shut while it opened and its collision swung away).
+            if rig.door.is_some() {
+                commands.entity(r).insert(ScriptDrawnDoor { reference: id, path: d.path.clone(), nodes: nodes.clone(), open_by_default: d.placement.open_by_default });
+            }
+            if loose {
+                commands.entity(r).insert(ScriptDrawnLoose { reference: id, path: d.path.clone(), nodes: nodes.clone() });
+            }
+            commands.entity(r).insert(crate::RefNodes { reference: id, nodes });
+            for e in &drawn {
+                commands.entity(*e).insert(RefVisual(id));
+            }
+            drawn.len()
+        }
+        None => {
+            // A jointed object left posed by its designer (`XRGD`), as render
+            // streaming draws one enabled from the start (issue #2339).
+            let posed = stored_pose(play, d, &model, || clutter_pose::body_nodes(&models.data, &d.path));
+            if let Some(p) = posed.as_ref().filter(|_| posed_told.insert(id)) {
+                info!("clutter pose: 0x{id:08X} {} drawn in its stored pose, enabled at run time ({} bodies)", d.path, p.bodies);
+            }
+            // Shapes below a billboard node under an entity for it that
+            // turns to the camera, as render streaming draws them (#2549).
+            let mut boards = nvf_assets::model::BakedBillboards::default();
+            for s in &model.shapes {
+                let shape = clutter_pose::shape_transform(posed.as_ref(), s);
+                let (parent, shape) = posed.is_none().then(|| boards.place(commands, root, &model, Affine3A::IDENTITY, s, ())).flatten().unwrap_or((root, shape));
+                let e = commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(Mat4::from(shape)), RefVisual(id), ChildOf(parent))).id();
+                if let Some(x) = d.placement.emittance.filter(|_| s.external_emittance) {
+                    commands.entity(e).insert(WantsEmittance(x));
+                }
+                if let Some(l) = crate::mines::MineLight::of(s.name.as_deref(), &s.ancestors) {
+                    commands.entity(e).insert(l);
+                }
+            }
+            model.shapes.len()
+        }
+    };
+    Some((root, shapes))
 }
 
 #[cfg(test)]
@@ -402,6 +470,25 @@ pub(crate) mod tests {
         app.world_mut().write_message(crate::RefRepose { form_id: CARD });
         app.update();
         assert!((z(&app) - 170.0).abs() < 1e-3);
+    }
+
+    /// A reference a script moved out of its own cell (`crate::strays`): drawn where it stands
+    /// while that cell is not loaded, under the entity it has as it moves on, and left to its
+    /// own cell's drawing once that is there.
+    #[test]
+    fn a_reference_moved_into_another_cell_is_drawn_there() {
+        let cell = |n: u32| Some(Entity::from_raw_u32(n).unwrap());
+        assert_eq!(step(None, true, false, cell(1)), Step::Draw);
+        assert_eq!(step(None, true, false, None), Step::Nothing, "in a cell that is not loaded");
+        assert_eq!(step(None, false, false, cell(1)), Step::Nothing, "disabled");
+        assert_eq!(step(cell(1), true, false, cell(2)), Step::Nothing, "walked on into the next cell");
+        assert_eq!(step(cell(1), true, false, None), Step::Drop);
+        assert_eq!(step(cell(1), false, false, cell(1)), Step::Drop);
+        assert_eq!(step(cell(1), true, true, cell(2)), Step::Drop, "its own cell is there: drawn under that");
+        assert_eq!(step(cell(2), true, true, cell(2)), Step::Nothing);
+        let (play, _) = crate::strays::tests::world();
+        assert_eq!(drawable(&play, crate::strays::tests::RAIN).map(|d| d.path), Some("meshes\\test\\rain.nif".into()));
+        assert!(drawable(&play, crate::strays::tests::HUM).is_none(), "a sound marker shows nothing");
     }
 
     /// Issue #1620, as world.rs's `enabled` is tested: under an enable parent a reference's

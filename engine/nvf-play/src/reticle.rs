@@ -1142,6 +1142,16 @@ fn tile_hidden_or_offscreen(ui: &fnv_ui::Ui, root: fnv_ui::TileId, tile_id: fnv_
     false
 }
 
+/// Whether a script moved the original's corner messages out of view, as a mod that draws
+/// them itself does (`SetUIFloat "HUDMainMenu\\Messages\\y" -9999`) [observed: ELMO]: the
+/// hand-built ones are not drawn then. Only the place counts: the engine writes `visible`.
+pub(crate) fn hud_messages_moved_away(ui: &fnv_ui::Ui) -> bool {
+    let Some(root) = ui.find_tile("HUDMainMenu") else { return false };
+    let Some(tile) = ui.find_child_path(root, "Messages") else { return false };
+    let away = |axis: &str| ui.tile(tile).get(axis).map(fnv_ui::Value::num).is_some_and(|v| v.is_finite() && v.abs() >= 5000.0);
+    ui.tile(tile).live && (away("x") || away("y"))
+}
+
 /// Whether a script or mod XML has hidden or moved `HUDMainMenu/Info` (or `InfoWrap`, or
 /// its prompt caption children) offscreen in the tile tree, suppressing the hand-built
 /// crosshair prompt.
@@ -1517,6 +1527,22 @@ mod tests {
         fnv_game::ui_hud::write(&mut ui, shown, &texts);
         assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/x"), Some(-5000.0));
         assert!(hud_reticle_suppressed(&ui, false));
+    }
+
+    /// A mod that draws the corner messages itself puts the original's tile far off; the
+    /// engine's `visible` there says nothing about that.
+    #[test]
+    fn the_corner_messages_go_only_when_a_script_moves_them_far_off() {
+        let mut ui = fnv_ui::Ui::new();
+        assert!(!hud_messages_moved_away(&ui), "no HUD file");
+        let src = fnv_ui::MemSource::default().with("menus/hud.xml", r#"<menu name="HUDMainMenu"><rect name="Messages"><x>40</x><y>30</y><visible>0</visible></rect></menu>"#);
+        ui.load_menu(&src, "menus/hud.xml").unwrap();
+        assert!(!hud_messages_moved_away(&ui));
+        let tile = ui.find_tile("HUDMainMenu/Messages").unwrap();
+        for (axis, at, away) in [("y", -9999.0, true), ("y", 200.0, false), ("x", 6000.0, true), ("x", 40.0, false)] {
+            ui.set_trait(tile, axis, fnv_ui::Value::Num(at));
+            assert_eq!(hud_messages_moved_away(&ui), away, "{axis} {at}");
+        }
     }
 
     /// The engine's own `visible` 0 while aiming is not a mod hiding the crosshair (#7741):

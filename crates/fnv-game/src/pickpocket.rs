@@ -309,13 +309,15 @@ impl Game<'_> {
 
     /// The player took `count` of `item` from `victim` unseen: theft from its owner (the
     /// victim's base), so karma as for any theft (`crime.md` §3.1: an unseen theft costs
-    /// karma too), and one more Pockets Picked [hypothesis: one per successful take].
+    /// karma too), and one more Pockets Picked [hypothesis: one per successful take]. With
+    /// the Pickpocket Overhaul tweak's option on, a victim hostile to the player costs none.
     pub fn pickpocket_took(&mut self, victim: FormId, item: FormId, count: i32) {
         let owner = base_of(self, victim);
+        let foe = self.tweaks.pickpocket_overhaul && self.tweaks.pp_friendly_karma && crate::rest::hostile_to_player(self, victim);
         if let Some(owner) = owner {
             let o = Ownership { owner, rank: None, from_cell: false };
             let s = self.crime_settings();
-            if self.karma_for_theft_from(&o) {
+            if !foe && self.karma_for_theft_from(&o) {
                 let name = self.data.name(item);
                 self.change_karma(s.stealing, format!("pickpocketing {name} x{count}"));
             }

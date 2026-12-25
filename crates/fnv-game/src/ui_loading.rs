@@ -373,6 +373,15 @@ pub fn realtime_pip_boy_map_withheld(ui: &Ui) -> bool {
     ui.uio.decisions.iter().any(|d| !d.enabled && d.reason == REALTIME_WITHHELD && is_realtime_minimap_override(&d.entry))
 }
 
+/// `globals()`'s opacity of the menus' black backgrounds, 32 in globals.xml.
+const FILL_ALPHA: &str = "_background_fill_alpha";
+
+/// What it reads in the running original: 255 x the INI's `fMenuBackgroundOpacity` of 0.76
+/// [observed: `CM_Background`'s and `TM_Background`'s `alpha`, which copy it, 193.8, container
+/// menu and capture b2_tutorial; hypothesis: the code writes the global itself, not each
+/// background]. A mod's menu page that copies it gets the same darkness (ELMO's message log).
+const MENU_FILL_ALPHA: f64 = 193.8;
+
 pub fn load(game: &mut Game<'_>, files: Box<dyn Source + Send + Sync>, paths: impl IntoIterator<Item = String>) -> LoadReport {
     let mut ui = Ui::new();
     let texts = game.ui_player_text();
@@ -381,6 +390,10 @@ pub fn load(game: &mut Game<'_>, files: Box<dyn Source + Send + Sync>, paths: im
     keep_modern_minimap_on_hud(&mut ui);
     if !ui.load_globals(files.as_ref()) {
         ui.warnings.push("menus\\globals.xml: not found".into());
+    }
+    let globals = ui.globals();
+    if ui.tile(globals).get(FILL_ALPHA).is_some() {
+        ui.set_trait(globals, FILL_ALPHA, fnv_ui::Value::Num(MENU_FILL_ALPHA));
     }
     let index = MenuIndex::build(files.as_ref(), paths);
     ui.warnings.extend(index.warnings.iter().cloned());

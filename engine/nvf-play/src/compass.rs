@@ -45,7 +45,7 @@
 //!   [hypothesis: as the Pip-Boy's maps draw it over theirs, pipboy.md §5.3; a marker in
 //!   another place has no mark, no door is followed to it].
 //! - **Above or below** (the player's Quest and Player Marker Height Indicator tweaks):
-//!   a quest mark or the player's marker more than [`HEIGHT_STEP`] above or below the
+//!   a quest mark, a living actor's pip or the player's marker more than [`HEIGHT_STEP`] above or below the
 //!   player's feet gets a short bar over or under its picture on the hand-built HUD
 //!   [design: docs/design/tweaks.md; NVForever's own sign, the tile-drawn HUD shows none].
 //! - The actors' range is a guess: no game setting for it is in the masters [hypothesis].
@@ -489,6 +489,7 @@ fn gather(
     let nearest_unfound = tweaks.as_ref().is_some_and(|t| t.nearest_unfound_on_compass);
     // The player's tweaks: above or below for quest marks and the player's marker.
     let (quest_height, marker_height) = tweaks.as_ref().map_or((false, false), |t| (t.compass_quest_height, t.compass_marker_height));
+    let npc_height = tweaks.as_ref().is_some_and(|t| t.compass_npc_height);
     // The player's tweak keeps the newly dead on the compass for a while, until the
     // crosshair has been on them [design: docs/design/tweaks.md].
     let dead_secs = tweaks.as_ref().map_or(0.0, |t| t.recent_dead_secs);
@@ -570,7 +571,8 @@ fn gather(
                 } else {
                     Mark::Actor
                 };
-                out.push((Near { mark, at: [at[0], at[1]], body: bodies.contains_key(&r.0).then_some(r.0), rise: 0 }, shown));
+                let rise = if npc_height { rise_of(at[2] - feet[2]) } else { 0 };
+                out.push((Near { mark, at: [at[0], at[1]], body: bodies.contains_key(&r.0).then_some(r.0), rise }, shown));
             }
             g.other.jg9.compass_hostile = nearest.map(|n| n.map(|(_, x)| direction_of(x)));
             out

@@ -368,7 +368,10 @@ Ruled since the plan was written:
   NVForever's own, not the plugin's.
 - **Mod-shipped Stewie's Tweaks INIs** (`Tweaks\INIs`, `Tweaks\GameSettings`) may set
   NVForever's own tweak settings at start-up (owner, 2026-11-24; #3535); a value the player
-  stores in `NVForever.ini` still wins.
+  stores in `NVForever.ini` still wins. In a session that plays a mod manager's list the
+  player's own `nvse_stewie_tweaks.ini` and three patches of `jip_nvse.ini` do so too
+  (owner request, 2026-12-24;
+  [stewie-modular-inis.md](../spec-notes/stewie-modular-inis.md)).
 - **The reported Stewie's Tweaks version is 945** (owner, 2026-11-24; #3665), with the live
   Casino Rewards Fix run of [ext-version.md](../spec-notes/ext-version.md) §5.1 waived.
 
@@ -394,7 +397,9 @@ Ruled since the plan was written:
 menu-xml.md §5/§8, hud.md §14.8] `*:N` and `name:N` count from the last matching
 child, zero-based. [design] fnv-ui applies this to all indexed UI function paths;
 the HUD copies are created in reverse order to preserve their captured paths.
-Unindexed lookup and draw traversal keep file order [hypothesis: unindexed lookup].
+Unindexed lookup and draw traversal keep file order [hypothesis: unindexed lookup]; since
+2026-12-24 a script's unindexed name for rows the code made alike gives the last of them
+(menu-xml.md §5).
 The captures used JIP GetUIFloatAlt; deprecated xNVSE GetUIFloat parity and other
 menus/scripts remain untested [hypothesis]. No dependence on first-child indexing
 was established in vanilla data by these captures; absence of such a dependency

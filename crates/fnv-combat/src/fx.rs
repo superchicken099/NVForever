@@ -263,6 +263,21 @@ pub struct FxForms {
     pub creature_impacts: HashMap<FormId, FormId>,
 }
 
+impl FxForms {
+    /// `clone` (a script's TempCloneForm) sounds and looks as `original`, where it has no
+    /// entry yet.
+    pub fn copy_form(&mut self, original: FormId, clone: FormId) {
+        fn copy<T: Clone>(table: &mut HashMap<FormId, T>, original: FormId, clone: FormId) {
+            if let Some(x) = table.get(&original).filter(|_| !table.contains_key(&clone)).cloned() {
+                table.insert(clone, x);
+            }
+        }
+        copy(&mut self.weapons, original, clone);
+        copy(&mut self.projectiles, original, clone);
+        copy(&mut self.explosions, original, clone);
+    }
+}
+
 const SIGS: &[&[u8; 4]] = &[b"SOUN", b"WEAP", b"PROJ", b"EXPL", b"ADDN", b"IPCT", b"IPDS", b"TXST"];
 
 enum Loaded {

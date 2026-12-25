@@ -188,12 +188,12 @@ pub(super) fn find_under(ui: &Ui, parent: TileId, path: &str) -> Option<TileId> 
 /// Uncaptured copy names retain template names [hypothesis: hud.md §14.6];
 /// template identifiers/names [documented: menus/prefabs/hudtemplates.xml].
 pub fn build(ui: &mut Ui) {
-    // Seed engine-owned `x`/`y` layout traits on `Info`, `InfoWrap`, and `ReticleCenter`
-    // when omitted from `hud_main_menu.xml`, so startup scripts
+    // Seed these pieces' engine-owned `x`/`y` layout traits when omitted from
+    // `hud_main_menu.xml`, so startup scripts
     // (`SetUIFloatMultiple "HUDMainMenu/Info" "x" -5000`) running before the first HUD
     // write find and override them cleanly [design].
     if let Some(root) = ui.find_tile("HUDMainMenu") {
-        for name in ["Info", "InfoWrap", "ReticleCenter"] {
+        for name in super::KEPT_PLACES {
             if let Some(tile) = ui.find_child_path(root, name) {
                 ui.seed_code_trait(tile, "x", Value::Num(0.0));
                 ui.seed_code_trait(tile, "y", Value::Num(0.0));

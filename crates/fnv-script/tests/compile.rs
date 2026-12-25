@@ -833,6 +833,25 @@ fn big_numbers_in_g_are_scientific() {
 }
 
 #[test]
+fn an_assignment_after_a_call_goes_to_its_last_argument() {
+    let h = run("array_var a\nint n\nint k\nbegin GameMode\nif eval (Ar_Size a = Ar_List 4, 5, 6)\nlet k := a[1]\nendif\nlet n := Ar_Size a\nend");
+    assert_eq!(h.0[&2], Value::Num(3.0));
+    assert_eq!(h.0[&3], Value::Num(5.0));
+}
+
+#[test]
+fn a_string_times_a_number_repeats_it() {
+    let h = run(
+        "string_var a\nstring_var b\nstring_var c\nstring_var d\nint n\nbegin GameMode\nlet a := \"ab\" * 3\nlet n := 4\n\
+         let b := (Sv_Length a - n) * \"3\"\nlet c := a * 0\nlet d := \"-\"\nlet d *= 5\nend",
+    );
+    assert_eq!(h.text(1), "ababab");
+    assert_eq!(h.text(2), "33");
+    assert_eq!(h.text(3), "");
+    assert_eq!(h.text(4), "-----");
+}
+
+#[test]
 fn eval_truthiness_for_arrays_and_strings() {
     // [observed: 2026-11-23 & 2026-11-24, GSDocMitchellHouse (0x00103DF9), Fallout: New
     // Vegas 1.4.0.525, xNVSE 6.4.9 with the 10 official base masters, probes
@@ -3173,4 +3192,47 @@ fn pipboy_anim_group_names_compile_with_xedit_codes() {
         assert!(warnings(&check, "unknown_enum_name").is_empty(), "{group}: {:?}", check.diags);
         assert!(check.bytes.windows(8).any(|w| w[..2] == 0x1128u16.to_le_bytes() && w[6..8] == code.to_le_bytes()), "{group}: {:02X?}", check.bytes);
     }
+}
+
+#[test]
+fn a_typed_name_before_an_operator_declares_without_parentheses() {
+    // `if eval float fT > 1`, `int i != Fn` and after TestExpr: each declares its variable and
+    // compiles as if the type word were not there.
+    for (typed, plain) in [
+        ("if eval float fT > 1\nendif", "float fT\nbegin GameMode\nif eval fT > 1\nendif"),
+        ("if eval int iN != player.GetItemCount Caps001\nendif", "int iN\nbegin GameMode\nif eval iN != player.GetItemCount Caps001\nendif"),
+        ("if eval 1 && int iN == 0\nendif", "int iN\nbegin GameMode\nif eval 1 && iN == 0\nendif"),
+    ] {
+        let (a, _) = build(&format!("begin GameMode\n{typed}\nend"));
+        let (b, _) = build(&format!("{plain}\nend"));
+        assert!(a.errors().next().is_none(), "{typed}: {:?}", a.diags);
+        assert_eq!(a.variables, b.variables, "{typed}");
+        assert_eq!(a.bytes, b.bytes, "{typed}");
+    }
+}
+
+#[test]
+fn a_calls_two_block_lambdas_may_share_a_line() {
+    // `end) (begin function {}`: the second opens on the line that closes the first.
+    let (c, p) = build("int iN\nbegin GameMode\nCallWhile (begin function {}\niN += 1\nend) (begin function {}\nSetFunctionValue iN < 3\nend) 0\nend");
+    assert!(c.errors().next().is_none(), "{:?}", c.diags);
+    let [Stmt::Eval { expr: XExpr::Call { call } }] = body(&p) else { panic!("{:?}", body(&p)) };
+    assert!(matches!(call.args.as_slice(), [XExpr::Lambda { body: a, .. }, XExpr::Lambda { body: b, .. }, XExpr::Num { .. }] if a.len() == 1 && b.len() == 1), "{:?}", call.args);
+}
+
+#[test]
+fn an_open_parenthesis_continues_on_lines_that_start_with_an_operator() {
+    let one = "string_var sS\nint iA\nbegin GameMode\nlet sS := ($iA + \"(-\" + $iA + \"z\")\nlet iA := 2\nend";
+    let many = "string_var sS\nint iA\nbegin GameMode\nlet sS := ($iA + \"(-\" ; the year\n\t+ $iA\n\n\t+ \"z\")\nlet iA := 2\nend";
+    let ((a, _), (b, _)) = (build(one), build(many));
+    assert_eq!(a.bytes, b.bytes);
+    // The closing parenthesis may stand alone below them.
+    let (b, _) = build(&many.replace("\"z\")", "\"z\"\n\t)"));
+    assert_eq!(a.bytes, b.bytes);
+    // Alone it also closes an arrow lambda, and one that closes nothing is no statement.
+    let (c, p) = build("ref rF\nbegin GameMode\nlet rF := ({} =>\nPrintC \"x\"\n)\n)\nCall rF\nend");
+    assert_eq!(body(&p).len(), 2, "{:?}", c.diags);
+    // A closed line takes nothing, whatever its strings hold.
+    let c = compile("string_var sS\nbegin GameMode\nlet sS := \"(\"\n+ 1\nend", &table(), &World, None);
+    assert!(c.errors().next().is_some(), "a line of `+ 1` belongs to no closed line");
 }

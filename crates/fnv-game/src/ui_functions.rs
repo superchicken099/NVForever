@@ -456,13 +456,15 @@ pub fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVal, Stri
         }
         // The tile the pointer (or a key) highlights in a menu drawn from tiles
         // (`Game::ui_pointer`): its name as the file writes it, its full path for
-        // GetUIFloat, its `<id>` [documented: GetActiveUIComponentName,
+        // GetUIFloatAlt and GetUIString, with their `:<index>` where it has siblings of the
+        // same name [observed: Perk Scout reads the perk row it is on, one of many
+        // `LUM_Perk`, with both by this path], its `<id>` [documented: GetActiveUIComponentName,
         // GetActiveUIComponentFullName, GetActiveUIComponentID]. With none highlighted: an
         // empty string and -1 [hypothesis: -1 as SetOnMenuClickEventHandler passes for a
         // tile without an id; observer check]. Not tree functions: they read the
         // pointer's state, not the HUD's traits.
         "getactiveuicomponentname" => XVal::Str(g.ui_pointer.active(&g.ui_tree).map(|t| g.ui_tree.tile(t).name.clone()).unwrap_or_default()),
-        "getactiveuicomponentfullname" => XVal::Str(g.ui_pointer.active(&g.ui_tree).map(|t| g.ui_tree.path_of(t)).unwrap_or_default()),
+        "getactiveuicomponentfullname" => XVal::Str(g.ui_pointer.active(&g.ui_tree).map(|t| g.ui_tree.counted_path_of(t)).unwrap_or_default()),
         "getactiveuicomponentid" => XVal::Num(g.ui_pointer.active(&g.ui_tree).map_or(-1.0, |t| crate::ui_input::tile_id(&g.ui_tree, t))),
         // [documented: PrintActiveTile, "Prints name of highlighted UI component for debug
         // purposes"]: the highlighted tile's name on the console; nothing with none

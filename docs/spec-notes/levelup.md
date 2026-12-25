@@ -267,6 +267,43 @@ Rules: `crate::perks` (`ADJUST_GAINED_SKILL_POINTS`, `rank_abilities`,
   ([skill-books](skill-books.md) §3).
 - **Not built**: Hacking Science Bonus; the teammates' perks (`AddPerk perk 1`).
 
+## 10. The menu's tiles, for mods' scripts
+
+The menu is still drawn by hand (§5). Beside it the menu file's own tile tree is kept in
+step (`fnv_game::levelup_tiles`, `nvf_play::levelup::tiles`), so a mod's scripts find the
+rows and texts they look for and what they change is drawn. Evidence: the paths, ids and
+values the scripts of Perk Scout (ESPless) read and write, its data files being the
+source [observed]; no extender DLL or source was read.
+
+- **Skill rows**: under `LUM_SkillList`, made from `LUM_SkillTemplate` and named after the
+  skill, `listindex` from 0, `string` the name, `_BaseValue`, `_AddedValue`,
+  `_DisplayString` the values [observed: the names and `listindex`; hypothesis: how the
+  four values split the shown one].
+- **Perk rows**: under `LUM_PerkList`, from `LUM_PerkTemplate`, all named `LUM_Perk`, `id`
+  12, `_selected` 1 when taken, `_TextAlpha` 255, or 128 for one that cannot be taken
+  [observed: the id, and that a script takes 128 for "not yet"].
+- **The menu**: `_CurrentPage` 0 or 1, `_EndPage`, `_CurrPoints`, `_MaxPoints`, the title,
+  the counter, the chosen row's text and picture.
+- **When**: the skills' rows, and the perks' when their page is to come, are there before
+  the menu-open handlers run [observed: Perk Scout's handler dims perk rows then, and
+  reports an unknown menu without them]; after that the
+  tiles are written before each frame's scripts and read after them. A value is written
+  only when the menu's own changes, so a script's stays until then; the chosen row's text
+  is written anew for another row, and a page's counts for another page [design].
+- **Read back**: the rows' texts, opacity and small square (another picture too), title,
+  counter, the chosen row's text, and `_MaxPoints` as the page's count (0 perks: none can
+  be taken, Done closes) [observed: Perk Scout sets it to 0 to browse].
+- **Clicks**: SetOnMenuClickEventHandler's scripts run before the menu acts, with the
+  file's ids (13 and 14 the arrows, 6 Reset, 7 Continue / Done, 8 Back, 12 a perk's row).
+  A handler that sets `LUM_PerkList/_enabled` to 0 keeps the perk from being taken
+  [observed: Perk Scout's way to refuse one].
+- **ShowLevelUpMenuEx** `iMode` (JIP LN): the menu without a level gained. 0 gives no skill
+  points and leads to the perks when one is due by `iLevelsPerPerk` as it stands at the
+  call [observed: Perk Scout sets it to 1 around the call; hypothesis: the points]; any
+  other mode is as ShowLevelUpMenu's [hypothesis]. Refused while a menu is open [design].
+- **Mods' own tiles** in this menu are drawn over it, but take no click [design; none seen
+  needs one].
+
 ## Source advancement commands (#2271)
 
 The source handlers in `functions/player_source.rs` run `AdvancePCLevel` and

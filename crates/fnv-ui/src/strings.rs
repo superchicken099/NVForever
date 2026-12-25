@@ -26,7 +26,8 @@ use std::collections::{BTreeSet, HashMap};
 pub type Entry = (&'static str, &'static str, &'static str);
 
 /// NVForever's labels for the game settings the vanilla menu files use and the plugins
-/// leave undefined, by setting name, one entry per name without case.
+/// leave undefined, by setting name, one entry per name without case; and for the few more
+/// that common mods' menu files use.
 ///
 /// [design: NVForever's own labels, written from the name and the menu's use;
 /// maintainer's decision 2026-10-30, LEGAL.md] Each label is written from two things
@@ -79,12 +80,14 @@ pub const BUILT_IN: &[Entry] = &[
     ("sCurrentObjective", "Current Objective", "setting name + loading_menu.xml: the label over the objective's text"),
     ("sCWheelTitle", "Companion", "setting name + companion_wheel_menu.xml: the wheel's centre title"),
     ("sData", "DATA", "setting name + map_menu.xml: the page's headline title, in capitals as NVForever's own hand-built Pip-Boy headings (STATS, ITEMS, DATA)"),
+    ("sDefaults", "Defaults", "setting name + the Mod Configuration Menu's MCM.xml: a button beside Back"),
     ("sDevice", "Storage Device", "setting name + start_menu.xml: a button (the storage device)"),
     ("sDiscardCardText", "Discard Card", "setting name + caravan_game_menu.xml: a button"),
     ("sDiscardTrackText", "Discard Caravan", "setting name + caravan_game_menu.xml: a button (a track is one of the player's caravans)"),
     ("sDone", "Done", "setting name + levelup_menu.xml, trait_menu.xml, repair_services_menu.xml, char_gen_menu.xml: a button"),
     ("sEnterName", "Type a name", "setting name + texteditmenu.xml: the prompt over the text field"),
     ("sExit", "Exit", "setting name + barter_menu.xml, container_menu.xml, lockpick_menu.xml and others: a button"),
+    ("sExitGameAffirm", "Exit Game", "setting name + start_menu.xml's confirm_container: a choice's row, as a mod's script names it"),
     ("sExplosive", "Explosive", "setting name + hud_main_menu.xml: a HUD text inside a comment (for mods that restore it)"),
     ("sForfeitGameText", "Forfeit", "setting name + caravan_game_menu.xml: a button"),
     ("sHackingLockout3", "LOCKED OUT", "setting name + hacking_menu.xml: the locked message's first line"),
@@ -109,6 +112,7 @@ pub const BUILT_IN: &[Entry] = &[
     ("sInventoryValue", "Value", "setting name + item_stats_display.xml: an item figure's card"),
     ("sInventoryWeight", "Weight", "setting name + inventory_menu.xml, reputation_menu.xml: a headline card"),
     ("sInventoryWeightUpper", "WEIGHT", "setting name + item_stats_display.xml: an item figure's card (the upper-case form)"),
+    ("sKBColon", ":", "setting name + Sleep Wait Hardcore Needs' SWM_HardcoreNeeds.xml: the keyboard's (KB) colon, after a label"),
     ("sLevelProgress", "Level Progress", "setting name + loading_menu.xml: the label over the level bar"),
     ("sLevelUp", "Level Up!", "setting name + hud_main_menu.xml: the HUD's level-up text"),
     ("sLoad", "Load", "setting name + main_menu.xml, pause_menu.xml: a list entry"),
@@ -116,6 +120,7 @@ pub const BUILT_IN: &[Entry] = &[
     ("sLockLevelText", "Lock Difficulty", "setting name + lockpick_menu.xml: an information row's title"),
     ("sLockpickSkillText", "Your Lockpick Skill", "setting name + lockpick_menu.xml: an information row's title"),
     ("sMadeAt", "Crafted At", "setting name + recipe_menu.xml: a title beside the workbench's name"),
+    ("sMainMenu", "Main Menu", "setting name + start_menu.xml's confirm_container: a choice's row, as a mod's script names it"),
     ("sMakeActiveQuest", "Set Active", "setting name + map_menu.xml: a page's A button title"),
     ("sMedicineSkill", "Medicine", "setting name + surgerymenu.xml: the skill's card"),
     ("sNavigate", "Navigate", "setting name + companion_wheel_menu.xml, trait_select_menu.xml: a key callout"),
@@ -138,6 +143,7 @@ pub const BUILT_IN: &[Entry] = &[
     ("sPlaceMarker", "Place Marker", "setting name + map_menu.xml: a page's X button title"),
     ("sPlayAudio", "Play", "setting name + map_menu.xml: a page's A button title"),
     ("sPlayCaravanText", "Play", "setting name + caravan_builddeck_menu.xml: a button"),
+    ("sPressControl", "Press a key or button", "setting name + the Mod Configuration Menu's MCM.xml: the prompt while a control is chosen"),
     ("sPressStart", "Press any key to begin", "setting name + start_menu.xml: the start screen's line"),
     ("sPrevious", "Previous", "setting name + tutorial_menu.xml: the second button of the right column"),
     ("sQuit", "Quit", "setting name + main_menu.xml (sQuit), pause_menu.xml (squit): a list entry"),
@@ -314,6 +320,8 @@ mod tests {
         assert_eq!(built_in("SNEXT"), Some("Next"));
         assert_eq!(built_in("sOk"), built_in("sOK"));
         assert_eq!(built_in("squit"), built_in("sQuit"));
+        // Names only mods' menu files use: a label ends in the colon key's name.
+        assert_eq!(built_in("sKBColon"), Some(":"));
         assert_eq!(built_in("sNvfNowhere"), None);
     }
 

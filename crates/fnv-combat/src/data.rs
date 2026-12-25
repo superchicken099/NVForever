@@ -798,6 +798,9 @@ pub struct CombatForms {
     pub edids: HashMap<String, FormId>,
     pub issues: Issues,
     runtime_originals: CombatRuntimeOriginals,
+    /// The tables' entries as the records have them, of those scripts changed
+    /// ([`crate::script_fields`]).
+    pub(crate) as_authored: crate::script_fields::AsAuthored,
 }
 
 /// IPDS is only registered (its signature), so references to it can be checked.

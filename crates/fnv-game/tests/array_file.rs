@@ -19,13 +19,13 @@ fn read_array_from_file_takes_strings_forms_and_skips_comments() {
     let dir = std::env::temp_dir().join(format!("nvf-array-file-{}", std::process::id()));
     let root = dir.join("w").join("GameRoot");
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::create_dir_all(dir.join("game").join("data")).unwrap();
     std::fs::write(
         root.join("scraps.txt"),
         "; [form]\t[item]\t[chance]\t\t; Item Name\r\n\r\n; ====\r\n; @AF.esm:000801\t\t$milk\t\t40\r\n@AF.esm:000800\t$tincan\t\t; Can\r\n@af.esm:000801\t\t@AF.esm:000800\t50\t; Other\r\n@NotLoaded.esp:000123\t$soda\t7\r\n",
     )
     .unwrap();
-    set_roots(Roots { read: vec![dir.join("data")], write: Some(dir.join("w")), ..Roots::default() });
+    set_roots(Roots { read: vec![dir.join("game").join("data")], write: Some(dir.join("w")), ..Roots::default() });
 
     let glob = |fid: u32, edid: &str| record(b"GLOB", 0, fid, &[sub(b"EDID", z(edid)), sub(b"FNAM", vec![b'f']), sub(b"FLTV", 0f32.to_le_bytes().to_vec())]);
     let bytes = [tes4(), top(b"GLOB", &[glob(0x800, "AFOne"), glob(0x801, "AFTwo")].concat())].concat();
@@ -50,4 +50,20 @@ fn read_array_from_file_takes_strings_forms_and_skips_comments() {
     // A form of a file not loaded keeps its column, as the empty form.
     assert_eq!(ask(&mut g, "a[0][2]"), XVal::Ref(0));
     assert_eq!(ask(&mut g, "a[1][2]"), XVal::Str("soda".into()));
+
+    // A `Data\...` path is the Data file the other readers find: here one only the host's
+    // reader has, as a mod's in a Mod Organizer 2 profile (its folder is not on disk under
+    // the game). One column of words is a list holding that column; `*` takes it out.
+    set_roots(Roots {
+        read: vec![dir.join("game").join("data")],
+        write: Some(dir.join("w")),
+        reader: Some(std::sync::Arc::new(|rel: &str| rel.eq_ignore_ascii_case("config\\words\\five.txt").then(|| b"$crane\r\n$slate\r\n$adieu\r\n".to_vec()))),
+        ..Roots::default()
+    });
+    let run = |g: &mut Game, body: &str| g.run_query(&format!("array_var a\nBegin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap();
+    assert_eq!(run(&mut g, "let a := *(ReadArrayFromFile \"data\\config\\words\\five.txt\" 0)\nSetFunctionValue (Ar_Size a)"), XVal::Num(3.0));
+    assert_eq!(run(&mut g, "let a := *(ReadArrayFromFile \"Data/Config/words/five.txt\" 0)\nSetFunctionValue a[1]"), XVal::Str("slate".into()));
+    // And what a script writes there by its game-folder path is read as that Data file.
+    assert_eq!(run(&mut g, "WriteStringToFile \"Data\\Config\\Made.ini\" 0 \"[Main]%rfSpeed=7\"\nSetFunctionValue (GetINIFloat \"Main:fSpeed\" \"Made.ini\")"), XVal::Num(7.0));
+    let _ = std::fs::remove_dir_all(&dir);
 }

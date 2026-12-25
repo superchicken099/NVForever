@@ -710,6 +710,14 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
     the placed HVSandStormNight01-10 references, and HVSandStormAudioScript plays the
     storm loop. Those run through the script engine and the placed references as any
     script does; nothing here is special to them.
+  - Such references leave the cell they were placed in for wherever the player is. A
+    placed reference a script moved into another render cell is drawn where it stands
+    while its own cell is not loaded, and a moved sound marker sounds from where it is
+    (nvf-play `strays.rs`, `script_draw.rs`, `ambient.rs`, 2026-12-24) [design]; before,
+    it rained only near the one Zion cell the activators were placed in, and not at all
+    where Desert Natural Weathers holds the same activators at the player in the Mojave and
+    the Capital Wasteland [observed: that mod's scripts, and runs of it]. Their collision
+    is not built (these have none).
   The rules NVForever follows:
   - **Outdoors only.** Indoors (the cell's own lighting) no weather sound plays, no
     precipitation is drawn and no lightning flashes [documented: GECK wiki

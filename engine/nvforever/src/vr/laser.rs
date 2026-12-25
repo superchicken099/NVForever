@@ -112,7 +112,17 @@ pub struct VrLaser {
     /// The touch's gestures, and the right button a long press holds for a frame.
     touch: super::pipboy_touch::FingerTouch,
     right: bool,
+    /// The pointing hand's stick, clicked, holds the right button ([`stick_is_right_button`]).
+    stick_right: bool,
     said_gestures: Vec<&'static str>,
+}
+
+/// Whether the pointing hand's stick, clicked, is the mouse's right button: in the level-up
+/// menu, where the stick clicks do nothing else (the grips turn its list's pages). The menu
+/// itself has no use for that button; mods do [observed: Perk Scout pins the perk under the
+/// pointer with it] [design].
+fn stick_is_right_button(levelling: bool, on_panel: bool, clicked: bool, held: bool) -> bool {
+    levelling && clicked && (on_panel || held)
 }
 
 /// Where a ray (stage space) meets the panel (pose and size, stage space, metres): the point
@@ -180,12 +190,13 @@ pub fn point(
     mut pad_pointer: Option<ResMut<nvf_play::pad::pointer::PadPointer>>,
     mut hand: ResMut<nvf_play::HandPointer>,
     (time, mut wheel, script, companions): (Res<Time<Real>>, MessageWriter<MouseWheel>, Option<Res<nvf_play::script::ScriptState>>, Option<Res<nvf_play::companion_wheel::WheelScreen>>),
-    (roulette, felt, mut room, message, lever): (
+    (roulette, felt, mut room, message, lever, levelling): (
         Option<Res<nvf_play::roulette::RouletteScreen>>,
         Option<Res<nvf_play::roulette::RoulettePointer>>,
         ResMut<super::room_menu::RoomMenu>,
         Option<Res<nvf_play::message_menu::MessagePanel>>,
         Res<super::slot_lever::LeverHands>,
+        Option<Res<nvf_play::levelup::LevelUpMenu>>,
     ),
 ) {
     let l = &mut *laser;
@@ -346,6 +357,16 @@ pub fn point(
     } else if std::mem::take(&mut l.right) {
         mouse.release(MouseButton::Right);
     }
+    let stick_right = stick_is_right_button(levelling.is_some_and(|m| m.is_open()), l.on_panel, [vr.click_l, vr.click_r][active], l.stick_right);
+    if stick_right != l.stick_right {
+        l.stick_right = stick_right;
+        if stick_right {
+            info!("VR: the pointing hand's stick click presses the right button");
+            mouse.press(MouseButton::Right);
+        } else {
+            mouse.release(MouseButton::Right);
+        }
+    }
     if gesture.wheel != 0 && l.on_pipboy {
         if let Ok((entity, _)) = windows.single() {
             wheel.write(MouseWheel { unit: MouseScrollUnit::Line, x: 0.0, y: gesture.wheel as f32, window: entity, phase: TouchPhase::Moved });
@@ -413,6 +434,15 @@ mod tests {
         assert!(!finger_touches(Some(0.02), true));
         assert!(finger_touches(Some(-0.03), true), "pressed into the glass, still touching");
         assert!(!finger_touches(None, true), "through the screen and past it: let go");
+    }
+
+    #[test]
+    fn a_stick_click_on_the_level_up_panel_is_the_right_button_until_it_is_let_go() {
+        assert!(stick_is_right_button(true, true, true, false));
+        assert!(!stick_is_right_button(true, false, true, false), "beside the panel it presses nothing");
+        assert!(stick_is_right_button(true, false, true, true), "but one held keeps it");
+        assert!(!stick_is_right_button(true, true, false, true));
+        assert!(!stick_is_right_button(false, true, true, true), "only while levelling up");
     }
 
     #[test]

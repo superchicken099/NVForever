@@ -580,7 +580,7 @@ impl<'a> Game<'a> {
             // carries Karma is not documented; an NPC made from a template has 0 of its
             // own, so a templated Evil convict read as Neutral and killing it cost karma,
             // the owner's playtest list 5 item 22]; with Stats only, its own.
-            KARMA => self.traits_def(r).map_or(0.0, |d| d.karma),
+            KARMA => self.source_following(r, |d| d.template_traits).map_or(0.0, |(b, d)| self.base_karma(b, d)),
             // [documented: xEdit AIDT; hypothesis: the value is the enumeration's code.]
             AGGRESSION | CONFIDENCE | ENERGY | RESPONSIBILITY | MOOD | ASSISTANCE => {
                 let d = self.def_following(r, |d| d.template_ai);

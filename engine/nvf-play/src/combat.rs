@@ -380,6 +380,13 @@ impl Cause {
     fn of(by: &By) -> Cause {
         Cause { actor: by.actor, weapon: by.weapon, vats: by.vats }
     }
+
+    /// The blast of a shot scripts gave another shooter or weapon is theirs, as a hit is
+    /// (docs/spec-notes/script-record-changes.md §2).
+    fn of_shot(self, shot: Option<(FormId, FormId)>, forms: &CombatForms) -> Cause {
+        let Some((actor, weapon)) = shot else { return self };
+        Cause { actor, weapon: if forms.weapons.contains_key(&weapon) { weapon } else { self.weapon }, ..self }
+    }
 }
 
 /// The hit an explosion's blast makes on an actor: its cause's, with no place on the body
@@ -424,6 +431,59 @@ fn sync_condition_penalty(c: &mut Combat, script: Option<&ScriptState>) {
         // tweak's own numbers as its description gives them).
         c.tuning.explosion_inner = if t.explosion_radius_buff { 0.3 } else { 0.0 };
         c.tuning.explosion_inner_edge = 0.2;
+    }
+}
+
+/// How far [`script_record_changes`] has told this session's changes.
+#[derive(Default)]
+struct RecordChangesTold {
+    session: u64,
+    stamp: u64,
+    /// The forms changed, with the records they stand for (a clone's original).
+    forms: HashMap<FormId, FormId>,
+}
+
+/// What scripts changed of the records combat reads (SetWeaponFireRate, SetWeaponResist,
+/// SetProjectileExplosion, SetBodyPartTraitNumeric and their like, and TempCloneForm's
+/// clones) goes into the tables every shot, blow, blast and menu here reads
+/// (docs/spec-notes/script-record-changes.md). After a load or a new game the forms the
+/// session before changed are as their records again, but for what the new one says.
+fn script_record_changes(script: Option<Res<ScriptState>>, mut combat: ResMut<Combat>, mut sfx: Option<ResMut<Sfx>>, mut told: Local<RecordChangesTold>) {
+    use fnv_combat::script_fields::FieldValue;
+    const RECORDS: [&[u8; 4]; 6] = [b"WEAP", b"PROJ", b"EXPL", b"AMMO", b"AMEF", b"BPTD"];
+    let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) else { return };
+    let (session, stamp) = (rt.game.field_changes_session(), rt.game.field_changes_stamp());
+    if (session, stamp) == (told.session, told.stamp) && !combat.is_added() {
+        return;
+    }
+    let again = session != told.session || combat.is_added();
+    let changes = rt.game.record_changes_since(if again { 0 } else { told.stamp }, &RECORDS);
+    let c = combat.bypass_change_detection();
+    if again {
+        for (form, original) in std::mem::take(&mut told.forms) {
+            if !changes.contains_key(&form) {
+                c.forms.put_script_changes(form, original, &[]);
+            }
+        }
+    }
+    (told.session, told.stamp) = (session, stamp);
+    let (mut forms, mut fields) = (0, 0);
+    for (form, set) in changes {
+        let original = rt.game.unclone(form);
+        let set: Vec<(&str, FieldValue)> = set.into_iter().map(|(field, v)| (field, v.map_or_else(FieldValue::Form, FieldValue::Num))).collect();
+        let Some(taken) = c.forms.put_script_changes(form, original, &set) else { continue };
+        told.forms.insert(form, original);
+        forms += 1;
+        fields += taken;
+        // A clone sounds and looks as its original.
+        if form != original {
+            if let Some(s) = sfx.as_deref_mut() {
+                s.forms.copy_form(original, form);
+            }
+        }
+    }
+    if forms > 0 {
+        debug!("combat: {forms} records are as scripts set them ({fields} fields of combat's)");
     }
 }
 
@@ -1506,6 +1566,8 @@ pub struct Combat {
     /// who set each off, an optional impact normal for blast visibility, and an optional
     /// script caller source actor (for `PlaceAtMe` blasts without a weapon `Cause`).
     boom: Vec<QueuedBlast>,
+    /// Where shots landed lately: the point, its normal and when ([`SURFACE_SECONDS`]).
+    surfaces: Vec<(V3, V3, f32)>,
     /// The explosions Meltdown gives off, for the No Self Meltdown Damage tweak [design: docs/design/tweaks.md].
     meltdowns: HashSet<FormId>,
     /// The mines that went off and whose blast has not been queued for showing yet: its
@@ -1698,6 +1760,7 @@ impl Combat {
             swings: Melee::default(),
             blows: 0,
             boom: Vec::new(),
+            surfaces: Vec::new(),
             meltdowns: HashSet::new(),
             mine_blasts: Vec::new(),
             debris: Vec::new(),
@@ -2032,6 +2095,11 @@ impl Combat {
         self.mine_explodes(explosion, at, by);
     }
 }
+
+/// How long the places shots landed at are kept, for the blasts scripts put there
+/// ([`CombatRequest::Burst`]), and how near one has to be [design].
+const SURFACE_SECONDS: f32 = 0.5;
+const SAME_POINT: f32 = 2.0;
 
 /// An explosion queued for detonation this frame.
 #[derive(Clone, Copy, Debug)]
@@ -2647,6 +2715,7 @@ impl Plugin for CombatPlugin {
             .add_message::<crate::dismember::Dismembered>()
             .add_systems(Startup, init_combat)
             .add_systems(Update, sync_localized_dt_dr.before(PlaySet::Activation).run_if(resource_exists::<Combat>))
+            .add_systems(Update, script_record_changes.before(PlaySet::Activation).run_if(resource_exists::<Combat>))
             .add_systems(
                 Update,
                 (track_limbs, (perk_speed, stat_speed), player_flinch, player_idle_holds_attacks, arm_sway, weapon_state, equip_sync_with_scripts, run_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
@@ -6652,6 +6721,13 @@ fn melee(
     let blocking = control.aiming && !vats_tap;
     let instant_power = blocking && tweaks.as_ref().is_some_and(|t| t.power_attack_if_blocking);
     let own_dt = dt * vats.as_deref().map_or(1.0, |v| v.player_rate());
+    // The player's tweak: a power attack costs Action Points and, without them, is a plain
+    // blow [design: docs/design/tweaks.md].
+    let power_ap = tweaks.as_ref().map_or(0.0, |t| t.power_attack_cost(w.weight));
+    c.swings.no_power = power_ap > 0.0
+        && tweaks.as_ref().is_some_and(|t| t.power_attack_needs_ap)
+        && !god_mode()
+        && crate::sprint::player_ap(script.as_deref_mut(), Some(&mut sim)).is_some_and(|a| a.now < power_ap);
     let input = MeleeInput { trigger: (control.trigger || vats_tap) && !broken_in_hand(&sim, id), dt: own_dt, forward, right, first: &first, rolls: [c.swing_rng.next_f32(), c.swing_rng.next_f32()], power_override: w.power_attack_override.as_deref(), blocking, instant_power, automatic: w.automatic.then(|| automatic_blow_interval(&w)) };
     for e in c.swings.tick(input, &c.tuning, SwingTiming::of(None, None, None, speed, fallback)) {
         match e {
@@ -6694,11 +6770,9 @@ fn melee(
                 }
                 if power.is_some() {
                     stats.power_attacks += 1;
-                    // The player's tweak: a power attack costs Action Points [design: docs/design/tweaks.md].
-                    let cost = tweaks.as_ref().map_or(0.0, |t| t.power_attack_ap);
-                    if cost > 0.0 && !god_mode() {
+                    if power_ap > 0.0 && !god_mode() {
                         if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
-                            crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::add_actor_value_damage(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::ACTION_POINTS, f64::from(cost)));
+                            crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::add_actor_value_damage(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::ACTION_POINTS, f64::from(power_ap)));
                         }
                     }
                     // Without a clip to time it, a power attack takes longer [design].
@@ -7839,6 +7913,14 @@ fn fly(
                     c.boom.push(QueuedBlast { id: explosion, at, cause: None, normal: None, source, emitter: None });
                     continue;
                 }
+                CombatRequest::Burst { explosion, at, source, weapon } => {
+                    debug!("combat: a projectile a script placed goes off at ({:.0}, {:.0}, {:.0}): {explosion} of {source} with {weapon}", at[0], at[1], at[2]);
+                    let cause = (source != FormId(0)).then_some(Cause { actor: source, weapon, vats: false });
+                    // Placed where a shot landed: it lies on that surface, as the shot's own blast would.
+                    let normal = c.surfaces.iter().rev().find(|(p, ..)| vec::len(vec::sub(*p, at)) < SAME_POINT).map(|s| s.1);
+                    c.boom.push(QueuedBlast { id: explosion, at, cause, normal, source: None, emitter: None });
+                    continue;
+                }
                 CombatRequest::Dismember { actor, location, by, explode } => {
                     match crate::dismember::scripted_check(c, &parts, &sim, actor, location, by, explode) {
                         Some(check) => dm.checks.push(check),
@@ -7859,7 +7941,8 @@ fn fly(
                             continue;
                         }
                     }
-                    c.boom.push(QueuedBlast { id: explosion, at: point, cause: Some(Cause::of(&f.by)), normal, source: None, emitter: None });
+                    let cause = Cause::of(&f.by).of_shot(f.rref.and_then(|r| rt.game.shot_of(r)), &c.forms);
+                    c.boom.push(QueuedBlast { id: explosion, at: point, cause: Some(cause), normal, source: None, emitter: None });
                     n += 1;
                 }
             }
@@ -8234,9 +8317,20 @@ fn fly(
     if !pre_explode.is_empty() {
         if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
             let mut stopped: Vec<usize> = with_world(rt, &mut sim, |rt| {
+                for &(i, r, _) in &pre_explode {
+                    if let (Some(b), Some((age, travelled))) = (c.boom.get(i), rt.game.gaps.projs.shots.get(&r).map(|s| (s.age, s.travelled))) {
+                        rt.game.projectile_moved(r, b.at, age, travelled);
+                    }
+                }
                 pre_explode.iter().filter(|&&(_, r, owner)| !rt.game.pre_projectile_explode(r, Some(owner))).map(|&(i, _, _)| i).collect()
             });
             stopped.sort_unstable();
+            for &(i, r, _) in &pre_explode {
+                let c = &mut *c;
+                if let Some(b) = c.boom.get_mut(i) {
+                    b.cause = b.cause.take().map(|by| by.of_shot(rt.game.shot_of(r), &c.forms));
+                }
+            }
             for i in stopped.into_iter().rev() {
                 if i < c.boom.len() {
                     let prevented = c.boom.remove(i);
@@ -8650,6 +8744,7 @@ fn fly(
         }
     }
     let now = c.time;
+    c.surfaces.retain(|s| now - s.2 < SURFACE_SECONDS);
     let due: Vec<Pending> = {
         let (d, keep): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut c.pending).into_iter().partition(|p| p.due <= now);
         c.pending = keep;
@@ -8664,21 +8759,39 @@ fn fly(
             (None, Some(o)) => FormId(o as u32),
             (None, None) => FormId(0),
         };
-        let shot = p.rref.and_then(|r| script.as_deref_mut().and_then(|s| s.rt.as_mut()).and_then(|rt| with_world(rt, &mut sim, |rt| rt.game.projectile_impact(r, struck, p.material))));
+        // The shot's reference is where it landed when the scripts hear of it: one that lands
+        // in the frame it was fired was still at the muzzle [observed: Critical and Effects
+        // places its explosion at the reference].
+        let shot = p.rref.and_then(|r| {
+            let rt = script.as_deref_mut().and_then(|s| s.rt.as_mut())?;
+            with_world(rt, &mut sim, |rt| {
+                let travelled = rt.game.gaps.projs.shots.get(&r).map_or(0.0, |s| s.travelled);
+                rt.game.projectile_moved(r, p.point, now - p.since, travelled);
+                rt.game.projectile_impact(r, struck, p.material)
+            })
+        });
+        c.surfaces.push((p.point, p.normal, now));
+        // A script can give the shot another weapon (SetProjectileRefWeapon), a clone of the
+        // one that fired it with other figures as a rule: the hit is that weapon's, with the
+        // mods of the one that fired [observed: Ammo Script Fixes].
+        let fired = p.by.weapon;
         if let Some(s) = &shot {
             p.by.actor = s.source;
+            if c.forms.weapons.contains_key(&s.weapon) {
+                p.by.weapon = s.weapon;
+            }
         }
         let id = p.by.weapon;
         // Modded weapons hit with their mods' figures (weapon-mods.md §2).
         // [design] NPCs carrying an already-modded weapon (e.g. player-modded) apply its
         // weapon-mod stats (`WeaponStats::modded`) even when `npc-weapon-mods` is off;
         // unmodded NPC weapons (`mods == 0`) stay identical to base weapon stats.
-        let w = if p.by.actor == FormId::PLAYER_REF {
-            c.player_stats(id)
+        let mods = if p.by.actor == FormId::PLAYER_REF {
+            if c.equipped.flatten() == Some(fired) { c.mods } else { 0 }
         } else {
-            let mods = sim.world.peek(p.by.actor).and_then(|st| st.inventory.as_ref()).map_or(0, |i| i.mods_in_use(id));
-            c.forms.weapons.get(&id).map(|w| if mods != 0 { w.modded(mods) } else { w.clone() })
+            sim.world.peek(p.by.actor).and_then(|st| st.inventory.as_ref()).map_or(0, |i| i.mods_in_use(fired))
         };
+        let w = c.forms.weapons.get(&id).map(|w| if mods != 0 { w.modded(mods) } else { w.clone() });
         let Some(mut w) = w else { continue };
         let game_ref = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
         script_weapon_critical_damage(game_ref, id, &mut w);
@@ -10428,6 +10541,7 @@ mod tests {
                 swings: Melee::default(),
                 blows: 0,
                 boom: Vec::new(),
+                surfaces: Vec::new(),
                 meltdowns: HashSet::new(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
@@ -10660,6 +10774,7 @@ mod tests {
                 swings: Melee::default(),
                 blows: 0,
                 boom: Vec::new(),
+                surfaces: Vec::new(),
                 meltdowns: HashSet::new(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
@@ -11033,6 +11148,7 @@ mod tests {
                 swings: Melee::default(),
                 blows: 0,
                 boom: Vec::new(),
+                surfaces: Vec::new(),
                 meltdowns: HashSet::new(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
@@ -11379,6 +11495,7 @@ mod tests {
                 swings: Melee::default(),
                 blows: 0,
                 boom: Vec::new(),
+                surfaces: Vec::new(),
                 meltdowns: HashSet::new(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),

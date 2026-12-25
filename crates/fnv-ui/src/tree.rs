@@ -690,6 +690,9 @@ pub struct Ui {
     /// [design] Evaluated list entries and cumulative outcomes for this tree's lifetime.
     pub uio: crate::uio::Report,
     uio_tiles: IndexSet<TileId>,
+    /// While a menu's own file is read: the files the lists add to the menu's top level,
+    /// which its own includes there leave out ([`Ui::load_menu`]).
+    uio_adds: Vec<String>,
     /// The tiles by slot; an unloaded tile's slot holds a dead tile until it is used again.
     tiles: Vec<Tile>,
     /// Each slot's generation, one up each time its tile is unloaded.
@@ -831,17 +834,19 @@ impl Ui {
         self.instance_id
     }
 
-    /// Seed an engine-owned trait on `tile` when absent in XML so scripts running before the
-    /// first frame (e.g. `SetUIFloatMultiple` in startup `ln_*.txt` scripts) find and write
-    /// the trait; the first [`Self::write_changed`] call preserves any intervening script
+    /// Seed an engine-owned trait on `tile`, with `v` when absent in XML, so scripts running
+    /// before the first frame (e.g. `SetUIFloatMultiple` in startup `ln_*.txt` scripts) find
+    /// and write the trait; the first [`Self::write_changed`] call preserves any intervening script
     /// write while still updating on later computed value changes [design].
     #[track_caller]
     pub fn seed_code_trait(&mut self, tile: TileId, name: &str, v: Value) {
         self.entered("seed_code_trait");
-        if !self.is_live(tile) || self.tile(tile).get(name).is_some() {
+        if !self.is_live(tile) {
             return;
         }
-        self.set_trait(tile, name, v);
+        if self.tile(tile).get(name).is_none() {
+            self.set_trait(tile, name, v);
+        }
         if let Some(serial) = self.trait_write_serial(tile, name) {
             self.code_seeded.insert((tile, name.to_string()), serial);
         }
@@ -1190,7 +1195,21 @@ impl Ui {
         let origin = Origin::file(src, path);
         let id = self.new_tile("menu", &name, None, origin.clone());
         self.roots.push(id);
+        // A file the lists add is not taken in a second time by the menu's own includes
+        // [observed: UIO 2.30's own log with MCM's `start_menu.xml`, whose
+        // `includes_StartMenu.xml` includes the `mcm.xml` of UIO's list: "Removing duplicate
+        // reference 'includes_StartMenu.xml'"; with both, MCM told the player of "multiple
+        // menu entries"]. [design] Only the same file is left out, not what else the
+        // including file holds, and only where the addition goes: the menu's top level.
+        self.uio_adds = self
+            .uio
+            .decisions
+            .iter()
+            .filter(|d| d.enabled && d.entry.tile.is_none() && matches!(&d.entry.target, crate::uio::Target::Menu(n) if n.eq_ignore_ascii_case(&name)))
+            .map(|d| crate::uio::prefab_path(&d.entry.include))
+            .collect();
         self.fill(src, id, &menu.children, 0, &origin);
+        self.uio_adds.clear();
         let entries: Vec<_> = self
             .uio
             .decisions
@@ -1305,6 +1324,13 @@ impl Ui {
                     continue;
                 }
                 let path = prefab_path(file);
+                if !self.uio_adds.is_empty() && self.tile(tile).parent.is_none() && e.attr("nvf_uio").is_none() && self.uio_adds.contains(&crate::uio::prefab_path(file)) {
+                    let line = format!("{}: its own include of {path} left out: the lists add it", self.tile(tile).name);
+                    if !self.uio.left_out.contains(&line) {
+                        self.uio.left_out.push(line);
+                    }
+                    continue;
+                }
                 let included_origin = match origin {
                     Origin::File { .. } => Origin::file(src, &path),
                     other => other.clone(),
@@ -1747,6 +1773,24 @@ impl Ui {
             name == "*" || self.tiles[c.index as usize].name.eq_ignore_ascii_case(name)
         });
         let first = matches.next()?;
+        if name != "*" && self.tile(first).origin == Origin::Code {
+            // Rows the game's code makes alike: without an index the last of them, as `:0`
+            // [observed: the pause column's `lb_item_hotrect` read Quit, the last row,
+            // menu-xml.md §10.1; Perk Scout's scripts walk the level-up menu's rows as
+            // `LUM_Perk`, `LUM_Perk:1`, ... with GetUIFloatAlt, which counts from the last,
+            // and so miss none only if the first of these is the last row]. A row added
+            // later changes the answer, as for an index.
+            if *walk == TraitWalk::FirstMatch {
+                *walk = TraitWalk::Indexed;
+            }
+            if let Some(last) = self.tile(at).children.iter().rev().copied().find(|&c| self.tile(c).name.eq_ignore_ascii_case(name)).filter(|&c| c != first) {
+                let hit = self.walk_to_trait(last, rest, trait_name, key, count, walk);
+                if hit.is_some() {
+                    return hit;
+                }
+                *walk = TraitWalk::Fallback;
+            }
+        }
         let hit = self.walk_to_trait(first, rest, trait_name, key, count, walk);
         if hit.is_some() {
             return hit;
@@ -1798,6 +1842,30 @@ impl Ui {
         let mut at = self.tile(id).parent;
         while let Some(p) = at {
             names.push(self.indexed_name_of(p));
+            at = self.tile(p).parent;
+        }
+        names.reverse();
+        names.join("/")
+    }
+
+    /// The path of a tile as JIP's functions and GetUIString take it: `:<index>` counted
+    /// from the last of the siblings of its name ([`Count::FromLast`]), on the segments that
+    /// have any [observed: Perk Scout reads a row's `_TextAlpha` with GetUIFloatAlt and its
+    /// `string` with GetUIString by one path of GetActiveUIComponentFullName].
+    pub fn counted_path_of(&self, id: TileId) -> String {
+        let segment = |id: TileId| {
+            let name = &self.tile(id).name;
+            let siblings = self.tile(id).parent.map_or(&[][..], |p| &self.tile(p).children[..]);
+            let mut alike = siblings.iter().rev().filter(|&&c| self.tile(c).name.eq_ignore_ascii_case(name));
+            match (alike.clone().count(), alike.position(|&c| c == id)) {
+                (2.., Some(k)) => format!("{name}:{k}"),
+                _ => name.clone(),
+            }
+        };
+        let mut names = vec![segment(id)];
+        let mut at = self.tile(id).parent;
+        while let Some(p) = at {
+            names.push(segment(p));
             at = self.tile(p).parent;
         }
         names.reverse();

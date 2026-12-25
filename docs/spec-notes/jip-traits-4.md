@@ -129,6 +129,12 @@ not decode yet.
   `PROBE|w6d2_16_climate_traits_and_weather_add_remove|sun(300->25:20,1500:1430,neg:1430)|m5(2->4:3)|p6(3->64:63)|bad=0|wlst(n=1->1,r=1,1,1,1)`;
   zero DLL, PDB, or third-party source consulted].
 
+The sky draws the files scripts set on a climate (SetClimateSunTexture,
+SetClimateSunGlareTexture, SetClimateNightSkyModel): `Game::climate_look`, asked by
+`nvforever::worldspace` as the climate in force changes or a script changes its files. A texture
+or star model that is not in the data is not drawn; the record's own does not come back for
+it [design].
+
 ## 8. Quests
 
 `GetQuestFlag quest id` / `SetQuestFlag quest id value` [documented: IDs 0–7]:

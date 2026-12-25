@@ -64,14 +64,22 @@ pub const HIT_POINTS_AT: (f64, f64) = (40.0, 803.0);
 /// table; private job hud_hardcore2, hc0-hc11, the same in every mode].
 pub const HARDCORE_MODE_AT: (f64, f64) = (190.0, 803.0);
 
+/// The pieces whose `x`/`y` a script's value outlasts, and the wrapper a mod's file can put
+/// round the prompt. `Messages`: a mod that lists the messages itself puts the original's
+/// off the screen once, as the game is loaded, and it stays there [observed: ELMO's start
+/// script, `y` -9999, and no other write of it in the mod]. The others are written each
+/// frame [hypothesis: menu-xml.md §6].
+pub(super) const KEPT_PLACES: [&str; 4] = ["Info", "InfoWrap", "ReticleCenter", "Messages"];
+
 /// Called after menu lifetime sync, before scripts [design: ui-tile-tree.md §4.1].
 pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
     let Some(root) = ui.find_tile("HUDMainMenu") else { return };
     // Most HUD traits are written each frame (`set_trait`), so a script's SetUIFloat lasts
     // until the next frame's write [hypothesis: menu-xml.md §6, ui-tile-tree.md §4.2;
-    // original overwrite frequency unobserved]. `Info`, `InfoWrap`, and `ReticleCenter`
-    // `x`/`y` are seeded at build time and written only on change (`write_changed`,
-    // hud.md §14.3) so script relocations persist across steady frames [design].
+    // original overwrite frequency unobserved]. The `x`/`y` of
+    // [`KEPT_PLACES`] are seeded at build time and written only on change
+    // (`write_changed`, hud.md §14.3) so script relocations persist across steady frames
+    // [design].
     // Root shown 1 [observed: hud.md §14], hidden 0 [hypothesis].
     ui.set_trait(root, "visible", Value::Num(f64::from(shown.root)));
     // Leave root code values alone pending hud.md §14 "Open" captures [design].
@@ -118,12 +126,12 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
             ("CNDArrows", right - 253.0, 886.0, 1.0),
         ] {
             if let Some(tile) = ui.find_child_path(root, name) {
-                // `Info` and `ReticleCenter` coordinates only rewrite when the computed
-                // screen-anchored position changes (resolution or UI scale change) so
-                // one-shot mod overrides such as `SetUIFloatMultiple "HUDMainMenu/Info"
-                // "x" -5000` or centered-mode crosshair hiding persist across frames
-                // [design: matches `HardcoreMode` `write_changed` below].
-                if matches!(name, "Info" | "ReticleCenter") {
+                // Coordinates of these only rewrite when the computed screen-anchored
+                // position changes (resolution or UI scale change) so one-shot mod
+                // overrides such as `SetUIFloatMultiple "HUDMainMenu/Info" "x" -5000`,
+                // centered-mode crosshair hiding or a message mod's `Messages` persist
+                // across frames [design: matches `HardcoreMode` `write_changed` below].
+                if KEPT_PLACES.contains(&name) {
                     ui.write_changed(tile, "x", Value::Num(x));
                     ui.write_changed(tile, "y", Value::Num(y + down(anchor)));
                 } else {

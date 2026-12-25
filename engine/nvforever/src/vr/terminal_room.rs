@@ -113,6 +113,7 @@ pub fn terminal_room(
     mut pointer: ResMut<TerminalPointer>,
     mouse: nvf_play::pad::ActionButtons<MouseButton>,
     mut out: MessageWriter<TerminalInput>,
+    script: Option<Res<nvf_play::script::ScriptState>>,
     mut drawn: Local<Drawn>,
 ) {
     let open = screen.0.as_ref().map(|s| s.reference);
@@ -129,7 +130,8 @@ pub fn terminal_room(
     let (Some(reference), Some(picture)) = (open, picture) else { return };
     if drawn.of.is_none() {
         drawn.of = Some(reference);
-        let Some(monitor) = models.model_with_cpu(crate::terminal_view::MONITOR_MODEL) else {
+        let base = screen.0.as_ref().map_or(reference, |s| s.base);
+        let Some(monitor) = crate::terminal_view::monitor_of(&mut models, script.as_deref(), base) else {
             warn!("VR: {} not loaded: the terminal is on the panel", crate::terminal_view::MONITOR_MODEL);
             nvf_play::terminal::set_in_room(false);
             return;

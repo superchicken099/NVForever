@@ -871,6 +871,7 @@ pub fn write_text_sizes(ui: &mut Ui, menu: TileId, last: &mut SizesWritten, size
 pub fn write_text_sizes_of(ui: &mut Ui, tiles: &[TileId], last: &mut SizesWritten, size: &Size<'_>) -> usize {
     last.retain(|t, _| tiles.contains(t));
     super::layout::mark_zoom_scaled_texts(ui, tiles);
+    fnv_ui::input::mark_open_wraps(ui, tiles);
     let mut written = 0;
     for &t in tiles {
         let tile = ui.tile(t);
@@ -881,7 +882,7 @@ pub fn write_text_sizes_of(ui: &mut Ui, tiles: &[TileId], last: &mut SizesWritte
         }
         let string = tile.get("string").map(Value::text).unwrap_or_default();
         let font = tile.get("font").map_or(0.0, Value::num);
-        let wrap = tile.get("wrapwidth").map(Value::num).filter(|w| *w > 0.0);
+        let wrap = fnv_ui::input::wrap_width(tile).filter(|w| *w > 0.0);
         let scale = super::layout::text_scale(ui, t, size);
         let now = (tile.get("width").map(Value::num), tile.get("height").map(Value::num));
         if let Some(m) = last.get(&t) {

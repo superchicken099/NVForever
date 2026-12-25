@@ -114,8 +114,9 @@ mod" means; functions in neither list of §4.
 
 ## 7. Observed across a save and load (2026-10-26)
 
-The peer's save-set and save-read sets, one save made and loaded in the original game
-(xNVSE 6.4.9, JIP 57.3, ShowOff 184) [observed]:
+The peer's save-set and save-read sets, one save made in one run of the original game and
+loaded in the next (xNVSE 6.4.9, JIP 57.3, ShowOff 184) [observed]. So they show what a save
+does not hold, not what a load within one run clears (§8):
 
 - Auxiliary variables and RefMaps with plain and `_` names keep their values; `*` names
   come back empty. NVForever: `*` names live in `ExtStore::jip_temp`, which is not saved.
@@ -129,5 +130,30 @@ The peer's save-set and save-read sets, one save made and loaded in the original
   lambdas.
 - Session setters are not kept: SetSoundTraitNumeric, LU LeveledListAddForm and
   LeveledListRemoveForm, ShowOff RemoveFormFromLeveledList (though its page says
-  savebaked), LNSetName, SetBaseKarma. NVForever: a load builds a new game, so all are
-  reset.
+  savebaked), LNSetName, SetBaseKarma. NVForever: not in the save either.
+
+## 8. A load within one run
+
+The original is one process from the main menu to the desktop, whatever is loaded in it. A
+mod sets itself up once, in the frame GetGameRestarted is true in the start menu, and a load
+follows. So what lasts "for the session" is still there after it [documented:
+SetEventHandler; GetGameRestarted; observed: the scripts of WordleHack, Auto Item Collector,
+Ammo Script Fixes, Critical Effect Fixes, Gas Trap Performance Fix, Damage Numbers and Desert
+Natural Weathers, mods that work in the original, do it in no other place]:
+
+- SetEventHandler's and JIP's `SetOn*EventHandler` registrations, with a function script or
+  with a lambda. A lambda works on the variables of the script it is written in, so after
+  the load on those of the save's instance; one a function script made keeps the variables
+  that call left [hypothesis]. SetEventHandlerAlt's and SetOnRagdollEventHandler's go
+  [documented].
+- Temporary (`*`) auxiliary variables, RefMaps and string maps [observed: WordleHack keeps
+  its settings in them and calls them "tied to the session"].
+- What setters changed in the plugins' forms: a form list, a leveled list, an effect's script
+  or values, a weapon's numbers, a weather's or an image space's traits, a perk entry.
+
+NVForever: `Game::take_session` and `put_session` carry them, `game/session_lambdas.rs` the
+lambdas and temporary variables, `game/session_edits.rs` the changes to forms. Lambdas of
+console lines and runtime-compiled scripts, main-loop callbacks that are lambdas, and what is
+by reference or about a form a script made go with the old game [design]. A load while playing
+starts a new run of the engine, where GetGameRestarted is true again (save-load.md), so only
+the start menu's frames come before a load.

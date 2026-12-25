@@ -318,5 +318,5 @@ testing beyond the synthetic clean-room E2E suite.
 
 The version/revision/beta split of 6.4.9; GetPluginVersion's name matching (case,
 spaces); plugins newer than the wiki's list; the versions of SUP, JIP PP LN, AnhNVSE, NX,
-UIO, CacheUI, hNVSE and Plugins+, the registered names and versions of ITR, One111,
+UIO, CacheUI, hNVSE and Plugins+, the registered names and versions of One111,
 ppNVSE and vheyes-nvse, and IsDLLLoaded's file names for all of them (observer check 118).

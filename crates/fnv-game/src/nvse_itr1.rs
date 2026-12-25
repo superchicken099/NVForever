@@ -428,8 +428,11 @@ impl Game<'_> {
 
     /// Once a frame: SetAlertNS timers that ran out (kept while the actor still fights
     /// [documented: SetAlertNS]) and the watched tile traits that changed, each firing
-    /// ITR:OnTileValueChange (numbers) or ITR:OnTileStrValueChange (text) with the watch
-    /// id, the path and the new value (see docs/spec-notes/ext-itr.md §6).
+    /// ITR:OnTileValueChange (numbers) or ITR:OnTileStrValueChange (text) with the menu's
+    /// ID, the trait's, the old value, the new one and the watch's id [observed: the
+    /// handler in Perk Scout's scripts, `int iMenuID, int iTraitID, float fOld, float fNew,
+    /// int iWatchID`; the text event the same hypothesis] (docs/spec-notes/ext-itr.md §6).
+    /// The traits' numbers are not known: 0 [hypothesis; no script seen reads it].
     pub(crate) fn itr_tick(&mut self) {
         if !self.other.itr.casino_bans.is_empty() {
             for casino in std::mem::take(&mut self.other.itr.casino_bans) {
@@ -458,19 +461,23 @@ impl Game<'_> {
                 None => w.last = None,
                 Some(v) => {
                     if w.last.as_ref() != Some(&v) {
-                        fired.push((w.id, w.path.clone(), v.clone()));
+                        let menu = self.ui_tree.find_trait(&w.path).map_or(-1.0, |(t, _)| crate::ui_input::menu_id(&self.ui_tree, t));
+                        fired.push((menu, w.last.take(), v.clone(), w.id));
                     }
                     w.last = Some(v);
                 }
             }
         }
         self.other.itr.tile_watches.retain(|w| !gone.contains(&w.id));
-        for (id, path, v) in fired {
-            let (event, value) = match v {
-                TileValue::Num(x) => ("ITR:OnTileValueChange", XVal::Num(x)),
-                TileValue::Str(s) => ("ITR:OnTileStrValueChange", XVal::Str(s)),
+        for (menu, old, new, id) in fired {
+            // A trait that was not there, or was of the other kind, counts as 0 or no text.
+            let (event, old, new) = match (new, old) {
+                (TileValue::Num(x), Some(TileValue::Num(o))) => ("ITR:OnTileValueChange", XVal::Num(o), XVal::Num(x)),
+                (TileValue::Num(x), _) => ("ITR:OnTileValueChange", XVal::Num(0.0), XVal::Num(x)),
+                (TileValue::Str(s), Some(TileValue::Str(o))) => ("ITR:OnTileStrValueChange", XVal::Str(o), XVal::Str(s)),
+                (TileValue::Str(s), _) => ("ITR:OnTileStrValueChange", XVal::Str(String::new()), XVal::Str(s)),
             };
-            self.dispatch_event(event, vec![XVal::Num(f64::from(id)), XVal::Str(path), value], None);
+            self.dispatch_event(event, vec![XVal::Num(menu), XVal::Num(0.0), old, new, XVal::Num(f64::from(id))], None);
         }
     }
 }

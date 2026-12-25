@@ -283,6 +283,16 @@ impl Gen<'_> {
             depth = depth.max(right.depth_capped(CAP)) + 1;
             left = match op {
                 Infix::Bin(op) => XExpr::Binary { op, l: Box::new(left), r: Box::new(right) },
+                // `f x = value`: the call's last argument is assigned, and the call takes it so
+                // [hypothesis: Auto Item Collector reads its cell filter by `if eval (ar_Size
+                // aTmp = ReadArrayFromFile …)` and then goes through aTmp; a call's result
+                // is nothing to assign to].
+                Infix::Assign(op) if last_argument(&mut left).is_some() => {
+                    let target = last_argument(&mut left).expect("tested above");
+                    let var = std::mem::replace(target, XExpr::Num { value: 0.0, text: "0".into() });
+                    *target = XExpr::Assign { op, target: Box::new(var), value: Box::new(right) };
+                    left
+                }
                 Infix::Assign(op) => {
                     // `1 && iX += 5` compiles in the editor and fails when it runs, and the script
                     // goes on [observed: probe expressions/04]: a warning here, a run-time
@@ -1165,4 +1175,10 @@ mod up_to_tests {
         assert_eq!(super::up_to("string"), None);
         assert_eq!(super::up_to("filters(up-to-16)"), Some(16));
     }
+}
+
+/// The last argument of a call written without parentheses, when it is something to assign to.
+fn last_argument(e: &mut XExpr) -> Option<&mut XExpr> {
+    let XExpr::Call { call } = e else { return None };
+    call.args.last_mut().filter(|a| matches!(a, XExpr::Var { .. } | XExpr::Binary { op: XOp::Subscript, .. } | XExpr::Member { .. }))
 }

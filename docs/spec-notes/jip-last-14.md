@@ -57,8 +57,8 @@ original what the [hypothesis] values below leave open.
 | Function | NVForever |
 |---|---|
 | GetDetonationTimer | a timed explosive's seconds left; a mine or proximity charge not set off FLOAT_MAX; -1 for a projectile without a fuse [documented], as the engine tells them (`nvf_play::combat`); a fuse, and a new one SetDetonationTimer left, go with the projectile [decision: #2018] |
-| SetDetonationTimer `seconds` | the projectile's fuse from now; a mine or proximity charge then goes off at the end [documented] |
-| SetProjectileRefWeapon `weapon` | the weapon of the live projectile's record; returns it [documented]; what the impact takes from it is the engine's [hypothesis] |
+| SetDetonationTimer `seconds` | the projectile's fuse from now; a mine or proximity charge then goes off at the end [documented]; one a script placed too (script-record-changes.md §3) |
+| SetProjectileRefWeapon `weapon` | the weapon of the live projectile's record; returns it [documented]; the hit is then that weapon's (script-record-changes.md §2) |
 | GetSelfAsInventoryRef | from an item's script in a container: the item as an inventory reference [documented]; elsewhere the call fails [observed: jip14 selfinvref, "script call failed"] |
 
 ## 6. Keyword condition and nothing values by decision

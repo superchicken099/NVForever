@@ -1798,6 +1798,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // The extender's INI functions read it (`nvf_play::script::set_ini_texts`).
             nvf_play::script::set_ini_texts(inis.into_iter().map(|(_, t)| t).collect());
         }
+        if let Some(d) = &saves_dir {
+            nvf_play::pause::set_profile_saves(d.clone());
+        }
         match &saves_dir {
             Some(d) => eprintln!("saves: --load reads the Mod Organizer 2 profile's own folder ({}); NVForever's saves go to its own folder", d.display()),
             None => eprintln!("saves: the profile keeps no local saves; --load uses NVForever's saves folder"),
@@ -1875,6 +1878,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // uses none of the launcher's mod folders, as --mo2 does, unless --mod-layer names some
     // (#6738).
     let mo2_start = mo2.is_none() && fnv_install::mo2::usvfs_loaded();
+    // The list's Stewie's Tweaks settings start the tweaks with (docs/design/tweaks.md);
+    // NVForever's own choices still win.
+    fnv_game::stewie_inis::use_base_ini(mo2.is_some() || mo2_start);
     let launcher_mods = setup::launcher_mods_used(mo2_start, !args.mod_layers.is_empty());
     let mods: Vec<PathBuf> = match &mo2 {
         Some(l) => {

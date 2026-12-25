@@ -32,7 +32,9 @@ physical symlink/junction guarantee.
 
 [documented] `ReadArrayFromFile` is game-relative:
 https://geckwiki.com/index.php/ReadArrayFromFile. Its separate `read_root`
-GameRoot/game-parent behavior is unchanged. INI sibling-path handling is also
+GameRoot/game-parent behavior is unchanged by this. (Since 2026-12-24 a `Data\...` path is
+looked up in the merged Data between the two: jip-math-utility.md section 4.) INI
+sibling-path handling is also
 unchanged. Restricting enumeration roots does not remove an ordinary metadata
 file already inside Data or suppress a caller's schema warning.
 

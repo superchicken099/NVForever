@@ -660,12 +660,19 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // mine not triggered yet FLOAT_MAX [documented].
         "getdetonationtimer" => {
             let Some(r) = subject.filter(|r| g.gaps.projs.shots.contains_key(r)) else { return Some(Ok(XVal::Num(-1.0))) };
+            if g.gaps.projs.shots[&r].placed.is_some() {
+                return Some(Ok(XVal::Num(g.placed_fuse_left(r))));
+            }
             XVal::Num(g.other.jip14.fuses.get(&r).map_or(-1.0, |&s| f64::from(s)))
         }
         "setdetonationtimer" => {
             let (Some(r), Some(t)) = (subject, num(args, 0)) else { return Some(Ok(zero)) };
-            if g.gaps.projs.shots.contains_key(&r) {
-                g.other.jip14.fuse_sets.push((r, t.max(0.0) as f32));
+            match g.gaps.projs.shots.get_mut(&r).map(|s| s.placed.as_mut()) {
+                // One a script placed burns down here (`crate::nvse_proj`), a flying one in
+                // the engine.
+                Some(Some(p)) => p.fuse = Some(t.max(0.0) as f32),
+                Some(None) => g.other.jip14.fuse_sets.push((r, t.max(0.0) as f32)),
+                None => {}
             }
             zero
         }
@@ -674,8 +681,10 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // Returns the weapon.
         "setprojectilerefweapon" => {
             let (Some(r), Some(w)) = (subject, form(args, 0)) else { return Some(Ok(XVal::Ref(0))) };
+            // A clone (TempCloneForm) is a weapon too.
+            let weapon = g.data.sig(g.unclone(w)) == Some(*b"WEAP");
             match g.gaps.projs.shots.get_mut(&r) {
-                Some(s) if g.data.sig(w) == Some(*b"WEAP") => {
+                Some(s) if weapon => {
                     s.weapon = w;
                     XVal::Ref(w.0)
                 }

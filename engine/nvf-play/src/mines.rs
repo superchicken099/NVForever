@@ -187,6 +187,7 @@ fn scan_and_apply_disable_all_mines(
     sim: &mut SimState,
     phys: &PhysState,
     asked: Option<u64>,
+    fused: &HashSet<FormId>,
     had_settled: bool,
     idle_key: &mut Option<MinesIdleKey>,
     mut emit_changed: impl FnMut(RefChanged),
@@ -206,7 +207,7 @@ fn scan_and_apply_disable_all_mines(
     });
     let mut live: HashMap<FormId, V3> = HashMap::new();
     for id in m.placed.iter().copied().filter(|id| phys.ref_cell.contains_key(&id.0)).chain(created) {
-        if !sim.present(id.0) {
+        if fused.contains(&id) || !sim.present(id.0) {
             continue;
         }
         let pos = sim.world.peek(id).map(|r| r.pos).or_else(|| sim.refs.get(id).map(|p| p.pos));
@@ -293,7 +294,9 @@ pub(crate) fn tick(
     }
 
     let asked = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.ui.mines_disabled);
-    let Some(live) = scan_and_apply_disable_all_mines(m, &mut sim, &phys, asked, had_settled, &mut idle_key, |ev| {
+    // One a script gave a fuse goes off by it (`Game::placed_fuses`), not by who comes near.
+    let fused: HashSet<FormId> = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.placed_fuses().collect()).unwrap_or_default();
+    let Some(live) = scan_and_apply_disable_all_mines(m, &mut sim, &phys, asked, &fused, had_settled, &mut idle_key, |ev| {
         changed.write(ev);
     }) else {
         return;
@@ -567,7 +570,7 @@ mod tests {
 
         // 1) Invoke DisableAllMines (asked = 1) while in a mine-free cell: must consume
         //    disabled_count = 1 even though live is empty.
-        let res1 = scan_and_apply_disable_all_mines(&mut mines, &mut sim, &phys, Some(1), false, &mut idle_key, |ev| changed.push(ev.form_id));
+        let res1 = scan_and_apply_disable_all_mines(&mut mines, &mut sim, &phys, Some(1), &HashSet::new(), false, &mut idle_key, |ev| changed.push(ev.form_id));
         assert!(res1.is_none());
         assert_eq!(mines.disabled_count, 1);
         assert!(changed.is_empty());
@@ -576,14 +579,19 @@ mod tests {
         //    armed and must NOT be retroactively disabled.
         sim.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(CELL_MINED));
         phys.insert_ref_cell_for_test(MINE, crate::phys::cells::PhysCell::Interior(CELL_MINED));
-        let res2 = scan_and_apply_disable_all_mines(&mut mines, &mut sim, &phys, Some(1), false, &mut idle_key, |ev| changed.push(ev.form_id));
+        let res2 = scan_and_apply_disable_all_mines(&mut mines, &mut sim, &phys, Some(1), &HashSet::new(), false, &mut idle_key, |ev| changed.push(ev.form_id));
         let live2 = res2.expect("live mine should be detected in mined cell");
         assert!(live2.contains_key(&FormId(MINE)));
         assert!(sim.present(MINE), "prior empty-cell DisableAllMines must not disable later cell's mines");
         assert!(changed.is_empty());
 
+        // A mine whose fuse a script set goes off by that fuse, not by a step on it.
+        let mut own = Mines { kinds: mines.kinds.clone(), placed: mines.placed.clone(), disabled_count: 1, ..Default::default() };
+        let res = scan_and_apply_disable_all_mines(&mut own, &mut sim, &phys, Some(1), &HashSet::from([FormId(MINE)]), false, &mut None, |_| {});
+        assert!(res.is_none_or(|live| live.is_empty()));
+
         // 3) A fresh DisableAllMines (asked = 2) in the mined cell disables the live mine.
-        let res3 = scan_and_apply_disable_all_mines(&mut mines, &mut sim, &phys, Some(2), false, &mut idle_key, |ev| changed.push(ev.form_id));
+        let res3 = scan_and_apply_disable_all_mines(&mut mines, &mut sim, &phys, Some(2), &HashSet::new(), false, &mut idle_key, |ev| changed.push(ev.form_id));
         assert!(res3.is_none());
         assert_eq!(mines.disabled_count, 2);
         assert!(!sim.present(MINE));

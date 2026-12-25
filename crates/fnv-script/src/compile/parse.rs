@@ -315,7 +315,10 @@ pub fn statement(l: &Line) -> Result<Statement, ParseError> {
 /// `If Eval (Short bDone == 0)` [hypothesis: the pages show only `=`, `:=` and `<-`;
 /// mod scripts also write typed conditions/expressions inside parentheses]). A lambda's
 /// typed parameters (`{int a, ref b} =>`) are preceded by `{` or `,` and followed by `,`
-/// or `}`, so they stay.
+/// or `}`, so they stay. Without parentheses a type and a name before any operator declare
+/// where an operand stands: at the start of the expression, after an operator or after
+/// `TestExpr` (`if eval float fT > 1`, `if eval int i != Fn 0`) [observed: Auto Item
+/// Collector.esp 2.8 and Damage Numbers.esp ship such lines with compiled bytes].
 pub fn inline_decls(x: &mut Vec<XTok>) -> Vec<(DeclType, String)> {
     let mut decls = Vec::new();
     let mut i = 0;
@@ -324,13 +327,19 @@ pub fn inline_decls(x: &mut Vec<XTok>) -> Vec<(DeclType, String)> {
         let in_parens = i > 0
             && x[i - 1].kind == XKind::Open
             && matches!(x[i + 2].kind, XKind::Close | XKind::Op | XKind::LBracket);
+        let operand = x[i + 2].kind == XKind::Op
+            && match i.checked_sub(1).map(|k| &x[k]) {
+                None => true,
+                Some(p) if p.kind == XKind::Word => ["eval", "testexpr", "if", "elseif", "while"].contains(&p.text.to_ascii_lowercase().as_str()),
+                Some(p) => p.kind == XKind::Op,
+            };
         match DeclType::from_word(&x[i].text.to_ascii_lowercase()) {
             Some(ty)
                 if x[i].kind == XKind::Word
                     && x[i + 1].kind == XKind::Word
                     && !x[i + 1].text.contains('.')
                     && DeclType::from_word(&x[i + 1].text).is_none()
-                    && (assigned || in_parens) =>
+                    && (assigned || in_parens || operand) =>
             {
                 decls.push((ty, x[i + 1].text.clone()));
                 x.remove(i);

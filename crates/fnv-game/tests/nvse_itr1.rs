@@ -399,8 +399,10 @@ fn tile_watches_textures_item_mods_and_the_emissive_colour() {
     let nope = num(&mut g, "WatchTileValue \"TestMenu/Nope\" \"alpha\"");
     assert!(nope > id);
     assert_eq!(num(&mut g, "WatchTileValue \"NoSuchMenu/Pic\" \"alpha\""), 0.0);
-    // A change fires the event with the id, the path and the new value.
-    query(&mut g, "SetEventHandler \"ITR:OnTileValueChange\" (begin function {int i, string_var p, float v}\nSetUIFloat \"TestMenu/Box/x\" v\nend)");
+    // A change fires the event with the menu, the trait's number, the old and the new value
+    // and the watch's id [observed: Perk Scout's handler takes these five].
+    let was = g.ui_tree.get_float("TestMenu/Pic/alpha").unwrap();
+    query(&mut g, &format!("SetEventHandler \"ITR:OnTileValueChange\" (begin function {{int iMenuID, int iTraitID, float fOld, float fNew, int iWatchID}}\nif iWatchID == {id} && fOld == {was}\nSetUIFloat \"TestMenu/Box/x\" fNew\nendif\nend)"));
     query(&mut g, "SetUIFloat \"TestMenu/Pic/alpha\" 77");
     g.tick();
     assert_eq!(g.ui_tree.get_float("TestMenu/Box/x"), Some(77.0));

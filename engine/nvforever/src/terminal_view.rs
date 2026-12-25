@@ -102,6 +102,20 @@ struct Monitor {
 }
 
 /// A shape's name as one of the monitor's parts.
+/// The monitor of the open terminal: the one a script gave it (SetTerminalUIModel: Tale of
+/// Two Wastelands' rusty one in the Capital Wasteland), where its file is there and has a
+/// glass for the picture, else [`MONITOR_MODEL`].
+pub(crate) fn monitor_of(models: &mut ModelCtx, script: Option<&nvf_play::script::ScriptState>, terminal: fnv_sim::FormId) -> Option<std::sync::Arc<nvf_assets::PreparedModel>> {
+    let set = script.and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.terminal_ui_model(terminal));
+    if let Some(path) = set.map(|p| format!("meshes\\{}", p.trim_start_matches(['\\', '/']))) {
+        match models.model_with_cpu(&path).filter(|m| m.shapes.iter().any(|s| s.name.as_deref().is_some_and(is_glass))) {
+            Some(m) => return Some(m),
+            None => warn!("terminal view: {path}, a script's for {terminal}, is missing or has no screen:0; the usual monitor instead"),
+        }
+    }
+    models.model_with_cpu(MONITOR_MODEL)
+}
+
 pub(crate) fn is_glass(name: &str) -> bool {
     name.eq_ignore_ascii_case("screen:0")
 }
@@ -119,10 +133,12 @@ fn show(
     mut models: ModelCtx,
     mut plain: ResMut<Assets<StandardMaterial>>,
     window: Query<&Window, With<PrimaryWindow>>,
+    script: Option<Res<nvf_play::script::ScriptState>>,
     mut drawn: Local<Drawn>,
 ) {
     // In VR it stands in the room (vr/terminal_room.rs).
-    let Some(picture) = picture.filter(|_| screen.0.is_some() && !nvf_play::terminal::in_room()) else {
+    let open = screen.0.as_ref().map(|s| s.base);
+    let Some((picture, terminal)) = picture.zip(open).filter(|_| !nvf_play::terminal::in_room()) else {
         if !drawn.entities.is_empty() || view.is_some() || drawn.failed {
             for e in drawn.entities.drain(..) {
                 commands.entity(e).despawn();
@@ -136,7 +152,7 @@ fn show(
     if !drawn.entities.is_empty() || drawn.failed {
         return;
     }
-    let Some(model) = models.model_with_cpu(MONITOR_MODEL) else {
+    let Some(model) = monitor_of(&mut models, script.as_deref(), terminal) else {
         if !drawn.warned {
             warn!("terminal view: {MONITOR_MODEL} not loaded; the screen is drawn flat");
             drawn.warned = true;

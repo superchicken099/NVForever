@@ -346,7 +346,7 @@ fn kind(tile: &Tile) -> Kind {
                 Some("right") => Alignment::Right,
                 _ => Alignment::Left,
             },
-            wrapwidth: optional(tile, "wrapwidth"),
+            wrapwidth: fnv_ui::input::wrap_width(tile),
         }),
         "hotrect" => Kind::Hotrect,
         "nif" => Kind::Nif(Nif {
@@ -572,21 +572,21 @@ fn walk_subtree(ui: &Ui, root: TileId, context: Context, measure: &Measure<'_>, 
         let kind = kind(tile);
         let is_rect = matches!(kind, Kind::Rect);
         let context = place(tile, &kind, parent, measure);
-        // Leaf non-target `<hotrect>` tiles with explicit `<alpha>`, no `<filename>`, and either
-        // their own `<systemcolor>`, explicit `<red>`/`<green>`/`<blue>`, or dark
-        // `<brightness>0</brightness>` paint as filled boxes while ordinary unmarked highlight
-        // hotrects keep drawing nothing until `HOTRECT_FILL`
-        // [observed: FalloutNV.exe 1.4.0.525, 2026-12-08, menu-xml.md; design, #6785].
+        // `<hotrect>` tiles with explicit `<alpha>` and no `<filename>` paint as filled boxes
+        // [observed: FalloutNV.exe 1.4.0.525, 2026-12-08, menu-xml.md §3.1.1, a leaf; the
+        // original's own `box.xml` and its users, targets with children]: a tile a mod put into
+        // the menu, any with its
+        // own `<red>`/`<green>`/`<blue>`, and leaf non-target ones with their own `<systemcolor>`
+        // or a dark `<brightness>0</brightness>`. The original's other highlight hotrects keep
+        // drawing nothing until `HOTRECT_FILL` [design, #6785].
         let explicit_fill = matches!(kind, Kind::Hotrect)
             && tile.get("alpha").is_some()
             && tile.get("filename").is_none()
-            && !tile.get("target").is_some_and(Value::truthy)
-            && !tile.children.iter().any(|&c| ui.tile(c).live)
-            && (tile.get("systemcolor").is_some()
-                || tile.get("red").is_some()
-                || tile.get("green").is_some()
-                || tile.get("blue").is_some()
-                || number(tile, "brightness", 255.0) == 0.0);
+            && (matches!(tile.origin, fnv_ui::Origin::Injected | fnv_ui::Origin::Template)
+                || ["red", "green", "blue"].iter().any(|n| tile.get(n).is_some())
+                || !tile.get("target").is_some_and(Value::truthy)
+                    && !tile.children.iter().any(|&c| ui.tile(c).live)
+                    && (tile.get("systemcolor").is_some() || number(tile, "brightness", 255.0) == 0.0));
         let fill = matches!(kind, Kind::Hotrect) && (tile.get(HOTRECT_FILL).is_some_and(Value::truthy) || explicit_fill);
         if fill || !matches!(kind, Kind::Menu | Kind::Hotrect) {
             let alpha = if explicit_fill && !tile.get(OWN_ALPHA).is_some_and(Value::truthy) {

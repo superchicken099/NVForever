@@ -77,6 +77,9 @@ pub enum CombatRequest {
     /// carrying the script caller as `source` for explosion-ref queries and
     /// `ShowOff:OnExplosionHit` without fabricating a weapon `Cause`.
     Explode { explosion: FormId, at: [f32; 3], source: Option<FormId> },
+    /// A projectile a script placed went off ([`crate::nvse_proj`]): the hits are `source`'s
+    /// with `weapon`, as a thrown one's, or nobody's (0).
+    Burst { explosion: FormId, at: [f32; 3], source: FormId, weapon: FormId },
 }
 
 /// A vetoed KillActor with a limb argument. The host decides whether the named
@@ -1008,6 +1011,9 @@ impl Game<'_> {
                 self.corpse_hit(target, &info);
             }
             return result;
+        }
+        if info.attacker.is_some_and(|a| a != target) && self.under_fire_seconds() > 0.0 {
+            self.rearms.hit_at.insert(target, self.time);
         }
         // In a conversation with a player (co-op): only the players' hits land, or
         // nobody's when the host's setting is off ([`talk_guard`]). Empty outside a session.

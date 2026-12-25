@@ -870,6 +870,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             }
             one
         }
+        "reloadpluginconfig" => XVal::Num(f64::from(g.reload_plugin_config(&text(args, 0)))),
         // The rules removed [documented: ClearDialogueTopicOverrides].
         "cleardialoguetopicoverrides" => {
             let s = &mut g.other.itr2;

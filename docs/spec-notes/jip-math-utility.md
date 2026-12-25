@@ -66,7 +66,7 @@ Vanilla/NVSE `Log x [base]` returns natural log `ln(x)` with 1 argument (`Log 10
 |---|---|---|---|
 | FileExists | JIP | path relative to `Data` (string); isFolder (0/1, optional) | 1 for a loose file, **2 for a file packed in a BSA**, 0 when missing; with isFolder a folder is checked; folders inside BSAs always give 0 [documented: FileExists]. Observed: a BSA file = 2, a loose folder = 1, a missing file = 0 [observed: fileexists.*] |
 | GetFilesInFolder (GetFiles), GetFoldersInFolder (GetFolders) | LU | folder relative to `Data`; filter with wildcards (optional) | a list of the names in that folder (files with their extension); `"%e"` lists `Data` itself [documented: both pages] |
-| GetINIFloat, GetINIString | LU | "Section:key"; file relative to `Data\Config` (optional; default: the calling mod's name) | the key's value [documented: GetINIFloat; GetINIString] |
+| GetINIFloat, GetINIString | LU | "Section:key"; file relative to `Data\Config` (optional; default: the calling mod's name) | the key's value [documented: GetINIFloat; GetINIString], without the single or double quotation marks around it [documented: Microsoft, GetPrivateProfileString; Fast Travel Overhaul's files need it] |
 | GetINISection, GetINISectionNames | LU | section; file (optional); getNumeric (optional) | a string map of a section's keys (values as floats with getNumeric), or a list of the section names [documented: both pages] |
 | ReadStringFromFile | JIP | path **relative to the game folder**; startAtLine, lineCount (optional) | the file's text, at most 16,384 characters [documented: ReadStringFromFile] |
 | ReadArrayFromFile | JIP | path; transpose (optional) | tab-separated values into a list, or a matrix (columns first unless transposed); `$` marks strings, `@plugin:formid` marks forms [documented: ReadArrayFromFile] |
@@ -79,6 +79,15 @@ readers look in the game folder (read-only, as the originals) and in NVForever's
 mod-data folder under the engine home; writers write only to that engine-home folder,
 mirroring the relative path, and readers prefer the engine-home copy so a mod reads back
 what it wrote.
+
+A game-folder path that lies in Data (`Data\Config\words.txt`) names the same file as its
+Data-relative form [design]: in the original both are one file on disk, an MO2 profile's
+too. ReadArrayFromFile, ReadStringFromFile, the line readers and the file size read it from
+the merged Data (a mod's folder with `--mo2`) when the engine-home copy has none, as the JSON
+readers did; and what a script writes there by its game-folder path is what GetINIFloat and
+the other Data readers find [observed: WordleHack reads its word lists as
+`data\config\wordlehack\…`, and writes its INI by the game-folder path and reads it by the
+Data one].
 
 ## 5. Not probed (they change state)
 

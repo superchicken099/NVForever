@@ -194,6 +194,25 @@ pub struct Rearms {
     /// The explosive weapon each actor put away to fight with its fists, until its target
     /// is clear of the blast or the fight is over.
     pub put_away: BTreeMap<FormId, FormId>,
+    /// Combat AI Tweaks' `fUnderFireCooldown` as read ([`Game::under_fire_seconds`]);
+    /// `None` not read yet.
+    pub under_fire_seconds: Option<f64>,
+    /// When each actor was last hit by another (game time), kept while that is on.
+    pub hit_at: BTreeMap<FormId, f64>,
+}
+
+/// The configuration file of the Combat AI Tweaks NVSE plugin, relative to `Data`
+/// [documented: the plugin's shipped, commented file]. Of its options only
+/// `[WeaponPickup] fUnderFireCooldown` has a counterpart in our combat AI that is not so
+/// already (docs/design/combat-ai.md §22); the plugin itself is never loaded.
+pub const COMBAT_AI_TWEAKS_INI: &str = "Config\\CombatAITweaksNVSE.ini";
+
+/// Seconds without a weapon search after a hit from the file's text; 0 none, as without
+/// the file.
+pub fn under_fire_cooldown(ini: &str) -> f64 {
+    let mut map = crate::stewie_inis::StewieIniMap::default();
+    map.parse_into(ini);
+    map.get_f64("WeaponPickup", "fUnderFireCooldown").unwrap_or(0.0).clamp(0.0, 60.0)
 }
 
 impl Rearms {
@@ -209,6 +228,7 @@ impl Rearms {
         self.next_look.remove(&actor);
         self.range_swapped.remove(&actor);
         self.too_close_since.remove(&actor);
+        self.hit_at.remove(&actor);
     }
 }
 
@@ -216,6 +236,38 @@ impl Game<'_> {
     fn base_sig(&self, r: FormId) -> Option<[u8; 4]> {
         // The actor a leveled list (LVLN, LVLC) gave it, not the list's own record (#7380).
         self.traits_source(r).map(|(_, d)| d.sig).or_else(|| crate::functions::base_of(self, r).and_then(|b| self.data.sig(b)))
+    }
+
+    /// Combat AI Tweaks' "NPCs won't search for better weapons if attacked within this many
+    /// seconds", from the player's file, read once ([`Game::reload_plugin_config`] reads it
+    /// again).
+    pub fn under_fire_seconds(&mut self) -> f64 {
+        if let Some(s) = self.rearms.under_fire_seconds {
+            return s;
+        }
+        let s = self.mod_files.read_text_any_case(COMBAT_AI_TWEAKS_INI).map_or(0.0, |t| under_fire_cooldown(&t));
+        if s > 0.0 {
+            tracing::info!("combat: no weapon search for {s} s after a hit (Combat AI Tweaks' fUnderFireCooldown)");
+        }
+        self.rearms.under_fire_seconds = Some(s);
+        s
+    }
+
+    /// Whether `actor` was hit too lately to look for a weapon ([`Game::under_fire_seconds`]).
+    pub fn under_fire(&mut self, actor: FormId) -> bool {
+        let seconds = self.under_fire_seconds();
+        seconds > 0.0 && self.rearms.hit_at.get(&actor).is_some_and(|t| self.time - t < seconds)
+    }
+
+    /// ReloadPluginConfig: the settings we read for `plugin` read again; whether we read
+    /// any [observed: two mods' menu pages call it as an option is changed; design: what it
+    /// returns is not documented].
+    pub fn reload_plugin_config(&mut self, plugin: &str) -> bool {
+        let known = plugin.eq_ignore_ascii_case("CombatAITweaksNVSE");
+        if known {
+            self.rearms.under_fire_seconds = None;
+        }
+        known
     }
 
     /// Whether `actor` takes up weapons by these rules (module notes).
@@ -532,6 +584,14 @@ impl Game<'_> {
 mod tests {
     use super::*;
     use fnv_sim::forms::WeaponTraits;
+
+    #[test]
+    fn combat_ai_tweaks_under_fire_cooldown_from_its_file() {
+        assert_eq!(under_fire_cooldown("[Ranged]\nfUnderFireCooldown = 9\n[WeaponPickup]\n; seconds\nfUnderFireCooldown = 1.5\n"), 1.5);
+        for none in ["", "[WeaponPickup]\nfUnderFireCooldown = -2\n", "[WeaponPickup]\nfUnderFireCooldown = soon\n"] {
+            assert_eq!(under_fire_cooldown(none), 0.0, "{none:?}");
+        }
+    }
 
     fn weapon(damage: f32, skill: u16, traits: WeaponTraits, projectile: bool) -> Item {
         Item {

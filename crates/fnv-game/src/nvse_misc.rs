@@ -129,7 +129,9 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         "getnumericgamesetting" => XVal::Num(g.world.setting_f32(&setting_name(g, args, 0)).map_or(0.0, f64::from)),
         "getstringgamesetting" => XVal::Str(match g.world.setting_value(&setting_name(g, args, 0)) {
             Some(fnv_sim::settings::Setting::Str(s)) => s.clone(),
-            _ => String::new(),
+            // A text no plugin sets (the original's program holds it): the label the menu
+            // files read by the same name (menu-xml.md §2.4) [design].
+            _ => crate::ui_loading::game_string(g, &setting_name(g, args, 0)),
         }),
         "setnumericgamesetting" => {
             use fnv_sim::settings::Setting;

@@ -202,7 +202,7 @@ Settings]. A tagged skill gains `fAVDTagSkillBonus` (15) [documented].
 | 20 | Rad Resistance | (Endurance − 1) × 2 | as Poison Resistance (the table: END × 2 − 2) |
 | 21 | Speed Multiplier | ACBS "Speed Multiplier" (percent) | [documented: xEdit; Stats Tab pages, "Speed Mult %"] |
 | 22 | Fatigue | ACBS "Fatigue" | creatures [documented: Stats Tab - Creatures]; NPCs [hypothesis: the page calls the field unused] |
-| 23 | Karma | ACBS "Karma" of the actor's own record | [documented: xEdit; GetBaseKarma] |
+| 23 | Karma | ACBS "Karma" of the actor's own record, or what SetBaseKarma set on the base for the session (`Game::base_karma`; the alignment and the karma of a kill read the same) | [documented: xEdit; GetBaseKarma] |
 | 46 | Inventory Weight | the weight the actor carries | an actor value [documented: GetCalculatedMaxCarryWeight]; that it is the carried weight [hypothesis] |
 | 18, 76 | Damage Resistance, Damage Threshold | 0 | worn armour is added by the engine's combat, outside the actor value |
 | — | Companion Nerve | a teammate's damage and armour × (1 + 0.05 × the player's Charisma) | [documented: Fallout Wiki, derived statistics "(CHA × 5)%" and Charisma (Fallout: New Vegas) "+5% to their damage and armor, up to … +50% at 10 Charisma"]; no setting in the masters [observed]; not an actor value. `Game::companion_nerve`; combat-rules.md §2 says where it applies [hypothesis] |

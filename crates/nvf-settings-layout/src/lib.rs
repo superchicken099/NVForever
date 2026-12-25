@@ -195,7 +195,7 @@ pub const SECTIONS: &[Section] = &[
     // after it [owner 2026-12-07, #6536].
     section("Gameplay", Some("Camera"), &["detached-camera", "detached-camera-sneak", "detached-camera-weapon-out", "detached-camera-idles", "detached-camera-lean", "detached-camera-turn", "detached-camera-face-turn", "holstered-camera", "holstered-camera-x", "holstered-camera-z", "aim-shoulder-camera", "aim-shoulder-camera-x", "aim-shoulder-camera-z", "aim-shoulder-camera-distance", "vanity-camera-key", "vanity-camera-swing-x", "vanity-camera-swing-y", "vanity-camera-distance", "true-iron-sights", "aim-down-sights", "first-person-body", "weapon-lower", "gore-shake", "field-of-view", "viewmodel-field-of-view"]),
     section("Gameplay", Some("Dialogue"), &["dialogue-zoom", "dialogue-free-camera", "dialogue-look", "dialogue-recentre", "menu-pause", "dialogue-goodbye-hint", "lip-sync", "dialogue-subtitles", "general-subtitles"]),
-    section("Gameplay", Some("Saving"), &["autosave-travel", "autosave-fast-travel", "autosave-wait", "autosave-sleep", "autosave-scripts"]),
+    section("Gameplay", Some("Saving"), &["autosave-travel", "autosave-fast-travel", "autosave-wait", "autosave-sleep", "autosave-scripts", "autosave-minutes", "autosave-slots", "autosave-level-up", "autosave-quiet", "save-mark-active"]),
     section("Gameplay", Some("Combat"), &["localized-dt-dr"]),
     section("Gameplay", Some("Menus"), &["quantity-select-short-keys"]),
     section("Gameplay", Some("Bug Reports"), &["send-reports", "reports-delete"]),
@@ -357,6 +357,8 @@ pub const SECTIONS: &[Section] = &[
             "controls:bind:Place Marker Here",
             "controls:bind:Hide HUD",
             "controls:bind:Skip Radio Song",
+            "controls:bind:Slot Save",
+            "controls:bind:Reload Save",
             "controls:bind:Ping",
             "controls:bind:Emote",
             "controls:bind:Voice: Push to Talk",
@@ -570,6 +572,7 @@ pub const SECTIONS: &[Section] = &[
             "tweak-pickpocket-overhaul",
             "tweak-pp-reward-xp",
             "tweak-pp-free-items",
+            "tweak-pp-friendly-karma",
             "tweak-pp-agility",
             "tweak-pp-base",
             "tweak-pp-detection",
@@ -855,6 +858,7 @@ pub const SECTIONS: &[Section] = &[
             "tweak-compass-quest-height",
             "tweak-hud-region-names",
             "tweak-compass-marker-height",
+            "tweak-compass-npc-height",
             "tweak-quest-marker-reach",
             "tweak-recent-dead-secs",
         ],
@@ -1146,7 +1150,7 @@ pub const SECTIONS: &[Section] = &[
     section(VR_TAB, Some("Turning"), &["vr-turning", "vr-smooth-turn-speed", "vr-snap-turn-angle"]),
     section(VR_TAB, Some("Interface"), &["vr-interface-distance", "vr-interface-size"]),
     section(VR_TAB, Some("Picture"), &["vr-foveation"]),
-    section(VR_TAB, Some("Body"), &["vr-sneak", "vr-roomscale"]),
+    section(VR_TAB, Some("Body"), &["vr-sneak", "vr-roomscale", "vr-jog-in-place"]),
     section(VR_TAB, Some("Hands"), &["vr-hand-hud", "vr-reticle", "vr-highlight", "vr-manual-reload", "vr-pipboy-size"]),
     section("Code Mods", Some("Asset budget"), &[
         "codemod-asset-budget",
@@ -1414,7 +1418,7 @@ pub const SIMPLE: &[&str] = &[
     "quick-loot",
     // VR: all of its rows.
     "vr-turning", "vr-smooth-turn-speed", "vr-snap-turn-angle", "vr-interface-distance", "vr-interface-size",
-    "vr-foveation", "vr-sneak", "vr-roomscale",
+    "vr-foveation", "vr-sneak", "vr-roomscale", "vr-jog-in-place",
     "vr-hand-hud", "vr-reticle", "vr-highlight", "vr-manual-reload", "vr-pipboy-size",
 ];
 

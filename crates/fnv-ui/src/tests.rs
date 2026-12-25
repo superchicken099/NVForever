@@ -2774,3 +2774,38 @@ fn missing_builtin_string_trait_target_matches_standard_omitted_string_traits_on
         assert_eq!(ui.missing_builtin_string_trait_target("globals()/string", count), None);
     }
 }
+
+/// Rows of one name the code makes: without an index the last, as `:0`, for a row added
+/// later too; the file's own tiles of one name stay in file order.
+#[test]
+fn rows_of_one_name_are_counted_from_the_last() {
+    let src = MemSource::default().with(
+        "m.xml",
+        r#"<menu name="M"><rect name="List"/><rect name="Two"><rect name="Same"><x>1</x></rect><rect name="Same"><x>2</x></rect></rect>
+<template name="T"><rect name="row"><x>0</x><rect name="In"><y>0</y></rect></rect></template></menu>"#,
+    );
+    let mut ui = Ui::new();
+    let m = ui.load_menu(&src, "m.xml").unwrap();
+    let list = ui.find_tile("M/List").unwrap();
+    assert_eq!(ui.get_counted_cached("M/Two/Same/x", crate::Count::FromLast), Some(&Value::Num(1.0)));
+    let mut rows = vec![];
+    for i in 1..=3 {
+        let row = ui.add_code_tile_from_template_under(&src, list, "T", Some("Row")).unwrap();
+        ui.set_trait(row, "x", Value::Num(f64::from(i)));
+        rows.push(row);
+        for count in [crate::Count::FromLast, crate::Count::FromFirst] {
+            assert_eq!(ui.get_counted_cached("M/List/Row/x", count), Some(&Value::Num(f64::from(i))), "the newest of {i}");
+        }
+    }
+    assert_eq!(rows.iter().map(|&r| ui.counted_path_of(r)).collect::<Vec<_>>(), ["M/List/Row:2", "M/List/Row:1", "M/List/Row:0"]);
+    for &r in &rows {
+        assert_eq!(ui.find_trait(&format!("{}/x", ui.counted_path_of(r))).unwrap().0, r);
+    }
+    // One whose last row lacks what the path asks for: the others are looked through.
+    let extra = ui.find_trait("M/List/Row:1/x").unwrap().0;
+    ui.set_trait(extra, "_only", Value::Num(5.0));
+    assert_eq!(ui.get_counted_cached("M/List/Row/_only", crate::Count::FromLast), Some(&Value::Num(5.0)));
+    ui.unload_tile(rows[2]);
+    assert_eq!(ui.get_counted_cached("M/List/Row/x", crate::Count::FromLast), Some(&Value::Num(2.0)));
+    assert_eq!(ui.counted_path_of(m), "M");
+}

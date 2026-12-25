@@ -93,6 +93,7 @@ use std::sync::{
 };
 
 mod death_recovery;
+pub mod manager;
 mod null_floats;
 #[cfg(test)]
 mod codemod_tests;
@@ -130,6 +131,18 @@ pub struct SaveConfig {
     pub autosave_wait: bool,
     pub autosave_sleep: bool,
     pub autosave_scripts: bool,
+    /// The timed autosave, how many autosaves rotate, one before a level-up, and no message
+    /// for one ([`manager`]).
+    pub autosave_minutes: f32,
+    pub autosave_slots: u32,
+    pub autosave_level_up: bool,
+    pub autosave_quiet: bool,
+    /// The save the game stands at is marked in the save lists.
+    pub mark_active: bool,
+    /// The Slot Save key: how many slots rotate, and how long (seconds) saves stay in the
+    /// slot they began.
+    pub slot_saves: u32,
+    pub slot_save_seconds: f32,
 }
 
 impl Default for SaveConfig {
@@ -142,12 +155,26 @@ impl SaveConfig {
     /// No saves at all: no folder (a save by name fails, said so) and every autosave off
     /// (a benchmark's play mode, `crate::BenchmarkRun`).
     pub fn none() -> SaveConfig {
-        SaveConfig { dir: None, autosave_travel: false, autosave_fast_travel: false, autosave_wait: false, autosave_sleep: false, autosave_scripts: false }
+        SaveConfig { dir: None, autosave_travel: false, autosave_fast_travel: false, autosave_wait: false, autosave_sleep: false, autosave_scripts: false, ..SaveConfig::with_dir(None) }
     }
 
-    /// Saves in `dir`, every autosave switch on.
+    /// Saves in `dir`, every autosave of the original's kind on, [`manager`]'s own off.
     pub fn with_dir(dir: Option<PathBuf>) -> SaveConfig {
-        SaveConfig { dir, autosave_travel: true, autosave_fast_travel: true, autosave_wait: true, autosave_sleep: true, autosave_scripts: true }
+        SaveConfig {
+            dir,
+            autosave_travel: true,
+            autosave_fast_travel: true,
+            autosave_wait: true,
+            autosave_sleep: true,
+            autosave_scripts: true,
+            autosave_minutes: 0.0,
+            autosave_slots: 1,
+            autosave_level_up: false,
+            autosave_quiet: false,
+            mark_active: false,
+            slot_saves: manager::MOST_SLOTS,
+            slot_save_seconds: 0.0,
+        }
     }
 
     /// The file of a save by name, or a path given as is (it has a folder or the
@@ -507,7 +534,7 @@ impl Plugin for SavePlugin {
             .add_message::<SaveDone>()
             .add_message::<LoadRequest>()
             .add_message::<LoadRefused>()
-            .add_systems(Update, (requests, autosaves).in_set(PlaySet::Ui))
+            .add_systems(Update, (requests, autosaves, manager::timed, manager::keys).in_set(PlaySet::Ui))
             .add_systems(Update, (death_recovery::update, write_saves.in_set(SaveSnapshotSystems), take_shot, finish_writes, apply_engine, keep_solo).chain().after(PlaySet::Sync))
             .add_systems(Last, flush_on_exit);
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
@@ -544,6 +571,7 @@ impl Plugin for SavePlugin {
             app,
             setting("autosave-scripts", "Save when a script asks", "On: a script's Autosave saves to the autosave slot (quest milestones), SystemSave to the system slot, ForceSave as a new save.", |w| w.resource::<SaveConfig>().autosave_scripts, |w, on| w.resource_mut::<SaveConfig>().autosave_scripts = on),
         );
+        manager::add_settings(app);
     }
 }
 
@@ -815,9 +843,10 @@ pub(crate) fn save_now_for_exit(world: &mut World, r: &SaveRequest) -> Result<()
 fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let cfg = world.resource::<SaveConfig>().clone();
+    let auto = if r.kind == SaveKind::Auto { manager::auto_name(&cfg) } else { String::new() };
     let name = match r.kind {
         SaveKind::Quick => fnv_save::QUICK_NAME,
-        SaveKind::Auto => fnv_save::AUTO_NAME,
+        SaveKind::Auto => auto.as_str(),
         SaveKind::System => fnv_save::SYSTEM_NAME,
         SaveKind::Manual => r.name.as_str(),
     };
@@ -1288,6 +1317,7 @@ fn say_in_the_corner(world: &mut World, text: String) {
 
 /// Log the files the writer thread finished, for the console, the corner and the pause menu.
 fn report_written(world: &mut World) {
+    let quiet = world.get_resource::<SaveConfig>().is_some_and(|c| c.autosave_quiet);
     let done: Vec<Written> = {
         let w = world.resource::<SaveWrites>();
         let rx = w.rx.lock().expect("the writer channel");
@@ -1304,6 +1334,7 @@ fn report_written(world: &mut World) {
                 // (`fnv_game::nvse_sup4`).
                 if let Some(rt) = world.get_resource_mut::<ScriptState>().and_then(|s| s.into_inner().rt.as_mut()) {
                     let name = d.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    rt.game.save_files.active = Some(name.clone());
                     rt.game.save_files.saved = Some(fnv_game::nvse_sup4::SaveFile { name, bytes: *bytes as u64 });
                 }
                 if let Some(mut c) = world.get_resource_mut::<crate::corner_messages::CornerMessages>() {
@@ -1312,7 +1343,9 @@ fn report_written(world: &mut World) {
                     if !matches!(d.kind, SaveKind::Auto | SaveKind::System) {
                         c.withdraw(|n| n.text.starts_with(REFUSED));
                     }
-                    c.push(tr(if d.kind == SaveKind::Auto { "Autosaved" } else { "Game saved" }).to_string().into());
+                    if d.kind != SaveKind::Auto || !quiet {
+                        c.push(tr(if d.kind == SaveKind::Auto { "Autosaved" } else { "Game saved" }).to_string().into());
+                    }
                 }
                 format!("Saved {}", d.path.display())
             }

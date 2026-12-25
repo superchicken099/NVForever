@@ -97,6 +97,7 @@ fn combat_snap_app(snap: BulletSnap) -> App {
         ammo: None,
         self_ammo: false,
         melee: false,
+        surfaces: Vec::new(),
         swings: Melee::default(),
         blows: 0,
         boom: Vec::new(),

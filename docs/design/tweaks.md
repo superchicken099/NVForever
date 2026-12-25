@@ -52,7 +52,8 @@ settings (2026-11-08, #1891).
   to `TweakSettings` in `PostStartup` before `crate::settings::apply_stored` reads
   `NVForever.ini`, so explicit player choices saved in `NVForever.ini` always win while
   unmentioned tweaks take the modular INI values. The base `nvse_stewie_tweaks.ini`
-  still does not set NVForever-owned options, and vanilla defaults are unchanged when
+  sets NVForever-owned options only in a session that plays a mod manager's list
+  [owner request 2026-12-24], and vanilla defaults are unchanged when
   no modular INI files are installed ([stewie-modular-inis.md](../spec-notes/stewie-modular-inis.md)).
 - A tweak's options (the plugin's sub-settings) are added as rows of their own only
   when they change what the tweak does in a way a player would choose; the first batch
@@ -594,6 +595,7 @@ unless the player binds them, so nothing changes until then.
 | Clear Marker When Near | `bClearNearbyPlayerMarker` | `tweaks::clear_near_marker` clears the game's marker (`jg8.custom_marker`) when `marker::near` (same space, across the ground) after the player was once farther, so a marker placed underfoot stays |
 | Place Marker Here | `iPlaceMapMarkerAtPlayerPosKey` | a new unbound control, `Control::PlaceMarkerHere`; `tweaks::place_marker_here` sets the game's marker to the player's space and feet, with a corner line in our words unless switched off |
 | Keep Fall Height on Load | `bKeepFallHeightOnLoad` | `falls::FALL_SAVE_HOOK` keeps `Falls::player_top` with a save made in the air; loaded under the switch, `Falls::loaded_top` is the floor of the player's next fall step (after the load's placement reset) |
+| People's Height on the Compass | `bCompassNPCHeightIndicator` | `compass::gather` sets `Near::rise` for living actors' pips too (`tweak-compass-npc-height`); the plugin's own above and below pictures and its `iHeightThreshold` are not read |
 | Quest Marker Height, Your Marker's Height | `bCompassQuestHeightIndicator`, `bPlacedMarkerHeightIndicator` | `compass::gather` sets `Near::rise` (`rise_of`: more than `HEIGHT_STEP`, 256 units, above or below the feet) for quest marks and the new player's-marker mark (`Mark::Player`, the custom map marker in the player's place); `compass::draw` puts a 12 x 3 bar over or under the picture (ours); the tile-drawn HUD shows none |
 | Your Weapon Volume / Others' Weapon Volume | `bScaleWeaponVolume` | `combat::shot_sound` sends the shot's sound as a `sfx::ScaledSound` off 100%: the player's own 2D shot sound and others' heard where they fire; the gain multiplies the one-shot's loudness (`sfx::one_shot_ready`) |
 | Remember Item List Places | `bRememberPipboyScrollPositions` | `tweaks::ItemPlaces` keeps the inventory's selected and first row by category while it is open and puts them back when it opens or its category changes; `ITEM_PLACES_SAVE_HOOK` keeps them with the save |
@@ -688,9 +690,10 @@ tweak asks ("already so").
 
 ## Next
 
-The "to do" rows, the ones Viva New Vegas turns on first. Not yet: importing a player's
-base `nvse_stewie_tweaks.ini` as starting values for NVForever-owned options (the base
-file remains fallback-only for `StewieGetValue` / unbound queries). By maintainer
+The "to do" rows, the ones Viva New Vegas turns on first. A player's base
+`nvse_stewie_tweaks.ini` gives starting values for NVForever-owned options under a mod
+manager's list only (else it remains fallback-only for `StewieGetValue` / unbound
+queries). By maintainer
 decision (2026-11-24, #3535), mod-shipped modular override folders
 (`Data\NVSE\Plugins\Tweaks\INIs\*.ini` and `Data\NVSE\Plugins\Tweaks\GameSettings\*.ini`)
 may override NVForever tweak settings and load-order GMSTs at startup beneath
@@ -701,9 +704,9 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 <!-- generated: the table below lists every tweak of AllTweaks.json (v9.87) by its INI key -->
 | Status | Count |
 |---|---|
-| done | 595 |
+| done | 598 |
 | to do | 0 |
-| unsure, skipped | 23 |
+| unsure, skipped | 20 |
 | n/a | 17 |
 | skipped: fix | 10 |
 
@@ -801,7 +804,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bPickLocksWithoutSkill` | done |  | 1 | Pick Any Lock (the lock plays as before; the difficulty option not built) |
 | `bPickpocketCaughtCausesDetection` | done |  |  | Caught Pickpocketing Means Detected |
 | `bPickpocketFleeingActors` | done |  |  | Pickpocket the Fleeing |
-| `bPickpocketOverhaul` | done |  | 15 | Pickpocket Overhaul: the readme's formula (Agility, Luck, Sneak, the target's Perception and detection of the player, the items' value and weight, worn items) within fPickPocketMinChance and fPickPocketMaxChance, its multipliers as Tweaks tab amounts (our defaults; the readme gives none); Free Items Always and Experience (the menu file's XP formula) built. The success rate already shows under the menu; the two karma options and sSuccessMessage are not built |
+| `bPickpocketOverhaul` | done |  | 15 | Pickpocket Overhaul: the readme's formula (Agility, Luck, Sneak, the target's Perception and detection of the player, the items' value and weight, worn items) within fPickPocketMinChance and fPickPocketMaxChance, its multipliers as Tweaks tab amounts (our defaults; the readme gives none); Free Items Always and Experience (the menu file's XP formula) built. The success rate already shows under the menu; No Karma Loss from Enemies (bPickpocketKarmaFriendlyNPCsOnly) too; bReversePickpocketPenaltyLiveGrenadesOnly and sSuccessMessage are not built |
 | `bPlantingLiveGrenadesRequiresWeaponSkill` | done |  |  | Planting Grenades Needs the Skill (under it the explosive stays a plain item) |
 | `bPowerArmorNeedsNoTraining` | done |  |  | Power Armor Without Training |
 | `bPowerArmorScalesFallDamage` | done |  | 2 | Falls in Power Armor (slider; applies to everyone, the player-only option not built) |
@@ -857,7 +860,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `iPerksPerLevel` | done |  | 1 | Perks per Level (1 to 5) |
 | `bMoreFrequentNPCLightUpdates` | unsure, skipped | yes | 1 | NVForever lights actors its own way; unclear what to change |
 | `bHipFireAnimsWhileScoped` | unsure, skipped |  |  | depends on alternate animations |
-| `bSneakingDoesntForcePowerAttacks` | unsure, skipped |  |  | depends on separate animations |
+| `bSneakingDoesntForcePowerAttacks` | done |  |  | already so: only holding the attack starts a power attack, sneaking or not (`fnv_combat::melee`) |
 | `bStrengthAffectsAllThrowables` | unsure, skipped |  |  | how fThrowingStrengthPenalty shortens a throw is not documented (the GECK wiki export names the setting but has no page for it), and NVForever applies it to no throw yet |
 | `bUseArmorRepairKitsInRepairMenu` | unsure, skipped |  |  | the masters have no armour repair kit, and nothing in the data marks a mod's item as one or says how much it repairs |
 | `bRunAndGunAPInCombatOnly` | unsure, skipped |  |  | what fActionPointsRunAndGunMult does (FalloutNV.esm sets it) is documented nowhere we can read, so there is no rule to limit to combat |
@@ -1041,6 +1044,9 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bCompassFadeLeftSide` | done |  |  | Compass Fades on the Left (down to a fifth at the left end, ours; quest marks stay whole) |
 | `bCompassLocationDistanceBasedAlpha` | done |  |  | Fade Places by Distance |
 | `bCompassNPCDistanceBasedAlpha` | done |  |  | Fade Pips by Distance |
+| `bCompassNPCHeightIndicator` | done |  | 1 | People's Height on the Compass (a bar over or under the pip on the hand-built HUD's compass); in Stewie's Tweaks files later than the v9.87 list above |
+| `bSortRepairServicesMenu` | done |  |  | already so: a repair merchant's list is by name, the more worn of the same name first |
+| `bImprovedAutosave` | done |  | 8 | Autosave every, Autosaves kept, Save before a level-up, No autosave message, Mark the current save (`bHighlightActiveSave`) (Gameplay › Saving) and the Slot Save and Reload Newest Save keys (`crate::save::manager`); the Auto-Save Manager's other triggers are not built |
 | `bCompassQuestHeightIndicator` | done |  |  | Quest Marker Height (a bar over or under it on the hand-built HUD's compass) |
 | `bCriticalHitMessagesIncludeLimbName` | done |  |  | Critical Hit Messages Name the Limb: NVForever now shows a corner message on the player's critical hits with the default Vault Boy corner icon (our words, owner-review 70; `sCriticalStrikeIcon` is documented unused on the GECK wiki, #3433); the tweak adds the limb struck |
 | `bCustomAddToInventoryMessageTimer` | done |  | 1 | Item Added Line Time (slider, seconds) |
@@ -1224,7 +1230,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bChallengeMenuIcons` | unsure, skipped | yes |  | needs another mod (challenge icons) |
 | `bRemoveDownloadsButton` | n/a | yes |  | NVForever has no Downloads button |
 | `bVATSAPDisplayIncludesReloadCost` | n/a |  |  | NVForever's V.A.T.S. takes no more marks than the rounds loaded allow (`fnv_combat::vats::MarkQueue`), so no queued attack reloads and there is no reload cost to show |
-| `bSaveCharacterSelector` | unsure, skipped | yes | 1 | needs the plugin's own menu XML |
+| `bSaveCharacterSelector` | done | yes | 1 | already so: with saves of more than one character the Load Game page has an entry for whose saves it lists (Left and Right, or a press) |
 | `bAmmoLabelUseLongName` | unsure, skipped |  | 1 | needs a UI mod |
 | `bNoteMenuShowSeparateMenu` | unsure, skipped |  | 1 | needs another mod (Book Menu Restored) |
 | `bShowInventorySortButton` | unsure, skipped |  | 11 | needs the plugin's own menu XML |
@@ -1365,7 +1371,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bVATSStopFollowingDeadTargets` | done | yes |  | V.A.T.S. Stops Following the Dead: a kill camera's place and look stop following its target once it is dead, held where they last saw it alive |
 | `bWeaponImpactEffects` | done | yes |  | Weapon Impact Effects: a shot on the weapon in an actor's hand (its hit volume's weapon part) takes the weapon's metal impact, with no blood spray or decal; holstered weapons have no hit volume in NVForever, so they are not struck |
 | `bWeaponVisibleDuringDialogue` | done |  |  | already so by the code: nothing hides the player's weapon or hands while talking (not checked in game) |
-| `bConsoleBackground` | unsure, skipped | yes |  | needs the plugin's own menu XML |
+| `bConsoleBackground` | done | yes |  | already so: the console has its own dark ground |
 | `bCustomScreenshotFormat` | n/a | yes | 1 | NVForever writes its own screenshots |
 | `bDontAllowConsoleTillLoadingIsDone` | n/a | yes |  | the original's start-up order |
 | `bMultithreadedHackingMenu` | n/a | yes |  | performance work on the original |

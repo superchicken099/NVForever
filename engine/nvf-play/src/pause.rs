@@ -174,7 +174,9 @@
 //! `crate::aim_assist`; shown with the controller only) [design: #1953].
 //!
 //! **Quit** asks first [observed: the original's question and its choices]: Main Menu
-//! (nvforever starts again with `--menu`, [`MainMenuRequest`]), Exit Game, Cancel.
+//! (nvforever starts again with `--menu`, [`MainMenuRequest`]), Exit Game, Cancel. A mod
+//! that takes Main Menu out of the original's question takes it out of this one
+//! (`crate::tiles::mods::front_tick`) [observed: No Exit to Main Menu's script].
 //!
 //! **Mods** (issue #976, T11; `crate::tiles::mods`): with a mod's tiles in the start menu
 //! (MCM's include), a Mods entry stands before Quit ([`ModsEntry`]). Its page draws the
@@ -262,6 +264,7 @@ use crate::settings_view::{ControlRow, Folding, Found, RailItem, RowId, Settings
 use fnv_util::words::{tr, tr_str, trf};
 
 mod fos_import;
+pub use fos_import::set_profile_saves;
 use crate::start_menu::{color, highlight_colors, text as sm_text, Faces, Shade, BASE, COLUMN, ITEM, LINE, RIGHT, SUB_RIGHT, SUB_WIDTH};
 use crate::{PlaySet, PlayState};
 use bevy::ecs::system::SystemParam;
@@ -845,6 +848,10 @@ type PendingThumbTask = (usize, PathBuf, bevy::tasks::Task<Option<(u32, u32, Vec
 struct LoadList {
     import: fos_import::Import,
     saves: Vec<(PathBuf, SaveHeader)>,
+    /// The load page's saves of every character; `saves` are those of `who`.
+    every: Vec<(PathBuf, SaveHeader)>,
+    /// The character whose saves the load page lists; `None`: all.
+    who: Option<String>,
     /// The next numbered slot name shown on the save page's "New Save" row.
     next_name: String,
     /// The thumbnail of the save at this index (None: it has none or it did not decode).
@@ -859,11 +866,53 @@ struct LoadList {
 impl LoadList {
     fn open(&mut self, dir: Option<&Path>) {
         self.import = fos_import::Import::default();
+        self.who = None;
         self.refresh(dir);
     }
 
+    /// The characters with saves, the one saved last first.
+    fn characters(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        for (_, h) in &self.every {
+            if !names.contains(&h.player_name.as_str()) {
+                names.push(&h.player_name);
+            }
+        }
+        names
+    }
+
+    /// The load page's character entry: whose saves show, with saves of more than one.
+    fn character_label(&self) -> Option<String> {
+        (self.characters().len() > 1).then(|| self.who.clone().unwrap_or_else(|| "All characters".into()))
+    }
+
+    /// The next (1) or previous (-1) character's saves, "all" among them (the player's
+    /// tweak list's character selector [design: docs/design/tweaks.md]); whether anything changed.
+    fn step_character(&mut self, by: i32) -> bool {
+        let names = self.characters();
+        if names.len() < 2 {
+            return false;
+        }
+        let at = self.who.as_deref().and_then(|w| names.iter().position(|n| *n == w)).map_or(0, |i| i as i32 + 1);
+        let to = (at + by).rem_euclid(names.len() as i32 + 1);
+        self.who = (to > 0).then(|| names[to as usize - 1].to_string());
+        self.take_shown();
+        true
+    }
+
+    /// Put the saves of `who` on the page; a character without any is no filter.
+    fn take_shown(&mut self) {
+        if self.who.as_ref().is_some_and(|w| !self.every.iter().any(|(_, h)| h.player_name == *w)) {
+            self.who = None;
+        }
+        self.saves = self.every.iter().filter(|(_, h)| self.who.as_ref().is_none_or(|w| h.player_name == *w)).cloned().collect();
+        self.thumb = None;
+        self.pending_thumb = None;
+    }
+
     fn refresh(&mut self, dir: Option<&Path>) {
-        self.saves = dir.map(fnv_save::list).unwrap_or_default();
+        self.every = dir.map(fnv_save::list).unwrap_or_default();
+        self.take_shown();
         self.next_name.clear();
         self.thumb = None;
         self.pending_thumb = None;
@@ -1039,6 +1088,19 @@ fn next_save_name<'a>(stems: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 /// Play time as hours and minutes.
+/// A save file's size for its details (", 3.4 MB"), nothing when it cannot be read [design;
+/// ITR's bSaveFileSize shows it too].
+fn size_note(path: &Path) -> String {
+    std::fs::metadata(path).map_or_else(|_| String::new(), |m| format!(", {}", file_size(m.len())))
+}
+
+fn file_size(bytes: u64) -> String {
+    match bytes as f64 / 1_048_576.0 {
+        mb if mb < 0.1 => format!("{} KB", bytes.div_ceil(1024)),
+        mb => format!("{mb:.1} MB"),
+    }
+}
+
 fn play_time(seconds: f64) -> String {
     let m = (seconds.max(0.0) / 60.0) as u64;
     if m < 60 {
@@ -1078,6 +1140,8 @@ enum PauseButton {
     HeadingStep(i32),
     /// A save's row on the load page (its index in [`LoadList`]).
     LoadRow(usize),
+    /// The load page's character entry: the next one's saves.
+    NextCharacter,
     OpenImport,
     BrowseImport,
     ImportRow(usize),
@@ -1750,6 +1814,9 @@ fn menu_faces(world: &mut World, faces: Faces) -> Faces {
 pub struct PauseView {
     code_mods: codemod_settings::Panel,
     main_selected: usize,
+    /// Frames left in which Escape is still the press that closed a mod's page
+    /// ([`after_mod_page`]).
+    mod_page_press: u8,
     confirm: Option<usize>,
     defaults: Option<Vec<f32>>,
     drawn: Option<Drawn>,
@@ -1821,7 +1888,22 @@ pub struct PauseView {
     settled: usize,
 }
 
+/// A mod's page over the first page may close itself by the very press that Escape is made
+/// of (ELMO's log has its own handler for a controller's B, and only that one closes its
+/// page in the original): for the frames after such a page was up, `left`, Escape belongs to
+/// it and does not leave the pause menu too [design]. A few frames, as a controller's
+/// button may reach the scripts and this menu a frame or two apart. Whether they last.
+fn after_mod_page(up: bool, left: &mut u8) -> bool {
+    *left = if up { 4 } else { left.saturating_sub(1) };
+    *left > 0
+}
+
 impl PauseView {
+    /// The quit question is up.
+    pub(crate) fn asks_quit(&self) -> bool {
+        self.confirm.is_some()
+    }
+
     /// [design, #2403] Read-only logical progress for the reports watchdog. Excludes
     /// hover, dragging and render caches; the caller hashes this without sending text.
     pub fn progress(&self) -> impl std::fmt::Debug + '_ {
@@ -1972,6 +2054,8 @@ struct Drawn {
     listening: Option<crate::bindings::Control>,
     main_selected: usize,
     confirm: Option<usize>,
+    /// The quit question's first choice shown (1: a mod took Main Menu out).
+    confirm_first: usize,
     /// Every row's state (`Setting::value`).
     states: Vec<f32>,
     /// Explanations replacing disabled rows' saved values.
@@ -2000,6 +2084,10 @@ struct Drawn {
     /// The load page's thumbnail: the row it is of and whether there is one.
     thumb: Option<(usize, bool)>,
     load_codemod_warnings: Vec<String>,
+    /// Whose saves the load page lists ([`LoadList::character_label`]).
+    load_who: Option<String>,
+    /// The save the game stands at, to be marked in the lists (`SaveConfig::mark_active`).
+    active_save: Option<String>,
     /// The Controls tab's values, in `GAME_CONTROLS`' order, on the device in use.
     controls: Vec<String>,
     /// Why each control's row is greyed now, in `GAME_CONTROLS`' order
@@ -2659,8 +2747,8 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
                         for (i, (face, t)) in lines.into_iter().enumerate() {
                             root.spawn(from_middle(at - 30.0 - lw, top + i as f32 * ITEM, lw, ITEM)).with_children(|r| sm_text(r, face, t, 0.0, crate::start_menu::entry_base(face), color(Shade::Bright)));
                         }
-                        for (i, c) in CONFIRM.iter().enumerate() {
-                            root.spawn((Button, PauseButton::Confirm(i), boxed(from_middle(at, top + i as f32 * ITEM, width, ITEM), i == sel)))
+                        for (i, c) in CONFIRM.iter().enumerate().skip(d.confirm_first) {
+                            root.spawn((Button, PauseButton::Confirm(i), boxed(from_middle(at, top + (i - d.confirm_first) as f32 * ITEM, width, ITEM), i == sel)))
                             .with_children(|t| sm_text(t, &f.title, tr(c), ENTRY_BOX_PAD, crate::start_menu::entry_base(&f.title), color(Shade::Bright)));
                         }
                     } else {
@@ -3734,7 +3822,7 @@ fn load_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
         let lines = [
             format!("{}, level {}", h.player_name, h.level),
             format!("{place}, {}", crate::save::game_date(h)),
-            format!("Played {}", play_time(h.play_seconds)),
+            format!("Played {}{}", play_time(h.play_seconds), size_note(path)),
             format!("{}: saved {} ({})", stem(path), saved_ago(h.saved_unix, now), kind_name(h.kind)),
         ];
         for (i, line) in lines.iter().enumerate() {
@@ -3764,6 +3852,13 @@ fn load_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
             right_entry(root, &f.small, &format!("No  {no}"), side(top + 2.0 * ITEM, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::DeleteAnswer(false), glyphs);
         }
     } }
+    // Whose saves show, at the thumbnail's foot, while no question has the place.
+    if let Some(who) = d.load_who.as_deref().filter(|_| load_ask.is_none() && d.delete_ask.is_none()) {
+        let hint = crate::pad::hint(&[KeyCode::ArrowLeft, KeyCode::ArrowRight], crate::pad::PAUSE_AT);
+        let room = DELETE_WIDTH - 2.0 * ENTRY_BOX_PAD - crate::pad::hint_width(&f.small, &format!("  {hint}"), glyphs);
+        let name = fit_text(|s| f.small.font.width(s), who, room);
+        right_entry(root, &f.small, &format!("{name}  {hint}"), side(top + ITEM, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::NextCharacter, glyphs);
+    }
     // With the scroll bar the rows leave room for it at their right.
     let bar = LOAD_WINDOW.marker(n, first).is_some();
     let width = if bar { LOAD_WIDTH - BAR_W - BAR_GAP } else { LOAD_WIDTH };
@@ -3774,9 +3869,25 @@ fn load_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
             let date = format!("{}  {}", kind_name(h.kind), crate::save::game_date(h));
             let date_left = width - f.small.font.width(&date) - 14.0;
             let name = fit_text(|s| f.entry.font.width(s), &stem(path), date_left - 24.0);
+            active_mark(r, d, path);
             sm_text(r, &f.entry, &name, 10.0, crate::start_menu::entry_base(&f.entry), color(Shade::Bright));
             sm_text(r, &f.small, &date, date_left, crate::start_menu::entry_base(&f.small), color(Shade::Dim));
         });
+    }
+}
+
+/// The save the game being played was last loaded from or saved to, with the switch for its
+/// mark on.
+fn active_save(world: &World) -> Option<String> {
+    world.get_resource::<crate::save::SaveConfig>().filter(|c| c.mark_active)?;
+    world.get_resource::<crate::script::ScriptState>()?.rt.as_ref()?.game.save_files.active.clone()
+}
+
+/// The mark of the save the game stands at: a bright bar at its row's left edge [design:
+/// Stewie's Tweaks `bHighlightActiveSave`, "highlight the active save in the saves list"].
+fn active_mark(row: &mut ChildSpawnerCommands, d: &Drawn, path: &Path) {
+    if d.active_save.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&stem(path))) {
+        row.spawn((Node { position_type: PositionType::Absolute, left: Val::Px(2.0), top: Val::Px(6.0), width: Val::Px(4.0), height: Val::Px(ITEM - 12.0), ..default() }, BackgroundColor(color(Shade::Bright))));
     }
 }
 
@@ -3806,7 +3917,7 @@ fn save_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
             let lines = [
                 format!("{}, level {}", h.player_name, h.level),
                 format!("{place}, {}", crate::save::game_date(h)),
-                format!("Played {}", play_time(h.play_seconds)),
+                format!("Played {}{}", play_time(h.play_seconds), size_note(path)),
                 format!("{}: saved {} ({})", stem(path), saved_ago(h.saved_unix, now), kind_name(h.kind)),
             ];
             for (i, line) in lines.iter().enumerate() {
@@ -3848,6 +3959,7 @@ fn save_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
                 let w = f.small.font.width(next_name);
                 sm_text(r, &f.small, next_name, width - w - 14.0, crate::start_menu::entry_base(&f.small), color(Shade::Dim));
             } else if let Some((path, h)) = list.saves.get(idx - 1) {
+                active_mark(r, d, path);
                 sm_text(r, &f.entry, &stem(path), 10.0, crate::start_menu::entry_base(&f.entry), color(Shade::Bright));
                 let date = format!("{}  {}", kind_name(h.kind), crate::save::game_date(h));
                 let w = f.small.font.width(&date);
@@ -4799,6 +4911,7 @@ fn choose(
             .as_deref()
             .and_then(|s| s.rt.as_ref())
             .is_some_and(|rt| crate::tiles::mods::pause_overlay_active(&rt.game.ui_tree));
+    let mod_page_press = after_mod_page(pause_overlay, &mut view.mod_page_press);
     let help_on = script
         .as_deref()
         .and_then(|s| s.rt.as_ref())
@@ -5585,19 +5698,21 @@ fn choose(
     };
     match &mut *page {
         Page::Main if view.confirm.is_some() => {
-            let sel = view.confirm.unwrap_or(2);
+            // A mod may have taken the first choice, Main Menu, out.
+            let first = usize::from(mods_page.as_deref().is_some_and(|m| m.no_main_menu));
+            let sel = view.confirm.unwrap_or(2).max(first);
             let mut take = None;
             if keys.any_just_pressed([KeyCode::Escape, KeyCode::Backspace]) || tab_back || act("back") {
                 take = Some(2);
             } else if let Some(PauseButton::Confirm(i)) = clicked {
-                take = Some(i);
+                take = Some(i.max(first));
             } else if matches!(clicked, Some(PauseButton::Column(i)) if entries.get(i) == Some(&Entry::Quit)) {
                 // Quit again: as Cancel.
                 take = Some(2);
             } else if keys.any_just_pressed([KeyCode::ArrowUp, KeyCode::KeyW]) || act("up") {
-                view.confirm = Some(step_row(sel, -1, CONFIRM.len()));
+                view.confirm = Some(first + step_row(sel - first, -1, CONFIRM.len() - first));
             } else if keys.any_just_pressed([KeyCode::ArrowDown, KeyCode::KeyS]) || act("down") {
-                view.confirm = Some(step_row(sel, 1, CONFIRM.len()));
+                view.confirm = Some(first + step_row(sel - first, 1, CONFIRM.len() - first));
             } else if keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space]) || act("pick") {
                 take = Some(sel);
             }
@@ -5627,18 +5742,19 @@ fn choose(
             if keys.just_pressed(KeyCode::Escape) || act("back") {
                 info!("pause menu: closing StartMenu overlay");
                 sounds.write(UiSound { menu: UiMenu::Pause, event: UiEvent::Back });
-                commands.queue(|w: &mut World| {
+                let standing = mods_page.as_deref().and_then(|m| m.standing.clone());
+                commands.queue(move |w: &mut World| {
                     if w.contains_resource::<crate::script::ScriptState>() {
                         w.resource_scope(|w, mut script: Mut<crate::script::ScriptState>| {
                             if let Some(rt) = script.rt.as_mut() {
                                 if w.contains_resource::<crate::sim::SimState>() {
                                     w.resource_scope(|_, mut sim: Mut<crate::sim::SimState>| {
                                         crate::script::with_world(rt, &mut sim, |rt| {
-                                            crate::tiles::mods::close_pause_overlay(&mut rt.game);
+                                            crate::tiles::mods::close_pause_overlay(&mut rt.game, standing.as_deref());
                                         });
                                     });
                                 } else {
-                                    crate::tiles::mods::close_pause_overlay(&mut rt.game);
+                                    crate::tiles::mods::close_pause_overlay(&mut rt.game, standing.as_deref());
                                 }
                             }
                         });
@@ -5679,7 +5795,11 @@ fn choose(
             } else if (act("lobby") || act("lobby-settings")) && entries.contains(&Entry::LobbySettings) {
                 take = Some(Entry::LobbySettings);
             } else if keys.just_pressed(KeyCode::Escape) {
-                take = Some(Entry::Continue);
+                if mod_page_press {
+                    info!("pause menu: a mod's page over it closed by this press");
+                } else {
+                    take = Some(Entry::Continue);
+                }
             }
             if let Some(e) = take {
                 view.main_selected = entries.iter().position(|x| *x == e).unwrap_or(0);
@@ -6179,7 +6299,8 @@ fn choose(
                         Ok(()) => info!("pause menu: deleted {}", path.display()),
                         Err(e) => warn!("pause menu: could not delete {}: {e}", path.display()),
                     }
-                    menu.list.open(menu.cfg.dir.as_deref());
+                    menu.list.import = fos_import::Import::default();
+                    menu.list.refresh(menu.cfg.dir.as_deref());
                     *selected = (*selected).min(menu.list.saves.len().saturating_sub(1));
                 }
             } else if no {
@@ -6217,6 +6338,12 @@ fn choose(
                 *page = Page::Main;
                 LOAD_PAGE_PICKED.store(false, std::sync::atomic::Ordering::Relaxed);
                 LOAD_PAGE_BACK.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else if let Some(by) = if keys.just_pressed(KeyCode::ArrowLeft) { Some(-1) } else if keys.just_pressed(KeyCode::ArrowRight) || clicked == Some(PauseButton::NextCharacter) { Some(1) } else { None } {
+                if menu.list.step_character(by) {
+                    *selected = 0;
+                    menu.list.import.status = None;
+                    info!("pause menu: load page: saves of {}: {}", menu.list.who.as_deref().unwrap_or("all characters"), menu.list.saves.len());
+                }
             } else if let Some(PauseButton::LoadRow(i)) = clicked {
                 *selected = i;
                 pick = Some(i);
@@ -6763,6 +6890,8 @@ fn drawn_now(world: &mut World) -> Drawn {
     } else {
         Vec::new()
     };
+    let load_who = if matches!(page, Page::Load { .. }) { list.character_label() } else { None };
+    let active_save = if matches!(page, Page::Load { .. } | Page::Save { .. }) { active_save(world) } else { None };
     let code_mods = (matches!(page, Page::Settings { .. }) && view.scope == codemod_settings::SCOPE)
         .then(|| world.get_resource::<crate::codemods::Launch>())
         .flatten()
@@ -6777,7 +6906,9 @@ fn drawn_now(world: &mut World) -> Drawn {
         rail_hover: view.rail_hover.filter(|_| matches!(page, Page::Settings { .. })),
         listening: world.get_resource::<Listening>().and_then(|l| l.0).map(|l| l.0),
         main_selected: view.main_selected,
-        confirm: view.confirm,
+        // Drawn once mods' handlers have had it (`crate::tiles::mods::front_tick`), a frame on.
+        confirm: view.confirm.filter(|_| world.get_resource::<crate::tiles::mods::ModsPage>().is_none_or(|m| !m.front || m.quit_asked)),
+        confirm_first: usize::from(world.get_resource::<crate::tiles::mods::ModsPage>().is_some_and(|m| m.no_main_menu)),
         states,
         disabled,
         notes,
@@ -6809,6 +6940,8 @@ fn drawn_now(world: &mut World) -> Drawn {
         simple: view.simple(),
         thumb,
         load_codemod_warnings,
+        load_who,
+        active_save,
         controls: world.get_resource::<crate::bindings::Bindings>().map(|b| b.all().map(|(c, _)| b.text_on(c)).collect()).unwrap_or_default(),
         controls_greyed: crate::bindings::GAME_CONTROLS.iter().map(|(c, _, _)| crate::stance::binding_greyed(world, *c)).collect(),
         controls_warn: world.get_resource::<crate::bindings::Bindings>().map(|b| crate::bindings::GAME_CONTROLS.iter().map(|(c, _, _)| crate::bindings::overlap_note(b, *c)).collect()).unwrap_or_default(),
@@ -8844,6 +8977,34 @@ mod tests {
     }
 
     #[test]
+    fn the_load_page_steps_through_the_characters() {
+        let mut list = LoadList::default();
+        let save = |name: &str, who: &str| {
+            let mut h = SaveHeader::new(SaveKind::Manual);
+            h.player_name = who.into();
+            (PathBuf::from(format!("{name}.nvfsave")), h)
+        };
+        list.every = vec![save("3", "B"), save("2", "A")];
+        list.take_shown();
+        assert_eq!(list.character_label().as_deref(), Some("All characters"));
+        let shown = |l: &LoadList| l.saves.iter().map(|(p, _)| stem(p)).collect::<Vec<_>>();
+        list.every.push(save("1", "B"));
+        let mut seen = Vec::new();
+        for by in [1, 1, 1, -1] {
+            assert!(list.step_character(by));
+            seen.push((list.who.clone(), shown(&list)));
+        }
+        let (a, b) = ((Some("A".to_string()), vec!["2".to_string()]), (Some("B".to_string()), vec!["3".to_string(), "1".to_string()]));
+        assert_eq!(seen, [b, a.clone(), (None, vec!["3".into(), "2".into(), "1".into()]), a]);
+        // The last save of the one chosen is deleted: all show again.
+        list.every.remove(1);
+        list.take_shown();
+        assert_eq!((list.who.clone(), shown(&list).len()), (None, 2));
+        assert!(list.character_label().is_none() && !list.step_character(1), "one character");
+        assert_eq!((file_size(900), file_size(3_476_114)), ("1 KB".into(), "3.3 MB".into()));
+    }
+
+    #[test]
     fn load_menu_surfaces_missing_and_older_code_mods_before_loading() {
         use crate::codemods::tests::{fixture, open_dev};
 
@@ -9725,6 +9886,15 @@ mod tests {
         assert!(buttons.contains(&PauseButton::OverwriteAnswer(false)));
         let details: Vec<String> = app.world_mut().query_filtered::<&Text, With<DetailLine>>().iter(app.world()).map(|t| t.0.clone()).collect();
         assert!(details.contains(&"Overwrite this save?".to_string()), "{details:?}");
+    }
+
+    #[test]
+    fn a_press_that_closed_a_mods_page_does_not_leave_the_pause_menu() {
+        let mut left = 0;
+        assert!(!after_mod_page(false, &mut left), "no page of a mod's was up");
+        assert!(after_mod_page(true, &mut left));
+        // Closed by the mod's own handler: this frame's press and the next frames' are its.
+        assert_eq!([false; 5].map(|up| after_mod_page(up, &mut left)), [true, true, true, false, false]);
     }
 
     #[test]

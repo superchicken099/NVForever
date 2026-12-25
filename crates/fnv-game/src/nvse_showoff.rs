@@ -16,6 +16,9 @@ pub const ON_EXPLOSION_HIT: &str = "showoff:onexplosionhit";
 pub const ON_EXPLOSION_HIT_ANY_REF: &str = "showoff:onexplosionhitanyref";
 pub const ON_PRE_PROJECTILE_EXPLODE: &str = "showoff:onpreprojectileexplode";
 pub const ON_PROJECTILE_IMPACT: &str = "showoff:onprojectileimpact";
+pub const ON_PROJECTILE_CREATE: &str = "showoff:onprojectilecreate";
+pub const ON_PROJECTILE_DESTROY: &str = "showoff:onprojectiledestroy";
+pub const ON_READ_BOOK: &str = "showoff:onreadbook";
 pub const ON_PRE_SCRIPTED_ACTIVATE: &str = "showoff:onprescriptedactivate";
 pub const ON_PRE_ACTIVATE_INVENTORY_ITEM: &str = "showoff:onpreactivateinventoryitem";
 pub const ON_PRE_ACTIVATE_INVENTORY_ITEM_ALT: &str = "showoff:onpreactivateinventoryitemalt";
@@ -236,6 +239,39 @@ impl Game<'_> {
             vec![XVal::Ref(owner.0), XVal::Ref(weapon.0), XVal::Ref(what.0)],
             Some(projectile),
         );
+    }
+
+    /// ShowOff:OnProjectileCreate, when a shot is fired or a script places a projectile:
+    /// calling reference the projectile, arguments `(owner, weapon)` [observed: Ammo Script
+    /// Fixes' handler and its filters `1::` the shooter, `2::` the weapon; documented: that
+    /// it exists, ShowOff 1.46's changelog]. A handler can give the shot another weapon
+    /// (SetProjectileRefWeapon), which its hit then counts as.
+    pub(crate) fn showoff_projectile_create(&mut self, projectile: FormId, owner: FormId, weapon: FormId) {
+        if self.handled(ON_PROJECTILE_CREATE) {
+            self.dispatch_event("ShowOff:OnProjectileCreate", vec![XVal::Ref(owner.0), XVal::Ref(weapon.0)], Some(projectile));
+        }
+    }
+
+    /// ShowOff:OnProjectileDestroy, before a projectile's reference goes: calling reference
+    /// the projectile, arguments `(owner, weapon)` [observed: the handlers of Ammo Script
+    /// Fixes and Critical and Effects; documented: that it exists, ShowOff 1.46's
+    /// changelog]. Nothing for a reference that is no live projectile.
+    pub(crate) fn showoff_projectile_destroy(&mut self, projectile: FormId) {
+        if !self.handled(ON_PROJECTILE_DESTROY) {
+            return;
+        }
+        if let Some((owner, weapon)) = self.gaps.projs.shots.get(&projectile).map(|s| (s.source, s.weapon)) {
+            self.dispatch_event("ShowOff:OnProjectileDestroy", vec![XVal::Ref(owner.0), XVal::Ref(weapon.0)], Some(projectile));
+        }
+    }
+
+    /// ShowOff:OnReadBook, when a skill book was read: calling reference the reader, the
+    /// argument the book [observed: Perk Scout's handler; documented: that it exists, ShowOff
+    /// 1.65's changelog; hypothesis: books that teach nothing do not run it].
+    pub(crate) fn showoff_read_book(&mut self, reader: FormId, book: FormId) {
+        if self.handled(ON_READ_BOOK) {
+            self.dispatch_event("ShowOff:OnReadBook", vec![XVal::Ref(book.0)], Some(reader));
+        }
     }
 
     /// Convenience wrapper for [`Game::explosion_hit_with_context`] when no live

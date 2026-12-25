@@ -167,6 +167,13 @@ pub struct TweakSettings {
     /// `bChargedAttacksCostAP`/`iChargedAttackAPCost`: Action Points a power attack
     /// costs; 0 changes nothing.
     pub power_attack_ap: f32,
+    /// Its options, from the INI only: points more per pound of the weapon
+    /// (`fChargedAttackWeaponWeightAPMult`), the most a power attack costs
+    /// (`iChargedAttackAPCostMax`; 0 no most), and a plain blow instead without the points
+    /// (`bPreventIfNotEnoughAP`).
+    pub power_attack_ap_per_pound: f32,
+    pub power_attack_ap_most: f32,
+    pub power_attack_needs_ap: bool,
     /// `bDistanceBasedQuestMarkerVisibilty`: quest targets farther than this are left off
     /// the compass; 0 changes nothing.
     pub quest_marker_reach: f32,
@@ -546,6 +553,9 @@ pub struct TweakSettings {
     pub run_overencumbered: bool,
     pub over_run_ap: f32,
     pub over_jump_ap: f32,
+    /// `bWeightBasedAPPenalty`, from the INI only: running over the limit costs by how far
+    /// over it (twice the limit, twice the points).
+    pub over_run_by_weight: bool,
     /// `bScopeHoldBreath`: Shift (or Activate when `breath_activate` is on) through a scope
     /// steadies it to `breath_sway` of its sway, paying `breath_ap` Action Points a second.
     pub hold_breath: bool,
@@ -672,6 +682,8 @@ pub struct TweakSettings {
     pub compass_quest_height: bool,
     /// `bPlacedMarkerHeightIndicator`: the same for the player's custom map marker.
     pub compass_marker_height: bool,
+    /// `bCompassNPCHeightIndicator`: the same for a living actor's pip.
+    pub compass_npc_height: bool,
     /// `bRememberWeaponAmmos` [documented: lStewieAl's Tweaks 10.05
     /// (`https://www.nexusmods.com/newvegas/mods/66347`) `nvse_stewie_tweaks.ini`
     /// `[Tweaks]`: `; remember ammo type and count for all player weapons` /
@@ -880,6 +892,9 @@ impl Default for TweakSettings {
             repeat_jumping: false,
             hold_to_sneak: false,
             power_attack_ap: 0.0,
+            power_attack_ap_per_pound: 0.0,
+            power_attack_ap_most: 0.0,
+            power_attack_needs_ap: false,
             quest_marker_reach: 0.0,
             scope_zoom_time: 1.0,
             drop_key: false,
@@ -1057,6 +1072,7 @@ impl Default for TweakSettings {
             run_overencumbered: false,
             over_run_ap: 4.0,
             over_jump_ap: 10.0,
+            over_run_by_weight: false,
             hold_breath: false,
             breath_activate: false,
             breath_sights: false,
@@ -1113,6 +1129,7 @@ impl Default for TweakSettings {
             npc_weapon_volume: 100.0,
             compass_quest_height: false,
             compass_marker_height: false,
+            compass_npc_height: false,
             keep_chosen_ammo: false,
         }
     }
@@ -2043,6 +2060,7 @@ impl Plugin for TweaksPlugin {
         amount!(app, "pp-weight", "Pickpocket Overhaul: Item Weight", "Tenths of a percent off per pound the items weigh. (fItemWeightMult)", 100.0, f32, game.pp_weight);
         amount!(app, "pp-worn", "Pickpocket Overhaul: Worn Items", "A worn item's chance times this many tenths. (fWornItemChanceMult)", 50.0, f32, game.pp_worn);
         switch!(app, "pp-free-items", "Pickpocket Overhaul: Free Items Always", "Items worth nothing, such as keys, are always taken unseen. (bIgnoreFreeItems)", game.pp_free_items);
+        switch!(app, "pp-friendly-karma", "Pickpocket Overhaul: No Karma Loss from Enemies", "Picking the pocket of someone hostile to you costs no karma. (bPickpocketKarmaFriendlyNPCsOnly)", game.pp_friendly_karma);
         switch!(app, "pp-reward-xp", "Pickpocket Overhaul: Experience", "A pocket picked gives experience: the items' weight and value by their figures above, plus the target's Perception. (bRewardXP)", game.pp_reward_xp);
         switch!(app, "hold-activate", "Hold to Activate", "Some things need the Activate key held half a second instead of pressed (chosen below). (Stewie's Tweaks bHoldToActivate)", game.hold_activate);
         switch!(app, "hold-containers", "Hold to Activate: Containers and Bodies", "Searching containers and bodies needs the hold. (bContainers)", game.hold_containers);
@@ -2368,6 +2386,7 @@ impl Plugin for TweaksPlugin {
         switch!(app, "recent-markers-red", "New Places Red on the Map", "Places you found since starting NVForever are drawn red on the world map. (Stewie's Tweaks bColorRecentlyAddedMapMarkers)", game.recent_markers_red);
         switch!(app, "compass-quest-height", "Quest Marker Height", "A quest marker on the compass more than a storey above or below you has a short bar over or under it. (Stewie's Tweaks bCompassQuestHeightIndicator)", compass_quest_height);
         switch!(app, "compass-marker-height", "Your Marker's Height", "Your own map marker on the compass, more than a storey above or below you, has a short bar over or under it. (Stewie's Tweaks bPlacedMarkerHeightIndicator)", compass_marker_height);
+        switch!(app, "compass-npc-height", "People's Height on the Compass", "A person or creature on the compass, more than a storey above or below you, has a short bar over or under its pip. (Stewie's Tweaks bCompassNPCHeightIndicator)", compass_npc_height);
         switch!(app, "hud-marker-name", "Place Name on the HUD", "The name of the map marker the player faces is shown over the compass. (Stewie's Tweaks bHUDMarkerNameIndicator)", hud_marker_name);
         switch!(app, "hud-region-names", "Region Name on the HUD", "Outdoors, the name of the region you stand in (its map name, as the Pip-Boy's map gives it) is shown over the compass. (Stewie's Tweaks bHUDShowRegionNames)", hud_region_names);
         switch!(app, "move-during-pipboy-raise", "Move While the Pip-Boy Comes Up", "You can keep walking and looking about while the Pip-Boy rises to your eyes; the world stops once it is up. (Stewie's Tweaks bMoveDuringOpenPipboyAnim)", move_during_pipboy_raise);
@@ -3007,7 +3026,8 @@ fn ap_costs(
     // without the points the player walks as without the tweak [design: docs/design/tweaks.md].
     let over = tweaks.run_overencumbered && crate::player::OVERENCUMBERED.load(std::sync::atomic::Ordering::Relaxed);
     let over_jump = if over { tweaks.over_jump_ap } else { 0.0 };
-    let run = tweaks.run_ap_per_second + if over { tweaks.over_run_ap } else { 0.0 };
+    let over_rate = if tweaks.over_run_by_weight { tweaks.over_run_ap * crate::player::carried_share().max(1.0) } else { tweaks.over_run_ap };
+    let run = tweaks.run_ap_per_second + if over { over_rate } else { 0.0 };
     let sneak_run_base = tweaks.sneak_run_ap_base;
     let asked = intent.jump;
     let fresh_jump = asked && !*jumped;
@@ -3362,7 +3382,9 @@ pub fn apply_modular_overrides_to_settings(overrides: &fnv_game::stewie_inis::St
     bool_tweak!("bTerminalGreyReadNotes", grey_read_notes);
     bool_tweak!("bCompassQuestHeightIndicator", compass_quest_height);
     bool_tweak!("bPlacedMarkerHeightIndicator", compass_marker_height);
+    bool_tweak!("bCompassNPCHeightIndicator", compass_npc_height);
     bool_tweak!("bRememberWeaponAmmos", keep_chosen_ammo);
+    applied += apply_option_values(overrides, settings);
 
     if let Some(style) = overrides.get_i32("Tweaks", "iDateFormat").filter(|&s| s >= 0) {
         let max = crate::wait::model::DATE_STYLES.len() - 1;
@@ -3373,15 +3395,163 @@ pub fn apply_modular_overrides_to_settings(overrides: &fnv_game::stewie_inis::St
     applied
 }
 
-/// Startup system: load `Data\NVSE\Plugins\Tweaks\INIs\*.ini` into `TweakSettings` before
+/// The engine side of `fnv_game::stewie_inis`'s option values: a tweak's switch under
+/// `[Tweaks]` with the options of its own section, in the units and ranges of the tweak's
+/// public menu catalogue (`MenuConfig/AllTweaks.json`) [documented]. A switch that is off
+/// sets the amount that changes nothing; an option left out keeps ours.
+fn apply_option_values(ini: &fnv_game::stewie_inis::StewieIniMap, t: &mut TweakSettings) -> usize {
+    let mut applied = 0usize;
+    macro_rules! option {
+        ($switch:literal, $section:literal, $key:literal, $field:ident, $scale:expr, $max:expr) => {
+            if ini.get_bool("Tweaks", $switch) == Some(true) {
+                if let Some(v) = ini.get_f64($section, $key) {
+                    t.$field = (v as f32 * $scale).clamp(0.0, $max);
+                    applied += 1;
+                }
+            }
+        };
+    }
+    // An amount that is the whole tweak: `$none` (nothing changed) with the switch off.
+    macro_rules! amount {
+        ($switch:literal, $section:literal, $key:literal, $field:ident, $scale:expr, $max:expr, $none:expr) => {
+            if ini.get_bool("Tweaks", $switch) == Some(false) {
+                t.$field = $none;
+                applied += 1;
+            }
+            option!($switch, $section, $key, $field, $scale, $max);
+        };
+    }
+
+    amount!("bScaleMusicVolumeDuringDialogue", "Music Volume", "fDialogueMusicVolumeMult", dialogue_music_volume, 1.0, 1.0, 1.0);
+    amount!("bScaleRadioSongVolumeDuringDialogue", "Radio Volume", "fDialogueSongVolumeMult", dialogue_radio_volume, 1.0, 1.0, 1.0);
+    amount!("bPowerArmorScalesFallDamage", "Power Armor", "fFallDamageMult", power_armor_fall_damage, 1.0, 10.0, 1.0);
+    amount!("bMinBloodSplatterHealthDamage", "Blood Splatters", "fMinHealthDamage", min_splatter_damage, 1.0, 500.0, 0.0);
+    amount!("bNoFreeBarterItems", "Barter Items", "fFreeItemCost", free_item_price, 1.0, 1000.0, 0.0);
+    amount!("bColoredHUDBars", "Colored HUD Bars", "fRedHealthThreshold", red_hp_below, 1.0, 1.0, 0.0);
+    amount!("bColoredHUDBars", "Colored HUD Bars", "fRedActionPointsThreshold", red_ap_below, 1.0, 1.0, 0.0);
+    amount!("bColorWeaponCndLabel", "Weapon Condition Label", "fColorThreshold", weapon_cnd_red_below, 0.01, 1.0, 0.0);
+    amount!("bColorWeaponCndLabel", "Weapon Condition Label", "fFlashThreshold", weapon_cnd_flash_below, 0.01, 1.0, 0.0);
+    amount!("bClearNearbyPlayerMarker", "Clear Nearby Player Marker", "fDistance", clear_marker_within, 1.0, 10_000.0, 0.0);
+    option!("bArmorConditionLabel", "HUD Armor Condition", "fColorThreshold", armor_red_below, 0.01, 1.0);
+    option!("bArmorConditionLabel", "HUD Armor Condition", "fFlashThreshold", armor_flash_below, 0.01, 1.0);
+    option!("bArmorConditionLabel", "HUD Armor Condition", "fVisibilityThreshold", armor_visible_below, 0.01, 1.0);
+    option!("bHeatbeatSoundsFade", "Heartbeat Sounds Fade", "fDuration", heartbeat_fade_seconds, 1.0, 3600.0);
+    option!("bImprovedWeather", "Improved Weather", "fFastTravelWeatherChangeDistanceThreshold", weather_trip_distance, 1.0, 1e7);
+    option!("bRepairAllConfirmation", "Repair All Confirmation", "iPriceThreshold", repair_all_threshold, 1.0, 1e6);
+
+    match ini.get_bool("Tweaks", "bRecentlyDeadNPCIndicator") {
+        // 0 is "unlimited" there.
+        Some(true) => {
+            let ms = ini.get_f64("Recently Dead NPC Indicator", "iDeadActorMaxTimerMS").unwrap_or(0.0) as f32;
+            t.recent_dead_secs = if ms > 0.0 { ms / 1000.0 } else { f32::INFINITY };
+            applied += 1;
+        }
+        Some(false) => {
+            t.recent_dead_secs = 0.0;
+            applied += 1;
+        }
+        None => {}
+    }
+    match ini.get_bool("Tweaks", "bCompanionPipColorChange") {
+        Some(true) => {
+            if let Some(rgb) = ini.get("Companion HUD Color", "uRGB").and_then(parse_rgb) {
+                t.companion_pip = nearest_companion_colour(rgb);
+                applied += 1;
+            }
+        }
+        Some(false) => {
+            t.companion_pip = 0;
+            applied += 1;
+        }
+        None => {}
+    }
+    match ini.get_bool("Tweaks", "bChargedAttacksCostAP") {
+        Some(true) => {
+            let of = |key: &str, most: f64| ini.get_f64("Charged Attacks", key).map(|v| v.clamp(0.0, most) as f32);
+            t.power_attack_ap = of("iChargedAttackAPCost", 1000.0).unwrap_or(t.power_attack_ap);
+            t.power_attack_ap_per_pound = of("fChargedAttackWeaponWeightAPMult", 1000.0).unwrap_or(0.0);
+            t.power_attack_ap_most = of("iChargedAttackAPCostMax", 1000.0).unwrap_or(0.0);
+            t.power_attack_needs_ap = ini.get_bool("Charged Attacks", "bPreventIfNotEnoughAP").unwrap_or(false);
+            applied += 1;
+        }
+        Some(false) => {
+            (t.power_attack_ap, t.power_attack_ap_per_pound, t.power_attack_ap_most, t.power_attack_needs_ap) = (0.0, 0.0, 0.0, false);
+            applied += 1;
+        }
+        None => {}
+    }
+    if ini.get_bool("Tweaks", "bOverencumberedTweak") == Some(true) {
+        // Points every interval there, a second here.
+        let cost = ini.get_f64("Over Encumbered", "iAPDrainCost");
+        let every = ini.get_f64("Over Encumbered", "iAPDrainIntervalMS").filter(|ms| *ms > 0.0);
+        if let (Some(cost), Some(every)) = (cost, every) {
+            t.over_run_ap = (cost * 1000.0 / every).clamp(0.0, 1e4) as f32;
+            applied += 1;
+        }
+        if let Some(jump) = ini.get_f64("Over Encumbered", "iJumpAPCost") {
+            t.over_jump_ap = jump.clamp(0.0, 1000.0) as f32;
+            applied += 1;
+        }
+        if let Some(on) = ini.get_bool("Over Encumbered", "bWeightBasedAPPenalty") {
+            t.over_run_by_weight = on;
+            applied += 1;
+        }
+    }
+    applied
+}
+
+/// An INI colour, `0xRRGGBB` or plain hexadecimal, as parts of 1.
+fn parse_rgb(text: &str) -> Option<[f32; 3]> {
+    let hex = text.trim().trim_matches('"');
+    let hex = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X")).unwrap_or(hex);
+    let v = u32::from_str_radix(hex, 16).ok()?;
+    Some([(v >> 16) & 255, (v >> 8) & 255, v & 255].map(|c| c as f32 / 255.0))
+}
+
+/// The place in [`COMPANION_COLOURS`] of the colour nearest to `rgb` (never "Off").
+fn nearest_companion_colour(rgb: [f32; 3]) -> usize {
+    let far = |c: &[f32; 3]| c.iter().zip(rgb).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
+    (1..COMPANION_COLOURS.len()).min_by(|&a, &b| far(&COMPANION_COLOURS[a].1).total_cmp(&far(&COMPANION_COLOURS[b].1))).unwrap_or(0)
+}
+
+impl TweakSettings {
+    /// The Action Points a power attack with a weapon of `pounds` costs; 0 nothing.
+    pub fn power_attack_cost(&self, pounds: f32) -> f32 {
+        let cost = self.power_attack_ap + self.power_attack_ap_per_pound * pounds.max(0.0);
+        if self.power_attack_ap_most > 0.0 { cost.min(self.power_attack_ap_most) } else { cost }
+    }
+}
+
+/// `jip_nvse.ini`'s `[GamePatches]` that are settings here: `bSneakBoundingBoxFix`,
+/// `bQttSelectShortKeys` and `bNPCWeaponMods` (docs/spec-notes/sneak-bounding-box.md,
+/// quantity-select-short-keys.md, npc-weapon-mods.md).
+fn jip_patches(ini: &fnv_game::stewie_inis::StewieIniMap) -> [bool; 3] {
+    ["bSneakBoundingBoxFix", "bQttSelectShortKeys", "bNPCWeaponMods"].map(|k| ini.get_bool("GamePatches", k) == Some(true))
+}
+
+/// Startup system: load `Data\NVSE\Plugins\Tweaks\INIs\*.ini`, over the player's
+/// `nvse_stewie_tweaks.ini` in a session that plays a mod manager's list
+/// (`fnv_game::stewie_inis::use_base_ini`), into `TweakSettings` before
 /// `crate::settings::apply_stored` applies explicit `NVForever.ini` choices.
-fn apply_modular_stewie_inis(mut tweaks: ResMut<TweakSettings>) {
-    let (files, overrides) = fnv_game::stewie_inis::load_modular_inis_from_data();
-    if files == 0 {
+fn apply_modular_stewie_inis(mut tweaks: ResMut<TweakSettings>, saves: Option<ResMut<crate::save::SaveConfig>>, sneak_box: Option<ResMut<crate::player::SneakBoundingBox>>, short_keys: Option<ResMut<crate::menu::QuantitySelectShortKeys>>) {
+    if let Some(jip) = fnv_game::stewie_inis::load_jip_values() {
+        let on = jip_patches(&jip);
+        info!("tweaks: from jip_nvse.ini: crouch height collision {}, quantity short keys {}, NPC weapon mods {}", on[0], on[1], on[2]);
+        if let Some(mut s) = sneak_box {
+            s.0 = on[0];
+        }
+        if let Some(mut s) = short_keys {
+            s.0 = on[1];
+        }
+        tweaks.game.npc_weapon_mods = on[2];
+    }
+    let start = fnv_game::stewie_inis::load_start_values();
+    if !start.base && start.files == 0 {
         return;
     }
-    let applied = apply_modular_overrides_to_settings(&overrides, &mut tweaks);
-    info!("tweaks: applied {applied} override(s) from {files} modular Stewie INI file(s)");
+    let applied = apply_modular_overrides_to_settings(&start.map, &mut tweaks) + saves.map_or(0, |mut s| crate::save::manager::apply_stewie(&start.map, &mut s));
+    let base = if start.base { "nvse_stewie_tweaks.ini and " } else { "" };
+    info!("tweaks: applied {applied} override(s) from {base}{} modular Stewie INI file(s)", start.files);
 }
 
 /// Hand the game's part to the running game when it differs, and log the change.
@@ -3840,6 +4010,58 @@ mod tests {
         assert_eq!(app.world().resource::<TweakSettings>().game.crafted_item_health_pct, 50.0, "UI slider updates condition pct");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The option values of a Stewie INI in the engine's own units, off switches, and the
+    /// modular files over the base one.
+    #[test]
+    fn a_base_stewie_ini_gives_amounts_beneath_the_modular_files() {
+        let jip = fnv_game::stewie_inis::start_values(Some("[GamePatches]\nbQttSelectShortKeys=1\nbNPCWeaponMods=0\n"), &[]).map;
+        assert_eq!(jip_patches(&jip), [false, true, false]);
+        let base = "[Tweaks]\n\
+            bNoKarmaMessages = 1\nbSlowBreathRegen = 1\nbLessFrequentPlayerPainSounds = 1\nbSemiAutoQueue = 1\n\
+            bRecentlyDeadNPCIndicator = 1\nbCompanionPipColorChange = 1\nbChargedAttacksCostAP = 1\n\
+            bOverencumberedTweak = 1\nbColorWeaponCndLabel = 1\nbPowerArmorScalesFallDamage = 1\nbNoFreeBarterItems = 0\n\
+            bPickpocketOverhaul = 1\nbLocationalMeleeDamage = 1\n\
+            [Water Breath]\nfBreathRegainRate = 0.200000\n\
+            [Combat Sounds]\niMinPlayerPainSoundIntervalMS = 10000\n\
+            [Firing Queue]\nfQueuePreAttackTextKey = 2.0\n\
+            [Recently Dead NPC Indicator]\niDeadActorMaxTimerMS = 0\n\
+            [Companion HUD Color]\nuRGB = 0xfafaff\n\
+            [Charged Attacks]\niChargedAttackAPCost = 5\nfChargedAttackWeaponWeightAPMult = 2.0\niChargedAttackAPCostMax = 30\nbPreventIfNotEnoughAP = 1\n\
+            [Over Encumbered]\niAPDrainCost = 1\niAPDrainIntervalMS = 100.0\niJumpAPCost = 5\nbWeightBasedAPPenalty = 1\n\
+            [Weapon Condition Label]\nfFlashThreshold = 25.0\nfColorThreshold = 10.0\n\
+            [Power Armor]\nfFallDamageMult = 0.0\n\
+            [Pickpocket Overhaul]\nfPlayerSneakMult = 0.9\nfItemValueMult = 0.015\nbIgnoreFreeItems = 1\nbPickpocketKarmaFriendlyNPCsOnly = 1\n";
+        let modular = [("a.ini".to_string(), "[Tweaks]\nbNoKarmaMessages = 0\n[Combat Sounds]\niMinPlayerPainSoundIntervalMS = 3000\n".to_string())];
+
+        // Without the base INI only the modular file counts, whose option has no switch.
+        let start = fnv_game::stewie_inis::start_values(None, &modular);
+        assert_eq!((start.base, start.files), (false, 1));
+        let mut t = TweakSettings { no_karma_messages: true, ..TweakSettings::default() };
+        apply_modular_overrides_to_settings(&start.map, &mut t);
+        assert_eq!(t, TweakSettings::default());
+
+        let start = fnv_game::stewie_inis::start_values(Some(base), &modular);
+        assert_eq!((start.base, start.files), (true, 1));
+        let mut t = TweakSettings { free_item_price: 3.0, ..TweakSettings::default() };
+        apply_modular_overrides_to_settings(&start.map, &mut t);
+        assert!(!t.no_karma_messages, "the modular file wins");
+        assert_eq!(t.game.player_pain_gap, 3.0, "the modular file wins, in seconds");
+        assert!((t.game.breath_regain - 2.0).abs() < 1e-5, "a fifth of a 10 s breath each second");
+        assert_eq!(t.game.semi_auto_queue, 0.5, "the engine's longest queue");
+        assert_eq!(t.recent_dead_secs, f32::INFINITY, "0 is unlimited there");
+        assert_eq!(COMPANION_COLOURS[t.companion_pip].0, "White");
+        assert_eq!((t.power_attack_cost(3.0), t.power_attack_cost(40.0), t.power_attack_needs_ap), (11.0, 30.0, true));
+        assert_eq!((t.over_run_ap, t.over_jump_ap, t.over_run_by_weight), (10.0, 5.0, true));
+        assert!((t.weapon_cnd_red_below - 0.1).abs() < 1e-6 && (t.weapon_cnd_flash_below - 0.25).abs() < 1e-6, "percent there, parts here");
+        assert_eq!((t.power_armor_fall_damage, t.free_item_price), (0.0, 0.0));
+        assert_eq!((t.game.pp_sneak, t.game.pp_value, t.game.pp_free_items, t.game.pp_luck), (9.0, 1.5, true, TweakSettings::default().game.pp_luck));
+        assert!(t.game.npc_melee_part_damage && t.game.pp_friendly_karma);
+        // A power attack costs nothing by default, whatever the weapon weighs.
+        assert_eq!(TweakSettings::default().power_attack_cost(40.0), 0.0);
+        assert_eq!(parse_rgb("0xFF8000"), Some([1.0, 128.0 / 255.0, 0.0]));
+        assert_eq!(parse_rgb("none"), None);
     }
 
     #[test]

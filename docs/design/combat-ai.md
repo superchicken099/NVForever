@@ -2318,6 +2318,13 @@ Combat is not a parity target; the rules are **[design]** unless tagged. Rules:
   style with Ignore Damaging Self fires through its own blast (§17.6), so it keeps its
   weapon. Log: `rearm: puts away <weapon> for its fists: its target <n> units away is
   inside its blast` [design].
+- **Not under fire** (owner request 2026-12-24): with `Data\Config\CombatAITweaksNVSE.ini`
+  in the mod list, an actor hit within its `fUnderFireCooldown` seconds looks for no
+  weapon (`Game::under_fire`) [documented: Combat AI Tweaks NVSE's file and its MCM page:
+  a fighter under fire does not go looting]. Without the file nothing changes. Its other
+  options tune the original's own planner, which NVForever does not have; what they mend
+  there (a thrower too close to its own blast, §20, and above) is covered by this design.
+  A script's `ReloadPluginConfig` reads the file again.
 - **The fetch.** It runs there (the ammunition first when it is nearer), and holds its
   fire meanwhile (as a fleeing actor, `npc_combat`). At each item it stops and plays the
   pick-up idle, `LoosePickUpGroundObject` (`PickUpGroundObject_0.3.kf`), a child of

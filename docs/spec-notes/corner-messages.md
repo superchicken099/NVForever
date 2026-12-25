@@ -176,6 +176,9 @@ within a pixel in every one of these (§7).
   NVForever's (the owner's example). That the original shows it for script-given notes
   too is a hypothesis (observer-checks.md item 67). No sound: none in the masters is
   named for it [observed: SOUN editor IDs, only the holotape player's].
+- **Drawn by a mod.** Every line is told to `ITR:OnCornerMessage`'s handlers (ext-itr.md §6). While
+  a script has the original's `HUDMainMenu\Messages` tile out of view, NVForever's own are not
+  drawn (`reticle::hud_messages_moved_away`).
 - **Icons.** A message's icon is its Menu Icon's file, from the atlas if the index has
   its file name, else the file itself, stretched to 160 by 160. Without an icon, or if
   the file cannot be read, the default icon (`glow_message_vaultboy_neutral.dds`,

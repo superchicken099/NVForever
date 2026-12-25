@@ -335,6 +335,25 @@ fn on_button_down_and_up_single_bitmask_plain_priority_disabled_and_remove() {
     assert_eq!(glob(&g, BTN_MASK_COUNT), 2.0, "removed OnButtonDown:12288 must not fire");
 }
 
+/// What scripts switched off stays off over a load of the same session, and the player's own
+/// press still answers the scripts' questions.
+#[test]
+fn inputs_switched_off_stay_off_over_a_load() {
+    let f = fixture();
+    let mut g = new_game(&f);
+    run(&mut g, "DisableButton 512\nDisableTrigger 1\nSetStickDisabled 0 1\nDisableControl 16\nDisableKey 46");
+    let session = g.take_session();
+    let mut g = new_game(&f);
+    g.put_session(session);
+    let pad = &g.jip2.told.pad;
+    assert_eq!((pad.disabled_buttons, pad.disabled_triggers, pad.disabled_sticks), (512, [false, true], [true, false]));
+    assert!(g.input.key_disabled(46) && g.input.disabled_controls.contains(&16));
+    g.jip2.told.pad.buttons = 512;
+    run(&mut g, "set BtnCount to IsButtonPressed 512\nEnableButton 512");
+    assert_eq!(glob(&g, BTN_COUNT), 1.0);
+    assert_eq!(g.jip2.told.pad.disabled_buttons, 0);
+}
+
 #[test]
 fn stewie_plugin_version_stays_at_970_gate() {
     let f = fixture();

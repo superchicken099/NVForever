@@ -138,6 +138,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             g.snapshot_weapon_crit_damage(f, id);
             g.snapshot_model_path(f, id);
             g.clones.insert(id, f);
+            g.field_overrides.touch(id);
             // A clone of an item goes into containers (MCM's list of mods, `World`).
             g.world.add_clone_item(id, f);
             g.snapshot_armor_overrides(f, id);

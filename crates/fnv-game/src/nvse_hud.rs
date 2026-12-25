@@ -51,6 +51,8 @@ pub struct HudState {
     pub weapon_due: BTreeMap<FormId, (bool, u64, bool)>,
     /// Draws (true) and holsters for the engine to take.
     pub weapon_asks: Vec<(FormId, bool)>,
+    /// ITR's corner-message event and settings.
+    pub itr_corner: crate::itr_corner::ItrCorner,
 }
 
 impl Default for HudState {
@@ -66,6 +68,7 @@ impl Default for HudState {
             forced_out: BTreeSet::new(),
             weapon_due: BTreeMap::new(),
             weapon_asks: Vec::new(),
+            itr_corner: Default::default(),
         }
     }
 }
@@ -141,6 +144,7 @@ impl Game<'_> {
     /// weapon changes due take effect.
     pub(crate) fn hud_tick(&mut self) {
         self.corner_handlers_run();
+        self.itr_corner_run();
         if !self.hud.corner_queue_synced && self.hud.corner_queue > 0 && self.time >= self.hud.corner_until {
             self.hud.corner_queue -= 1;
             self.hud.corner_until = self.time + CORNER_SECONDS;

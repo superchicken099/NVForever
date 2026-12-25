@@ -1501,6 +1501,13 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
   §14.2); `*:2` 160 x 160 at x 0, y -25, alpha 0, depth 2 (`message_icon`'s). All visible
   1. Which template the text comes from is not read [hypothesis: the left-justified
   text's, by its x where the hand-built HUD's text starts, `corner_messages::TEXT_X`].
+- **`Messages`' place is a script's to change**: `x` and `y` of the area are written when
+  the engine's own value changes, not every frame, so a place a script sets once stays
+  [observed: ELMO, which shows the messages in its own list, moves the area to `y` -9999
+  once with SetUIFloat and relies on it staying there]. The other areas' places are still
+  written each frame (the test `script_values_hold_until_the_next_write`): no script seen
+  moves them [design]. With the area moved off the screen the hand-built copy of the
+  messages hides as well (`reticle.rs`, `hud_messages_moved_away`).
 - **`QuestReminder`**: its `*:0` and `*:1` were the file's `QuestAdded` and
   `QuestStages` (no code copy under it with no notice showing). **`Region_Location`**
   had no child. **`Subtitles`**: `*:0` a text at x 400 (the middle of the 800-wide

@@ -299,10 +299,31 @@ itr-nvse.dll and plugin implementation source code were not consulted.
 
 | Function | NVForever |
 |---|---|
-| WatchTileValue `tile trait`, UnwatchTileValue `id` | a positive id (the same for a trait already watched; 0 when 48 are watched) [documented]; a trait that is not there is watched too while its menu is [observed: HUDMainMenu `_nvfnone` returns an id, against the page's 0], 0 without the menu [hypothesis]; UnwatchTileValue 1, then 0 [observed]; each frame a changed value fires ITR:OnTileValueChange (numbers) or ITR:OnTileStrValueChange (text); a watch whose trait is gone (its menu closed) is dropped [documented]; the events' parameters (id, path, value) [hypothesis: no page] |
+| WatchTileValue `tile trait`, UnwatchTileValue `id` | a positive id (the same for a trait already watched; 0 when 48 are watched) [documented]; a trait that is not there is watched too while its menu is [observed: HUDMainMenu `_nvfnone` returns an id, against the page's 0], 0 without the menu [hypothesis]; UnwatchTileValue 1, then 0 [observed]; each frame a changed value fires ITR:OnTileValueChange (numbers) or ITR:OnTileStrValueChange (text); a watch whose trait is gone (its menu closed) is dropped [documented]; the events' parameters: menu ID, trait ID, old value, new value, watch id [observed: Perk Scout's handler, `int iMenuID, int iTraitID, float fOld, float fNew, int iWatchID`; the text event's by analogy, hypothesis]; the trait ID is given as 0, its numbering not being known |
 | SetUIAlphaMap `tile texture`, SetUITexOffset `tile x y` | kept by tile (its id: an unloaded or replaced tile drops them) for the tile renderer; the offsets wrapped into 0-1, image and radial tiles only [documented]; the mask's path relative to `Data\Textures\`, sampled at the base texture's coordinates, clamped, not moved by the offset, its alpha the mask [documented: SetUIAlphaMap]; 1 on success, 0 when the tile is not found or the texture fails to load [documented], a texture not in the data (loose or archived) being the failure the script side sees [hypothesis] (none while the host gives no archive answer [decision]); 0 for an offset that is not a finite number or an empty texture [decision]. Drawn by the engine's tile renderer since #1833 (menu-xml.md §9, `tiles/texmod.rs`) |
 | GetItemModFlags, SetItemModFlags `[flags]` | on an inventory reference: the weapon's mod bits 1, 2, 4; the setter defaults to 1, 0 takes them off [documented]; as GetWeaponRefModFlags; the setter returns 1 when the item was changed, else 0 [hypothesis] |
 | SetWeaponEmissiveColor `r g b mult`, ClearWeaponEmissiveColor | kept for the engine's first-person weapon materials (follow-up); 0 with no weapon in the player's hand [documented: "no first-person weapon node"; hypothesis: the weapon in hand stands for the node], or for a value that is not a finite number [decision]; Clear returns 0 when nothing was set [documented; observed] |
+
+### Corner messages
+
+A mod can draw the corner messages itself: ELMO does, and moves the game's own tile off the
+screen [observed: its scripts]. `fnv_game::itr_corner`:
+
+- **`ITR:OnCornerMessage`**: the text, the icon's type (0), the icon's file, the sound's
+  editor ID (empty for none), the seconds and what the message is about: 0 plain, 1 an
+  objective, 2 a completed one, 3 a reputation [observed: ELMO's handler]. Runs on the frame
+  after any line was put in the corner, one said twice running included
+  (`CornerMessages::take_told`) [design].
+- **Settings** in `config\itr-nvse.ini` `[Tweaks]` (with a mod manager's list) and in each
+  `config\itr\*.ini` `[CornerMessage]`, one of them being enough [observed: the files'
+  comments]: `bSuppressSound`, the messages' sounds are the mod's to play;
+  `bSuppressObjectives`, objectives come as corner messages and not as the quest lines;
+  `bSuppressReputation`, a reputation's new title comes as a corner message and not in its
+  box. The message then is the reputation's name and the title [design: ITR's own wording is
+  not known]. The banners (a quest added, a place discovered) stay as they are.
+
+The other switches of `itr-nvse.ini` mend faults of the original's program NVForever does not
+have, but `bSaveFileSize`: the Load Game and Save Game pages always tell a save's file size.
 
 ### ITR weapon slot events
 
@@ -802,3 +823,13 @@ No plugin DLL or C++ source code was consulted.
   an unnormalizable normal. An absolute game-clock deadline caps the holder
   and emitters at 86,400 seconds. Zero or negative lifetimes end on the next
   update. Already emitted particles keep their authored lifetimes.
+
+### ReloadPluginConfig (owner request 2026-12-24)
+
+- [observed: a menu file (MCM Extender JSON) of the owner's mod list calls
+  `ReloadPluginConfig` with a plugin's name after it writes that plugin's file, so the
+  change holds without a restart.] The function's page was not found [hypothesis: one
+  string, the plugin's file name without `.dll`; the result 1 when that plugin is known].
+- [design] `reloadpluginconfig` takes one string and gives 1 for `CombatAITweaksNVSE`,
+  whose file NVForever reads (combat-ai.md §22) and now reads again, and 0 for any other
+  name.

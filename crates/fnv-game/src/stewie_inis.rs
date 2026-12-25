@@ -9,7 +9,9 @@
 //! no Stewie Tweaks DLL or implementation source code was consulted.]
 //!
 //! When neither modular folder exists or contains `.ini` files, vanilla and single-INI
-//! (`nvse_stewie_tweaks.ini`) behavior is unchanged.
+//! (`nvse_stewie_tweaks.ini`) behavior is unchanged, but for a session that plays a mod
+//! manager's list ([`use_base_ini`]): there the player's own base INI gives the starting
+//! values beneath the modular files.
 
 use crate::{mod_files::ModFiles, tweaks::Tweaks};
 use fnv_sim::{settings::Setting, FormStore, World};
@@ -199,6 +201,65 @@ pub fn load_modular_inis(mod_files: &ModFiles) -> (usize, StewieIniMap) {
     (count, map)
 }
 
+static USE_BASE_INI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the player's `nvse_stewie_tweaks.ini` gives the tweaks' starting values in this
+/// session [design]: on when the game plays a Mod Organizer 2 list (`--mo2`, or started
+/// from it), whose mods the player set up through that file; off otherwise, where the file
+/// is only read by `StewieGetValue` (maintainer decision 2026-11-24, #3535). Set before
+/// the app starts.
+pub fn use_base_ini(on: bool) {
+    USE_BASE_INI.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The INI values that start this session's tweaks ([`load_start_values`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StartValues {
+    /// The base INI was read ([`use_base_ini`] and the file is there).
+    pub base: bool,
+    /// Modular files read over it.
+    pub files: usize,
+    pub map: StewieIniMap,
+}
+
+/// The base INI's `text`, if the session uses it, with the modular `files` over it in
+/// their order.
+pub fn start_values(base: Option<&str>, files: &[(String, String)]) -> StartValues {
+    let mut map = StewieIniMap::default();
+    for text in base.into_iter().chain(files.iter().map(|(_, t)| t.as_str())) {
+        map.parse_into(text);
+    }
+    StartValues { base: base.is_some(), files: files.len(), map }
+}
+
+/// The session's starting tweak values from the current `mod_files` read roots.
+pub fn load_start_values() -> StartValues {
+    let base = USE_BASE_INI
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .then(|| ModFiles::default().read_text_any_case(BASE_INI_PATH))
+        .flatten();
+    start_values(base.as_deref(), &crate::mod_files::read_data_folder_inis(MODULAR_INIS_DIR))
+}
+
+/// The player's JIP LN NVSE file, in a session that plays a mod manager's list
+/// ([`use_base_ini`]): its `[GamePatches]` that NVForever has as settings of its own start
+/// as that file has them [design: the owner of the list set them there].
+pub fn load_jip_values() -> Option<StewieIniMap> {
+    if !USE_BASE_INI.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let mut map = StewieIniMap::default();
+    map.parse_into(&ModFiles::default().read_text_any_case(JIP_INI_PATH)?);
+    Some(map)
+}
+
+/// Whether this session plays a mod manager's list ([`use_base_ini`]).
+pub(crate) fn plays_a_mod_list() -> bool {
+    USE_BASE_INI.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+const JIP_INI_PATH: &str = "NVSE\\Plugins\\jip_nvse.ini";
+
 /// Query a `key:section` setting across `nvse_stewie_tweaks.ini` layered beneath
 /// `Data\NVSE\Plugins\Tweaks\INIs\*.ini` (sorted `A..Z`, modular files overriding the
 /// base INI) [design]. When no modular `.ini` files exist, reads only the base INI.
@@ -229,9 +290,8 @@ fn merge_query_files(mod_files: &ModFiles) -> StewieIniMap {
 /// Apply recognized modular tweak overrides from `Data\NVSE\Plugins\Tweaks\INIs\*.ini`
 /// onto `fnv_game::tweaks::Tweaks` [design]. Returns how many fields were updated.
 ///
-/// Only modular folder overrides should be passed here; the base
-/// `nvse_stewie_tweaks.ini` does not supply defaults for NVForever-owned settings
-/// (`docs/spec-notes/stewie-stat-profile.md`).
+/// The base `nvse_stewie_tweaks.ini` is part of `overrides` only in a session that plays
+/// a mod manager's list ([`use_base_ini`], [`start_values`]).
 pub fn apply_modular_tweaks_to_game(overrides: &StewieIniMap, tweaks: &mut Tweaks) -> usize {
     if overrides.is_empty() {
         return 0;
@@ -482,6 +542,80 @@ pub fn apply_modular_tweaks_to_game(overrides: &StewieIniMap, tweaks: &mut Tweak
     bool_tweak!("Hardcore Tweaks", "bEssentialCompanions", hardcore_essential_companions);
     bool_tweak!("Hardcore Tweaks", "bSleepingHeals", hardcore_sleep_heals);
 
+    applied + apply_option_values(overrides, tweaks)
+}
+
+/// The settings of [`apply_modular_tweaks_to_game`] whose engine value is an amount: the
+/// tweak's switch under `[Tweaks]` with the options of its own section [documented: the
+/// tweak's public menu catalogue, `MenuConfig/AllTweaks.json` (names, units and ranges),
+/// and `nvse_stewie_tweaks.ini`'s comments]. A switch that is off sets the amount that
+/// changes nothing; an option left out keeps ours.
+fn apply_option_values(ini: &StewieIniMap, t: &mut Tweaks) -> usize {
+    let mut applied = 0usize;
+    // An option of a tweak that is on, times `scale` to the engine's unit, within its range.
+    macro_rules! option {
+        ($switch:literal, $section:literal, $key:literal, $field:ident, $scale:expr, $max:expr) => {
+            if ini.get_bool("Tweaks", $switch) == Some(true) {
+                if let Some(v) = ini.get_f64($section, $key) {
+                    t.$field = (v * $scale).clamp(0.0, $max) as _;
+                    applied += 1;
+                }
+            }
+        };
+        ($switch:literal, $section:literal, $key:literal, $field:ident) => {
+            if ini.get_bool("Tweaks", $switch) == Some(true) {
+                if let Some(v) = ini.get_bool($section, $key) {
+                    t.$field = v;
+                    applied += 1;
+                }
+            }
+        };
+    }
+    // The same, for an amount that is the whole tweak: 0 with the switch off.
+    macro_rules! amount {
+        ($switch:literal, $section:literal, $key:literal, $field:ident, $scale:expr, $max:expr) => {
+            if ini.get_bool("Tweaks", $switch) == Some(false) {
+                t.$field = 0.0;
+                applied += 1;
+            }
+            option!($switch, $section, $key, $field, $scale, $max);
+        };
+    }
+
+    amount!("bLessFrequentPlayerPainSounds", "Combat Sounds", "iMinPlayerPainSoundIntervalMS", player_pain_gap, 1e-3, 3600.0);
+    // Vanilla already queues half a second before the clip's end; the window before the
+    // `a:` key is what the tweak adds.
+    amount!("bSemiAutoQueue", "Firing Queue", "fQueuePreAttackTextKey", semi_auto_queue, 1.0, 0.5);
+    // A part of the whole breath a second; ours is in seconds of breath, so the breath of
+    // an average Endurance stands for the whole.
+    amount!("bSlowBreathRegen", "Water Breath", "fBreathRegainRate", breath_regain, f64::from(crate::breath::breath_seconds(5.0)), 1000.0);
+    if let Some(on) = ini.get_bool("Tweaks", "bLocationalMeleeDamage") {
+        t.npc_melee_part_damage = on && ini.get_bool("Melee Locational Hits", "bNonPlayerAttacks").unwrap_or(true);
+        applied += 1;
+    }
+
+    option!("bPickpocketOverhaul", "Pickpocket Overhaul", "fBaseChance", pp_base, 1.0, 100.0);
+    option!("bPickpocketOverhaul", "Pickpocket Overhaul", "fPlayerAgilityMult", pp_agility, 10.0, 1000.0);
+    option!("bPickpocketOverhaul", "Pickpocket Overhaul", "fPlayerLuckMult", pp_luck, 10.0, 1000.0);
+    option!("bPickpocketOverhaul", "Pickpocket Overhaul", "fPlayerSneakMult", pp_sneak, 10.0, 1000.0);
+    option!("bPickpocketOverhaul", "Pickpocket Overhaul", "fTargetPerceptionMult", pp_perception, 10.0, 1000.0);
+    option!("bPickpocketOverhaul", "Pickpocket Overhaul", "fDetectionValueMult", pp_detection, 10.0, 1000.0);
+    option!("bPickpocketOverhaul", "Pickpocket Overhaul", "fItemValueMult", pp_value, 100.0, 1000.0);
+    option!("bPickpocketOverhaul", "Pickpocket Overhaul", "fItemWeightMult", pp_weight, 10.0, 1000.0);
+    option!("bPickpocketOverhaul", "Pickpocket Overhaul", "fWornItemChanceMult", pp_worn, 10.0, 1000.0);
+    option!("bPickpocketOverhaul", "Pickpocket Overhaul", "bIgnoreFreeItems", pp_free_items);
+    option!("bPickpocketOverhaul", "Pickpocket Overhaul", "bPickpocketKarmaFriendlyNPCsOnly", pp_friendly_karma);
+    option!("bPickpocketOverhaul", "Pickpocket Overhaul", "bRewardXP", pp_reward_xp);
+    option!("bGrabbingItemsIsCrime", "Grabbing Items Is Crime", "fMinValue", grabbing_is_theft_min_value, 1.0, 1e6);
+    option!("bRobotCompanionsHealWithScrapMetal", "Robot Companion Healing", "fBase", robot_heal_base, 1.0, 10_000.0);
+    // Per point of Repair; ours is for each ten.
+    option!("bRobotCompanionsHealWithScrapMetal", "Robot Companion Healing", "fRepairMult", robot_heal_per_repair, 10.0, 10_000.0);
+    option!("bRobotCompanionsHealWithScrapMetal", "Robot Companion Healing", "fRoboticsExpertBonus", robot_heal_expert, 1.0, 10_000.0);
+    option!("bReviveUnconsciousCompanions", "Revive Unconscious Companions", "fUnconsciousTime", revive_down_seconds, 1.0, 300.0);
+    option!("bReviveUnconsciousCompanions", "Revive Unconscious Companions", "bReviveWhenChangingCells", revive_on_cell_change);
+    option!("bTargetProjectilesInVATS", "VATS Target Projectiles", "bMines", vats_target_mines);
+    option!("bNoPlaceMarkerPopup", "Place Marker Popup", "bPlaceMarkerShiftToReset", marker_shift_removes);
+    option!("bNoPlaceMarkerPopup", "Place Marker Popup", "bResetIfHovered", marker_removed_on_it);
     applied
 }
 

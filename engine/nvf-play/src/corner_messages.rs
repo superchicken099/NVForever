@@ -94,6 +94,9 @@ pub struct CornerMessages {
     /// Another message was put on screen out of turn ([`CornerMessages::show_now`],
     /// [`CornerMessages::withdraw`]): the next [`CornerMessages::step`] draws it.
     swapped: bool,
+    /// Every line since the last [`CornerMessages::take_told`], those said again included,
+    /// for the mods that draw them themselves (`fnv_game::itr_corner`).
+    told: Vec<Note>,
 }
 
 impl CornerMessages {
@@ -101,6 +104,7 @@ impl CornerMessages {
     /// same text, icon and time) is left out, and so is any when too many wait; `false`
     /// then.
     pub fn push(&mut self, note: Note) -> bool {
+        self.tell(&note);
         let last = self.waiting.back().or(self.showing.as_ref().map(|s| &s.0));
         if last == Some(&note) || self.waiting.len() >= MAX_WAITING {
             return false;
@@ -115,12 +119,23 @@ impl CornerMessages {
     /// back to the head of the line, to be shown again in full; a copy of `note` waiting is
     /// dropped.
     pub fn show_now(&mut self, note: Note) {
+        self.tell(&note);
         self.waiting.retain(|w| *w != note);
         if let Some((was, _)) = self.showing.take().filter(|(was, _)| *was != note) {
             self.waiting.push_front(was);
         }
         self.showing = Some((note, 0.0));
         self.swapped = true;
+    }
+
+    fn tell(&mut self, note: &Note) {
+        if self.told.len() < MAX_WAITING {
+            self.told.push(note.clone());
+        }
+    }
+
+    pub fn take_told(&mut self) -> Vec<Note> {
+        std::mem::take(&mut self.told)
     }
 
     /// Drop the messages `stale` picks where they show or wait (a refusal the next save has
@@ -237,7 +252,10 @@ impl Plugin for CornerMessagesPlugin {
 /// A note given to the player (picked up, taken, added by a script or a terminal) is
 /// named in the corner, with the default icon (`fnv_game::Game::file_note`, issue #1163).
 /// One given behind a menu waits for it to close ([`held`]).
-fn note_notices(mut script: Option<ResMut<crate::script::ScriptState>>, mut corner: ResMut<CornerMessages>) {
+///
+/// Every line put in the corner since the last frame goes to the scripts here
+/// (`Game::itr_corner_message`), and its sound is played.
+fn note_notices(mut script: Option<ResMut<crate::script::ScriptState>>, mut corner: ResMut<CornerMessages>, sfx: Option<Res<crate::sfx::Sfx>>, mut sounds: MessageWriter<crate::sfx::PlaySound>) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     if rt.game.hud.take_corner_clear() {
         let dropped = corner.clear();
@@ -247,6 +265,24 @@ fn note_notices(mut script: Option<ResMut<crate::script::ScriptState>>, mut corn
         let text = rt.game.note_notice_text(note);
         info!("note notice: {text}");
         corner.push(Note::from(text));
+    }
+    // Asked first: taking them marks the resource changed.
+    if !corner.told.is_empty() {
+        for note in corner.take_told() {
+            if let Some(name) = note.sound.filter(|_| !rt.game.corner_settings().sounds_by_mod) {
+                let found = sfx.as_deref().and_then(|s| s.forms.sounds.iter().find(|(_, s)| s.edid.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(name))));
+                if let Some((&sound, _)) = found {
+                    sounds.write(crate::sfx::PlaySound { sound, at: None });
+                }
+            }
+            rt.game.itr_corner_message(fnv_game::itr_corner::CornerMessage {
+                seconds: f64::from(seconds(&note)),
+                icon: note.icon.unwrap_or_else(|| DEFAULT_ICON.into()),
+                text: note.text,
+                sound: note.sound.unwrap_or_default().into(),
+                kind: note.kind,
+            });
+        }
     }
     let total = corner.total();
     if rt.game.events.is_empty() && (rt.game.hud.corner_queue != total || !rt.game.hud.corner_queue_synced) {
@@ -432,6 +468,22 @@ mod tests {
         f
     }
 
+    /// The mods that draw the messages themselves hear of every line once, one left out here
+    /// because it was said twice running included.
+    #[test]
+    fn every_line_is_told_once() {
+        let mut c = CornerMessages::default();
+        assert!(c.push(note("a", None)));
+        assert!(!c.push(note("a", None)), "not shown again");
+        c.show_now(note("b", None));
+        assert_eq!(c.take_told().iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["a", "a", "b"]);
+        assert!(c.take_told().is_empty());
+        for i in 0..2 * MAX_WAITING {
+            c.push(note(&i.to_string(), None));
+        }
+        assert_eq!(c.take_told().len(), MAX_WAITING, "nobody asks: they do not pile up");
+    }
+
     /// Issue #1239: behind a terminal, the Pip-Boy or any menu (`PlayState::Menu`) the
     /// areas are held as behind a message box; in the world with nothing else open, not.
     #[test]
@@ -590,6 +642,7 @@ mod tests {
 
     fn corner_test_app() -> App {
         let mut app = App::new();
+        app.add_message::<crate::sfx::PlaySound>();
         app.add_plugins(bevy::state::app::StatesPlugin)
             .init_state::<crate::PlayState>()
             .init_resource::<Time>()
@@ -748,6 +801,7 @@ mod tests {
             .add_message::<crate::terminal::OpenTerminal>()
             .add_message::<crate::lockpick::OpenLockpick>()
             .add_message::<crate::save::LoadRefused>()
+            .add_message::<crate::sfx::PlaySound>()
             .add_systems(Update, (run_scripts, note_notices, draw).chain());
 
         let _ = app.world_mut().resource_mut::<crate::phys::PhysState>().place_player([0.0; 3], 60.0, 1000.0);

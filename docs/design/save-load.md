@@ -273,7 +273,13 @@ and Lonesome Road dropped, 36 more by the game layer; the base game's changes ba
    a fast travel's loading screen, in place of the travel switch), Save on wait and Save
    on sleep (when the menu closes with at least one hour passed, also after Cancel). Their timing
    against the original is still to be checked with the owner, who turned the
-   original's autosaves off in its INI.
+   original's autosaves off in its INI. **Timed and rotating autosaves** (owner request
+   2026-12-24, after Stewie's Tweaks' Auto-Save Manager; `crate::save::manager`, all off
+   by default): one after so many minutes of play without a save and not in a fight, one
+   as a level-up is announced, no message for one, and up to 50 autosaves (`autosave`,
+   `autosave 2`, …), each new one over the oldest. The optional controls Slot Save
+   (`Slot Save 1` … `50`, over the oldest) and Reload Newest Save (as the death recovery
+   chooses) have no key until the player gives them one.
 3. **Random numbers**: a load re-seeds (a reload does not replay the same rolls); test aid
    `NVF_PLAY_TEST_SAVE_SAME_ROLLS=1` keeps the saved positions.
 4. **AI continuity**: packages start again from where each actor stands. Since
@@ -499,8 +505,9 @@ conventional Steam/Proton, Wine, Lutris and Heroic prefixes and CrossOver's bott
 (`~/Library/Application Support/CrossOver/Bottles/*`). Only the metadata and headers
 of readable `.fos` files are used here. Entries are ordered by file modification time
 with the newest first. On Windows and macOS with a native window, Browse for save file
-opens the native picker on either page, including for mod-manager profiles and backups
-(Mod Organizer 2's profile-local saves are not scanned: its folder can be anywhere).
+opens the native picker on either page, including for mod-manager profiles and backups.
+A session that plays a Mod Organizer 2 profile with local saves (`--mo2`) lists that
+profile's saves folder too (`set_profile_saves`), read-only like the others.
 Cancelling returns to the same page. On macOS the picker is AppKit's open panel as a
 sheet on the game's window (rfd begins it on the main thread from the import worker), so it
 opens in the game's full-screen Space and the game keeps drawing; an application-modal
@@ -517,6 +524,8 @@ save is published in the configured NVForever saves directory, with a numbered s
 collision. Destinations inside the source directory or original game folders are refused.
 Successful conversion selects the new save in the refreshed Load Game list without
 loading it. A localized status reports failures and summarizes conversion limitations
-such as skipped data, missing plugins and ignored co-saves. Detailed diagnostics go to
+such as skipped data, missing plugins and ignored co-saves. The script extender's co-save
+(`.nvse`) beside the source is converted with it, as `fnvtool save convert` does; one that
+does not read is named in the log and left out. Detailed diagnostics go to
 the local log. The converter's supported fields and assumptions are shared with
 `fnvtool save convert` (§5 item 7).

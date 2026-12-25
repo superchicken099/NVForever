@@ -248,6 +248,15 @@ fn console_legacy_and_numeric_neighbors_share_readback_and_session_transfer() {
         value(&mut g, "GetStringSetting \"sInventoryCaps\""),
         XVal::Str("Caps".into())
     );
+    // The older function reads the same labels, and nothing for a name without one.
+    assert_eq!(
+        value(&mut g, "GetStringGameSetting sMainMenu"),
+        XVal::Str("Main Menu".into())
+    );
+    assert_eq!(
+        value(&mut g, "GetStringGameSetting \"sMissingSetting\""),
+        XVal::Str(String::new())
+    );
     // Explicit ESM record overrides (including empty strings) and runtime SetStringSetting
     // overrides always take precedence over `fnv_ui::strings::BUILT_IN` fallbacks.
     {

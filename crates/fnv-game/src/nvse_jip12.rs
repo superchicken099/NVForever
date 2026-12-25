@@ -370,6 +370,16 @@ impl Game<'_> {
             .or_else(|| self.player_world().and_then(|w| self.worldspace_climate_override(w)))
     }
 
+    /// What scripts gave `climate` in place of its record's sun texture, sun glare texture and
+    /// night-sky model (SetClimateSunTexture, SetClimateSunGlareTexture,
+    /// SetClimateNightSkyModel), for the engine's sky; `None` each where nothing is set.
+    pub fn climate_look(&self, climate: FormId) -> [Option<&str>; 3] {
+        ["FNAM/", "GNAM/", "MODL/"].map(|field| match self.field_overrides.get(&(climate, field.to_string())) {
+            Some(XVal::Str(s)) if !s.trim().is_empty() => Some(s.trim()),
+            _ => None,
+        })
+    }
+
     /// The climate the player's worldspace shows now: `script_climate()`, else the
     /// worldspace's authored climate (with parent inheritance); `None` indoors.
     pub fn current_climate(&self) -> Option<FormId> {

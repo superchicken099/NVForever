@@ -1182,7 +1182,7 @@ fn announce_saves(mut p: ResMut<CoopProgress>, mut done: MessageReader<SaveDone>
         let slot = |n: &str| cfg.path_of(n).ok();
         let kind = if Some(&d.path) == slot(fnv_save::QUICK_NAME).as_ref() {
             SaveKind::Quick
-        } else if Some(&d.path) == slot(fnv_save::AUTO_NAME).as_ref() {
+        } else if crate::save::manager::is_auto(&cfg, &d.path) {
             SaveKind::Auto
         } else if Some(&d.path) == slot(fnv_save::SYSTEM_NAME).as_ref() {
             SaveKind::System
@@ -1598,7 +1598,7 @@ mod tests {
 
     #[test]
     fn a_followed_manual_save_gets_a_new_name() {
-        let cfg = SaveConfig { dir: None, autosave_travel: true, autosave_fast_travel: true, autosave_wait: true, autosave_sleep: true, autosave_scripts: true };
+        let cfg = SaveConfig { dir: None, autosave_travel: true, autosave_fast_travel: true, autosave_wait: true, autosave_sleep: true, autosave_scripts: true, ..SaveConfig::with_dir(None) };
         assert_eq!(follow_request(SaveKind::Quick, &cfg).name, fnv_save::QUICK_NAME);
         assert_eq!(follow_request(SaveKind::Auto, &cfg).kind, SaveKind::Auto);
         assert_eq!(follow_request(SaveKind::Manual, &cfg).kind, SaveKind::Manual);

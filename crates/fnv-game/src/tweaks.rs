@@ -439,6 +439,9 @@ pub struct Tweaks {
     pub pp_weight: f32,
     pub pp_worn: f32,
     pub pp_free_items: bool,
+    /// Pickpocket Overhaul's `bPickpocketKarmaFriendlyNPCsOnly`: picking the pocket of an
+    /// actor hostile to the player costs no karma.
+    pub pp_friendly_karma: bool,
     pub pp_reward_xp: bool,
     /// `bHoldToActivate` (`bContainers`, `bFurniture`, `bWater`): E is held, not pressed,
     /// to search containers and bodies, use furniture, drink water.
@@ -1066,6 +1069,7 @@ impl Default for Tweaks {
             pp_weight: 20.0,
             pp_worn: 5.0,
             pp_free_items: false,
+            pp_friendly_karma: false,
             pp_reward_xp: false,
             hold_activate: false,
             hold_containers: true,

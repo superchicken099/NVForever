@@ -237,6 +237,11 @@ const START_MENU: &str = r#"<menu name="StartMenu">
                 <hotrect name="lb_item_hotrect"> <target>0</target> <string></string> </hotrect>
             </template>
         </rect>
+        <rect name="confirm_container">
+            <template name="lb_item_template">
+                <hotrect name="lb_item_hotrect"> <y>0</y> <string></string> </hotrect>
+            </template>
+        </rect>
     </rect>
 </menu>"#;
 
@@ -271,6 +276,13 @@ const MCM_XML: &str = r#"<rect name="MCM">
     </rect>
 </rect>"#;
 
+/// A mod's button beside the pause menu's column, which its script puts there as the menu
+/// opens [design: the shape of ELMO's notification log button; our own file].
+const LOG_BUTTON: &str = r#"<hotrect name="LogButton">
+    <target>1</target> <x>400</x> <y>50</y> <width>200</width> <height>40</height> <depth>5</depth>
+    <text name="label"> <string>Open the log</string> </text>
+</hotrect>"#;
+
 const START_MENU_PATH: &str = r"menus\options\start_menu.xml";
 
 /// The menu files: with `mcm`, MCM's window injected into the start menu by a UIO list
@@ -281,7 +293,7 @@ fn files(mcm: bool) -> MemSource {
         .with(START_MENU_PATH, START_MENU)
         .with(r"menus\globals.xml", r#"<rect name="globals"> <_Has360Controller>1</_Has360Controller> </rect>"#);
     if mcm {
-        src.with_loose(r"menus\prefabs\MCM\MCM.xml", MCM_XML).with("uio/public/mcm_regress.txt", "MCM\\MCM.xml::StartMenu\n?MCMRegress.esp")
+        src.with_loose(r"menus\prefabs\Log\button.xml", LOG_BUTTON).with_loose(r"menus\prefabs\MCM\MCM.xml", MCM_XML).with("uio/public/mcm_regress.txt", "MCM\\MCM.xml::StartMenu\n?MCMRegress.esp")
     } else {
         src
     }
@@ -610,6 +622,123 @@ fn pause_column_drawn(state: ScriptState) -> usize {
     app.add_systems(Update, draw);
     app.update();
     app.world_mut().query::<&PauseButton>().iter(app.world()).filter(|b| matches!(b, PauseButton::Column(_))).count()
+}
+
+/// The pause menu's first page is the original's start menu to mods too: their handlers hear
+/// of its opening once, on that page, and not again on the Mods page after it; their button
+/// is there and takes the pointer, MCM's tiles do not; the menu's key and delayed scripts
+/// run; their own page over the menu (the column turned off) hides the column as before;
+/// and the closing is sent when the pause menu goes.
+#[test]
+fn mods_add_to_the_pause_menus_first_page() {
+    let mut state = played(true);
+    let g = game(&mut state);
+    fn query(g: &mut fnv_game::Game<'_>, body: &str) -> fnv_script::vm::XVal {
+        g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap_or_else(|e| panic!("{body}: {e}"))
+    }
+    let aux = |g: &mut fnv_game::Game<'_>, name: &str| match query(g, &format!("SetFunctionValue (Player.AuxVarGetFlt \"{name}\")")) {
+        fnv_script::vm::XVal::Num(x) => x,
+        v => panic!("{name}: {v:?}"),
+    };
+    let count = |name: &str| format!("Player.AuxVarSetFlt \"{name}\" ((Player.AuxVarGetFlt \"{name}\") + 1)");
+    let opened = format!("{}\nInjectUIXML \"StartMenu\" \"data\\menus\\prefabs\\Log\\button.xml\"\nCallAfterFrames 2 (begin function {{}}\n{}\nend) 1", count("*Opened"), count("*Later"));
+    query(g, &format!("SetOnMenuOpenEventHandler (begin function {{int id}}\n{opened}\nend) 1 1013"));
+    query(g, &format!("SetOnMenuCloseEventHandler (begin function {{int id}}\n{}\nend) 1 1013", count("*Closed")));
+    query(g, &format!("SetOnMenuClickEventHandler (begin function {{int m, int t, string_var n}}\nsv_Destruct n\nif MenuMode 1013 && GetActiveMenuMode == 1013\n{}\nendif\nend) 1 \"StartMenu\\LogButton\"", count("*Clicked")));
+
+    let front = |g: &mut fnv_game::Game<'_>, page: &mut ModsPage| {
+        ui_loading::sync(g, true, false);
+        assert!(mods::modded(&g.ui_tree));
+        mods::front_tick(g, page, false);
+    };
+    let mut page = ModsPage::default();
+    ui_loading::sync(g, true, false);
+    assert!(!mods::front_shown(&g.ui_tree), "not made ready yet");
+    for _ in 0..5 {
+        front(g, &mut page);
+    }
+    assert!(page.front && mods::front_shown(&g.ui_tree) && !mods::pause_overlay_active(&g.ui_tree));
+    assert_eq!((aux(g, "*Opened"), aux(g, "*Later"), aux(g, "*Closed")), (1.0, 1.0, 0.0));
+
+    // The pointer: the button alone, though MCM's trigger is on the tree and shown.
+    assert_eq!(g.ui_tree.get_float("StartMenu/MCM/MCM_Trigger/visible"), Some(1.0));
+    let menu = g.ui_tree.menu(mods::START_MENU).unwrap();
+    let hits = mods::front_hits(&g.ui_tree, menu, &fnv_ui::input::no_measure);
+    let button = g.ui_tree.find_tile("StartMenu/LogButton").unwrap();
+    assert!(!hits.is_empty() && hits.iter().all(|h| h.event == Some(button)), "{hits:?}");
+    let press = fnv_ui::input::Input { at: Some((450.0, 60.0)), press: true, resolved: Some(hits), ..Default::default() };
+    fnv_game::ui_input::step(g, &[menu], &press, &fnv_ui::input::no_measure);
+    assert_eq!(aux(g, "*Clicked"), 1.0);
+
+    // On to the Mods page: the same opening, not a second one; then back, a new menu.
+    assert!(open_page(g, &mut page));
+    assert_eq!((aux(g, "*Opened"), aux(g, "*Closed")), (1.0, 0.0));
+    mods::close(g, &mut page);
+    assert_eq!((aux(g, "*Closed"), page.front), (1.0, false));
+    front(g, &mut page);
+    assert_eq!(aux(g, "*Opened"), 2.0);
+    // The mod's own page over the menu: a panel put in and shown as the column goes.
+    assert!(g.ui_tree.inject_text(&fnv_ui::MemSource::default(), "StartMenu", r#"<rect name="LogPanel"><visible>0</visible></rect>"#));
+    front(g, &mut page);
+    g.ui_tree.set_float("StartMenu/LogPanel/visible", 1.0);
+    g.ui_tree.set_float(&format!("{}/_enabled", mods::COLUMN), 0.0);
+    front(g, &mut page);
+    assert!(mods::pause_overlay_active(&g.ui_tree));
+    // Escape: the panel goes as by the mod's own way back, what stood there before stays.
+    let shown = |g: &fnv_game::Game<'_>, name: &str| g.ui_tree.get_float(&format!("StartMenu/{name}/visible"));
+    let button = shown(g, "LogButton");
+    mods::close_pause_overlay(g, page.standing.as_deref());
+    assert!(!mods::pause_overlay_active(&g.ui_tree));
+    assert_eq!((shown(g, "LogPanel"), shown(g, "LogButton")), (Some(0.0), button));
+    assert_ne!(button, Some(0.0));
+    g.ui_tree.set_float("StartMenu/LogPanel/visible", 1.0);
+    g.ui_tree.set_float(&format!("{}/_enabled", mods::COLUMN), 0.0);
+    front(g, &mut page);
+    leave(g, &mut page);
+    assert_eq!((aux(g, "*Opened"), aux(g, "*Closed"), page.front), (2.0, 2.0, false));
+}
+
+/// A mod takes Main Menu out of the original's quit question by the click on the column's
+/// row, a frame later, naming the rows by their texts [design: the shape of No Exit to Main
+/// Menu's script; our own]: ours leaves it out while it asks, also on the next asking, and
+/// a mod that does nothing of the kind leaves it whole. No mod's tile is needed for it.
+#[test]
+fn a_mod_can_take_main_menu_out_of_the_quit_question() {
+    let mut state = played(false);
+    let g = game(&mut state);
+    let run = |g: &mut fnv_game::Game<'_>, body: &str| {
+        g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap_or_else(|e| panic!("{body}: {e}"));
+    };
+    ui_loading::sync(g, true, false);
+    assert!(!mods::front_wanted(g), "nothing of a mod's in the start menu");
+    let handler = |does: &str| format!("SetOnMenuClickEventHandler (begin function {{int m, int t, string_var n}}\nsv_Destruct n\nCallAfterFrames 0 (begin function {{}}\n{does}\nend) 1\nend) 1 \"StartMenu\\NOGLOW_BRANCH\\main_container\\lb_item_hotrect\"");
+    let row = |name: &str, what: &str| format!("(\"StartMenu\\NOGLOW_BRANCH\\confirm_container\\\" + (GetStringGameSetting {name}) + \"\\{what}\")");
+    run(g, &handler(&format!("Player.AuxVarSetFlt \"*Asked\" (GetUIFloatAlt {})", row("sMainMenu", "visible"))));
+    assert!(mods::front_wanted(g) && !mods::front_shown(&g.ui_tree));
+
+    let mut page = ModsPage::default();
+    let frame = |g: &mut fnv_game::Game<'_>, page: &mut ModsPage, asks: bool| {
+        ui_loading::sync(g, true, false);
+        mods::front_tick(g, page, asks);
+    };
+    frame(g, &mut page, false);
+    for _ in 0..3 {
+        frame(g, &mut page, true);
+        assert!(page.quit_asked && !page.no_main_menu, "the question whole");
+    }
+    frame(g, &mut page, false);
+    run(g, &handler(&format!("SetUIFloatAlt {} 0", row("sMainMenu", "visible"))));
+    for time in 1..=2 {
+        for _ in 0..3 {
+            frame(g, &mut page, true);
+        }
+        assert!(page.no_main_menu, "asked {time}: Main Menu taken out");
+        frame(g, &mut page, false);
+        assert!(!page.quit_asked && !page.no_main_menu, "answered {time}");
+    }
+    assert!(!mods::pause_overlay_active(&g.ui_tree), "the column stays");
+    leave(g, &mut page);
+    assert_eq!(page, ModsPage::default());
 }
 
 /// #6798 (fixed by #6800): with no mods, the pause menu drew none of its entries. #6590

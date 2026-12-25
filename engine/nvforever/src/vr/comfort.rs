@@ -39,6 +39,10 @@ pub struct VrComfort {
     pub real_crouch: bool,
     /// The player's capsule follows the head walking in the room (vr/body.rs).
     pub roomscale: bool,
+    /// The stick moved with the thumb off it is a walking aid's (VR StrideS writes it while
+    /// the player jogs in place), sent as a full push; a hand's push stays under it
+    /// (vr/input.rs `walking_aid`).
+    pub jog_in_place: bool,
     /// The HUD split over the right hand while playing (vr/hand_hud.rs); off, all of it on
     /// the panel in front of the head.
     pub hand_hud: bool,
@@ -149,6 +153,7 @@ impl Default for VrComfort {
             panel_width: 1.3,
             real_crouch: false,
             roomscale: false,
+            jog_in_place: false,
             hand_hud: true,
             pipboy_scale: 1.0,
             // [observed: vr_options.h, pipBoyAngle 0]
@@ -327,6 +332,19 @@ pub fn register(app: &mut App) {
             switches: "",
             get: |w| comfort(w).roomscale,
             set: |w, on| with_comfort(w, |c| c.roomscale = on),
+            slider: None,
+        },
+    );
+    add_setting(
+        app,
+        Setting {
+            key: "vr-jog-in-place",
+            group: GROUP_VR,
+            label: "Jog in place (VR StrideS)",
+            note: "For VR StrideS and other walking aids: jogging counts as a full push of the left stick, your thumb as a little less.",
+            switches: "",
+            get: |w| comfort(w).jog_in_place,
+            set: |w, on| with_comfort(w, |c| c.jog_in_place = on),
             slider: None,
         },
     );

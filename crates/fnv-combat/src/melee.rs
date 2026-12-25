@@ -277,12 +277,16 @@ pub struct Melee {
     /// after it ended.
     carry: Option<NextAttack>,
     was_trigger: bool,
+    /// No power attack may start now: a hold that would is a plain blow (NVForever's
+    /// Action Points per Power Attack tweak without the points; docs/design/tweaks.md).
+    /// The caller sets it before each [`Melee::tick`].
+    pub no_power: bool,
 }
 
 impl Melee {
     /// The weapon is not ready (drawing, holstered, changed): everything stops.
     pub fn reset(&mut self) {
-        *self = Melee { was_trigger: self.was_trigger, ..Melee::default() };
+        *self = Melee { was_trigger: self.was_trigger, no_power: self.no_power, ..Melee::default() };
     }
 
     /// The clip's timing for the swing playing `stem`: taken once, by the swing that
@@ -329,6 +333,9 @@ impl Melee {
                 self.power = true;
             }
             if released && self.held.take().is_some() {
+                self.tap = true;
+            }
+            if self.no_power && std::mem::take(&mut self.power) {
                 self.tap = true;
             }
             if input.automatic.is_some() {
@@ -492,6 +499,25 @@ mod tests {
                 _ => None,
             });
             assert_eq!(power, Some(want), "blocking {blocking}, instant {instant}: {ev:?}");
+        }
+    }
+
+    #[test]
+    fn a_hold_without_the_points_for_a_power_attack_is_one_plain_blow() {
+        let t = CombatTuning::default();
+        let prov = SwingTiming::of(None, None, None, 1.0, 1.0);
+        let mk = |trigger| MeleeInput { trigger, dt: DT, forward: 0.0, right: 0.0, first: "attackright", rolls: [0.0, 0.0], power_override: None, blocking: false, instant_power: false, automatic: None };
+        for no_power in [false, true] {
+            let mut m = Melee { no_power, ..Melee::default() };
+            let mut started = Vec::new();
+            for tick in 0..240 {
+                let held = (tick as f32) * DT < t.power_hold + 1.0;
+                started.extend(m.tick(mk(held), &t, prov).into_iter().filter_map(|e| match e {
+                    MeleeEvent::Started { power, .. } => Some(power.is_some()),
+                    _ => None,
+                }));
+            }
+            assert_eq!(started, vec![!no_power]);
         }
     }
 

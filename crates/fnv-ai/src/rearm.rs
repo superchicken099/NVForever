@@ -176,7 +176,8 @@ impl Ai {
     /// The best weapon within reach that ranks above the one `actor` holds (module notes).
     fn look_for_weapon(&mut self, game: &mut Game, actor: FormId) -> Option<Found> {
         // SetNoWeaponSearch: it looks for nothing (`Game::no_weapon_search`).
-        if game.no_weapon_search(actor) {
+        // Nor under fire, when the player's Combat AI Tweaks file says so.
+        if game.no_weapon_search(actor) || game.under_fire(actor) {
             return None;
         }
         let w = &self.agents[&actor].walker;

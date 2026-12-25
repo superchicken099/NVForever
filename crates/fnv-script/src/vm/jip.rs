@@ -145,8 +145,8 @@ pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 /// `"yUI"` stays out of [`PLUGINS`] so unmodded vanilla sessions leave it absent, while
 /// `Host::dynamic_plugin_version` reports `"yUI"` at `140.0` only when yUI/ySI Data files
 /// are installed. Still not reported: the plugins whose registered name no page gives
-/// (ITR, One111, ppNVSE, vheyes-nvse and the smaller ones): ext-version.md §6.
-pub const PLUGINS: [(&str, f64); 21] = [
+/// (One111, ppNVSE, vheyes-nvse and the smaller ones): ext-version.md §6.
+pub const PLUGINS: [(&str, f64); 22] = [
     ("JIP NVSE Plugin", JIP_VERSION),
     ("JIP LN NVSE", JIP_VERSION),
     // Legacy Lutana NVSE alias: Lutana NVSE was merged into JIP LN NVSE in v40.00
@@ -164,7 +164,13 @@ pub const PLUGINS: [(&str, f64); 21] = [
     ("JohnnyGuitarNVSE", 528.0),
     ("MCM Extensions", 1.0),
     ("lStewieAl's Tweaks", 975.0),
-    ("ttw_nvse", 1.0),
+    // [observed: the plugin's line in an install's `nvse.log`, xNVSE 6.4.9 with TTW:
+    // `(ttw_nvse; version 333; infoVersion 1) loaded correctly`]
+    ("ttw_nvse", 333.0),
+    // ITR 2.3.0, the version as major * 10000 + minor * 100 + patch [observed: the same log,
+    // `(itr-nvse; version 20300; infoVersion 1)`; Perk Scout's start-up file asks for
+    // `>= 20102`, its "2.1.2+"]. Its functions: docs/spec-notes/ext-itr.md.
+    ("itr-nvse", 20300.0),
     ("CUI", 120.0),
     ("hNVSE", 120.0),
     ("SUP NVSE Plugin", UNOBSERVED_VERSION),

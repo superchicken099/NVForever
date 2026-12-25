@@ -28,7 +28,34 @@ engineering choices (`[design]`) or unobserved assumptions about the original pl
   or contains `.ini` files, no modular overrides are applied and vanilla / single-INI
   (`nvse_stewie_tweaks.ini`) behavior is unchanged. As established in
   [stewie-stat-profile.md](stewie-stat-profile.md), the base `nvse_stewie_tweaks.ini`
-  still does not supply defaults for NVForever-owned settings.
+  still does not supply defaults for NVForever-owned settings, except in a session that
+  plays a mod manager's list (below).
+- **The base INI under a mod manager's list [design: owner request 2026-12-24]:** started
+  from Mod Organizer 2 or with `--mo2`, NVForever takes the player's own
+  `nvse_stewie_tweaks.ini` as starting values too, beneath the modular files
+  (`fnv_game::stewie_inis::use_base_ini`, `load_start_values`): whoever set up that list
+  chose those tweaks for it. A plain start (`--data`) keeps the rule of #3535. A value
+  the player stores in `NVForever.ini` still wins. The log says
+  `tweaks: applied <n> override(s) from nvse_stewie_tweaks.ini and <m> modular Stewie INI
+  file(s)`.
+  - Amounts are read under their tweak's own switch and turned into NVForever's units
+    (`apply_option_values`, in `fnv-game` and `nvf-play`): volumes, thresholds, limits,
+    colours, seconds from milliseconds. Approximations: a share of the breath regained is
+    taken of the breath of Endurance 5; the companion pip takes the nearest of NVForever's
+    five colours; a queued shot waits at most 0.5 s.
+  - Without a settings row, from the file only: the AP cost of a power attack by the
+    weapon's weight (`[Charged Attacks Cost AP]`; without the AP a hold is a plain blow)
+    and the overencumbered run's cost by the weight carried.
+  - `[Hotkeys]` and the Save Manager's two keys go to NVForever's optional controls that
+    have no input, unless another control has the key (`bindings::take_stewie_keys`); for
+    the session, not written to `NVForever.ini`.
+  - `[Save Manager]` (`bImprovedAutosave`): the timed autosave, the number of autosaves,
+    the save before a level-up, no message, the Slot Save key's slots and interval
+    ([save-load.md](../design/save-load.md) §5). Not read: the saves on quests,
+    locations, crafting, pickpocketing and exit, the minimum interval, and full saves.
+  - `jip_nvse.ini` `[GamePatches]` in the same sessions: `bSneakBoundingBoxFix`,
+    `bQttSelectShortKeys`, `bNPCWeaponMods` set the settings of the same kind
+    (`load_jip_values`).
 - **Deterministic file discovery & sorting [design; hypothesis]:** Only direct `.ini`
   children (case-insensitive `.ini` suffix; path components matched case-insensitively
   across read roots) are loaded from each folder. Earlier `mod_files` read roots

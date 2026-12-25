@@ -77,6 +77,10 @@ pub struct Note {
     /// words, #6546): `message 0010A214` for a MESG, `setting sName` for the game
     /// setting whose text the line is; none for NVForever's own lines.
     pub source: Option<String>,
+    /// The editor ID of the sound it comes with, played as it is queued unless a mod plays
+    /// the corner messages' sounds (`fnv_game::itr_corner`).
+    pub sound: Option<&'static str>,
+    pub kind: fnv_game::itr_corner::CornerKind,
 }
 
 impl Note {
@@ -353,6 +357,15 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
             out.push(ScriptEffect::RefChanged(c.0));
         }
     };
+    // Whether `r` was enabled before these events: the first of them that switches it
+    // disables it.
+    let was_enabled = |r: FormId, before: usize| {
+        events[..before].iter().find_map(|e| match &e.kind {
+            EventKind::RefDisabled { reference, .. } if *reference == r => Some(true),
+            EventKind::RefEnabled { reference, .. } if *reference == r => Some(false),
+            _ => None,
+        }) == Some(true)
+    };
     for (i, e) in events.iter().enumerate() {
         if skip.contains(&i) {
             continue;
@@ -368,6 +381,12 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
             // children are enabled as by a plain Enable [documented: GECK wiki Enable].
             // Disable fades only its own reference: "The children will still pop out when
             // disabled" [documented: GECK wiki Disable].
+            // One disabled and enabled again before the next frame was never out of the
+            // picture, so it does not fade in anew: the rain scripts of Honest Hearts and
+            // of the weather mods made from it do so to move the rain along with the player,
+            // several times a second, and the rain never got past the start of its fade
+            // [design; hypothesis: the original's rain, seen at full strength in such scripts].
+            EventKind::RefEnabled { reference, .. } if was_enabled(*reference, i) => changed(&mut out, *reference),
             EventKind::RefEnabled { reference, fade } => {
                 changed(&mut out, *reference);
                 if *fade {
@@ -444,11 +463,11 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
                     out.push(ScriptEffect::MessageBox(BoxMessage { message: message.0, text, buttons: buttons.clone(), hidden: hidden.clone() }));
                 } else if !text.trim().is_empty() {
                     let (icon, seconds) = ctx.message_look(*message);
-                    push_notify(&mut out, i, Note { text, icon, seconds, already_queued: true, source: Note::message_source(message.0) });
+                    push_notify(&mut out, i, Note { text, icon, seconds, already_queued: true, source: Note::message_source(message.0), ..Note::default() });
                 }
             }
             EventKind::NoteShown { text, icon, seconds } if !text.trim().is_empty() => {
-                push_notify(&mut out, i, Note { text: text.clone(), icon: icon.clone(), seconds: Some(*seconds), already_queued: true, source: None })
+                push_notify(&mut out, i, Note { text: text.clone(), icon: icon.clone(), seconds: Some(*seconds), already_queued: true, ..Note::default() })
             }
             // The first objective of a quest to be shown adds the quest [documented: GECK
             // wiki SetObjectiveDisplayed]; an objective without text or a quest without a
@@ -1104,6 +1123,21 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_disabled_and_enabled_in_one_batch_does_not_fade_in_again() {
+        use ScriptEffect::{Fade, RefChanged};
+        let (off, on) = (EventKind::RefDisabled { reference: GRANDCHILD, fade: false }, EventKind::RefEnabled { reference: GRANDCHILD, fade: true });
+        // A script that carries it along: off, moved, on, and once more.
+        assert_eq!(run(vec![off.clone(), on.clone(), off.clone(), on.clone()]), vec![RefChanged(GRANDCHILD.0); 4]);
+        // Out of the picture before: it fades in, whatever follows.
+        let fade = Fade { form_id: GRANDCHILD.0, fade_in: true };
+        assert_eq!(run(vec![on.clone()]), vec![RefChanged(GRANDCHILD.0), fade.clone()]);
+        assert_eq!(run(vec![on.clone(), off, on]), vec![RefChanged(GRANDCHILD.0), fade.clone(), RefChanged(GRANDCHILD.0), RefChanged(GRANDCHILD.0), fade]);
+        // The children were there with their parent.
+        let e = run(vec![EventKind::RefDisabled { reference: PARENT, fade: false }, EventKind::RefEnabled { reference: PARENT, fade: true }]);
+        assert!(e.iter().all(|e| matches!(e, RefChanged(_))), "{e:?}");
+    }
+
+    #[test]
     fn moving_the_player_travels_and_others_only_move() {
         let e = run(vec![EventKind::Moved { reference: FormId::PLAYER_REF, cell: Some(FormId(INTERIOR)), pos: [1.0, 2.0, 3.0] }]);
         assert_eq!(e, vec![ScriptEffect::Travel(Travel { world: None, interior: Some(INTERIOR), feet: [1.0, 2.0, 3.0], heading_deg: 90.0, pitch_deg: Some(0.0) })]);
@@ -1178,7 +1212,7 @@ mod tests {
             e,
             vec![
                 // A message's line has its record's icon and time; the others have neither.
-                ScriptEffect::Notify(Note { text: "Press Space to hop.".into(), icon: Some("icons\\pain.dds".into()), seconds: Some(10.0), already_queued: true, source: Some("message 000000AA".into()) }),
+                ScriptEffect::Notify(Note { text: "Press Space to hop.".into(), icon: Some("icons\\pain.dds".into()), seconds: Some(10.0), already_queued: true, source: Some("message 000000AA".into()), ..Note::default() }),
                 ScriptEffect::MessageBox(BoxMessage { message: 0xBB, text: "The Dusty Expansion is ready.".into(), buttons: vec![], hidden: vec![] }),
                 ScriptEffect::MessageBox(BoxMessage { message: 0xCC, text: "Hardcore?".into(), buttons: vec!["No".into(), "Yes".into()], hidden: vec![] }),
                 // The quest was listed already: no "Quest added".
@@ -1284,7 +1318,7 @@ mod tests {
             vec![
                 ScriptEffect::Notify(Note { text: "Guns increased to 53".into(), ..Note::default() }),
                 ScriptEffect::Notify(Note { text: "Critical hit on Giant Soldier Ant".into(), seconds: Some(2.0), already_queued: true, ..Note::default() }),
-                ScriptEffect::Notify(Note { text: "With icon.".into(), icon: Some("icons\\pain.dds".into()), seconds: Some(10.0), already_queued: true, source: Some("message 000000AA".into()) }),
+                ScriptEffect::Notify(Note { text: "With icon.".into(), icon: Some("icons\\pain.dds".into()), seconds: Some(10.0), already_queued: true, source: Some("message 000000AA".into()), ..Note::default() }),
             ]
         );
     }

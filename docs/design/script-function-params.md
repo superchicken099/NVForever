@@ -76,6 +76,12 @@ end does not bring the old texture back (nvforever `texture_swap.rs`; the psych 
 fades in as Doc Mitchell's line swaps its texture), and the smoke test `ref-fade` on a
 reference only scripts draw.
 
+A reference disabled and enabled again before the next frame does not fade in anew [design;
+`nvf_play::script_events`]. Honest Hearts' rain script and the weather mods made from it do
+that several times a second, with a MoveTo between, to keep the rain at the player: each
+Enable began the 2 s fade again and the rain never got past a tenth of its strength
+(seen with Desert Natural Weathers TTW, 2026-12-25). Its first Enable still fades in.
+
 ## 4. Still ignored
 
 Rerun of `tools/script_param_audit.py` after this branch, candidates read by hand as in §1:

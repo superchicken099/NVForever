@@ -914,6 +914,8 @@ pub(crate) struct Others<'w> {
     /// The weapon mod menu's decision (`super::item_mod_menu`).
     item_mod: Option<ResMut<'w, super::item_mod_menu::ItemModTiles>>,
     pip: Option<Res<'w, crate::pipboy::PipBoy>>,
+    /// The pointer on an open terminal's screen, for mods' tiles there (`super::mod_overlay`).
+    terminal: Option<Res<'w, crate::terminal::TerminalPointer>>,
 }
 
 pub(super) fn hud_input_menu(game: &fnv_game::Game<'_>, tiled: bool, mods_page: bool, test_pointer: bool) -> Option<fnv_ui::TileId> {
@@ -941,7 +943,7 @@ pub(crate) fn feed(
     mut inputs: MenuInputs,
     others: Others,
 ) {
-    let Others { paused, page, mut stats, mut inventory, mut map, repair, modding, mut item_mod, pip } = others;
+    let Others { paused, page, mut stats, mut inventory, mut map, repair, modding, mut item_mod, pip, terminal } = others;
     *inputs.normal_event=None;
     *inputs.normal_emitted=false;
     *inputs.service_event=None;*inputs.service_emitted=false;
@@ -992,12 +994,19 @@ pub(crate) fn feed(
         &rt.game.ui_tree,
         menus.start && paused_now && page.as_deref() == Some(&crate::pause::Page::Main),
     );
-    let start_root = if mods_page { rt.game.ui_tree.menu(super::mods::START_MENU) } else { pause_overlay_root };
+    // Beside the column, on that page, what mods put there takes the pointer.
+    let front_root = (menus.start && paused_now && pause_overlay_root.is_none() && page.as_deref() == Some(&crate::pause::Page::Main) && super::mods::front_shown(&rt.game.ui_tree))
+        .then(|| rt.game.ui_tree.menu(super::mods::START_MENU))
+        .flatten();
+    let start_root = if mods_page { rt.game.ui_tree.menu(super::mods::START_MENU) } else { pause_overlay_root.or(front_root) };
     taking.extend(hud_input_menu(&rt.game, menus.hud, start_root.is_some(), aid_at.is_some()));
     // The dialogue menu, under anything over the conversation (it does not take with one up).
     let dialog_menu = inputs.dialog.as_ref().and_then(|d| d.taking(&rt.game, paused_now));
     taking.extend(dialog_menu);
     taking.extend(inputs.taking(*menus, &rt.game, inventory.as_ref().is_some_and(|i| i.ready.is_some())));
+    // Mods' tiles over a menu drawn by hand, whose own input is that menu's.
+    let overlay = super::mod_overlay::shown(&rt.game).filter(|o| o.on_top && o.place != super::mod_overlay::Place::LevelUp && !paused_now && taking.is_empty());
+    taking.extend(overlay.map(|o| o.menu));
     taking.extend(start_root);
     // MCM reads a click in two frames running (`fnv_ui::input::Pointer::click_steps`).
     rt.game.ui_pointer.click_steps = if mods_page { 2 } else { 1 };
@@ -1039,8 +1048,14 @@ pub(crate) fn feed(
     let hud_alone = rt.game.other.jip9.hud_cursor && aid_at.is_none() && taking.len() == 1 && rt.game.ui_tree.menu(super::draw::HUD_MENU) == taking.first().copied();
     let sleeping = crate::pad::pointer::asleep(devices.pad_pointer.as_deref())
         || devices.touch_owner.as_ref().is_some_and(|owner| owner.pointer_suppressed());
+    let on_terminal = overlay.is_some_and(|o| o.place == super::mod_overlay::Place::Terminal);
     let cursor = || {
         aid_at.or_else(|| {
+            // The terminal's canvas is its menu's units, on the monitor or in the room.
+            if on_terminal {
+                let p = terminal.as_ref().filter(|_| !sleeping || crate::terminal::in_room())?.canvas?;
+                return Some((f64::from(p.x), f64::from(p.y)));
+            }
             devices.windows.single().ok().filter(|_| !sleeping).and_then(|w| {
                 let p = w.cursor_position()?;
                 Some(if hud_alone { to_units(p, w.height()) } else { to_menu_units(p, Vec2::new(w.width(), w.height()), anchor) })
@@ -1095,8 +1110,15 @@ pub(crate) fn feed(
         }
         // A highlight left from the last menu that took input goes (mouseover back to 0),
         // and the scripts' clicks end and fire their events; otherwise nothing to do
-        // [design: `fnv_game::ui_input::idle`].
-        if fnv_game::ui_input::idle(&mut rt.game).is_some_and(|r| r.over.is_some()) {
+        // [design: `fnv_game::ui_input::idle`]. The level-up menu's highlight is its own
+        // (`crate::levelup::tiles`), and a script's click on its tiles is a press there.
+        let idle = if fnv_game::levelup_tiles::holds_highlight(&rt.game) { None } else { fnv_game::ui_input::idle(&mut rt.game) };
+        if rt.game.menu == Some(fnv_game::game::menus::LEVEL_UP) {
+            for click in idle.iter().flat_map(|r| &r.clicks) {
+                fnv_game::levelup_tiles::script_clicked(&mut rt.game, click.tile);
+            }
+        }
+        if idle.is_some_and(|r| r.over.is_some()) {
             info!("tiles: pointer over nothing (no menu takes input)");
         }
         // Clear any stale tile-tree pointer position while no tile menu owns input so
@@ -1190,6 +1212,15 @@ pub(crate) fn feed(
     // (`super::layout::layout_by_locus`): the pointer is matched against the same places.
     if let (true, [menu]) = (start_root.is_some(), taking.as_slice()) {
         input.resolved = Some(fnv_ui::input::hit_candidates_by_locus(&rt.game.ui_tree, *menu, &no_measure));
+    }
+    // The column beside them keeps the keys and the controller's buttons.
+    if let Some(menu) = front_root {
+        input.keys.clear();
+        input.pads.clear();
+        input.resolved = Some(super::mods::front_hits(&rt.game.ui_tree, menu, &no_measure));
+    }
+    if let Some(o) = overlay {
+        input.resolved = Some(super::mod_overlay::hits(&rt.game.ui_tree, o.menu, &no_measure));
     }
     // A frame's own clicks are for the screen up now; a script's kept theirs when queued.
     rt.game.ui_pointer.stamp = crate::dialogue::stamp_now(&rt.game);

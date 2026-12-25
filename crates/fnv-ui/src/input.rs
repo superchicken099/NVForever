@@ -152,6 +152,49 @@ pub fn window_clip<A: Copy>(tile: &Tile, clip: Option<A>, window: Option<A>, int
     }
 }
 
+/// The private trait with the wrap width that stands in for a `wrapwidth` below zero
+/// ([`mark_open_wraps`], [`wrap_width`]) [design: an engine-written mark, in no game file].
+pub const OPEN_WRAP: &str = "_NVFOpenWrap";
+
+/// What [`mark_open_wraps`] keeps free at the window's right side: a scroll bar's width and
+/// a little [observed: ELMO's history.xml puts its bar 11 before the window's side].
+const OPEN_WRAP_MARGIN: f64 = 15.0;
+
+/// A text tile's `wrapwidth`, or for one below zero the stand-in [`mark_open_wraps`] wrote.
+pub fn wrap_width(tile: &Tile) -> Option<f64> {
+    let own = tile.get("wrapwidth").map(Value::num)?;
+    let open = || tile.get(OPEN_WRAP).map(Value::num).filter(|w| *w > 0.0);
+    Some(if own < 0.0 { open().unwrap_or(own) } else { own })
+}
+
+/// Give each of `texts` whose `wrapwidth` comes out below zero one that ends inside the
+/// window it is cropped by: the nearest tile above with a width and a true `clipwindow` or
+/// `clips`. [design] A mod's file takes such a width from a container that has none (ELMO's
+/// message log: `grandparent()`'s `width` less its margins), which left the text unwrapped
+/// and cut off at the window's side; whether the original cuts it there is not known.
+pub fn mark_open_wraps(ui: &mut Ui, texts: &[TileId]) {
+    for &t in texts {
+        if ui.tile(t).get("wrapwidth").is_none_or(|w| w.num() >= 0.0) {
+            continue;
+        }
+        let (mut left, mut at, mut room) = (num(ui, t, "x", 0.0), ui.tile(t).parent, None);
+        while let Some(id) = at {
+            let tile = ui.tile(id);
+            let on = |name: &str| tile.get(name).is_some_and(Value::truthy);
+            if (on("clipwindow") || on("clips")) && tile.get("width").is_some_and(|w| w.num() > 0.0) {
+                room = Some(num(ui, id, "width", 0.0) - left - OPEN_WRAP_MARGIN);
+                break;
+            }
+            left += num(ui, id, "x", 0.0);
+            at = tile.parent;
+        }
+        let room = room.filter(|r| *r > 0.0).unwrap_or(0.0);
+        if ui.tile(t).get(OPEN_WRAP).map_or(0.0, Value::num) != room {
+            ui.set_trait(t, OPEN_WRAP, Value::Num(room));
+        }
+    }
+}
+
 /// Whether a tile crops its children to its own box, in the drawing (`nvf_play::tiles::layout`)
 /// and under the pointer ([`hit`]) alike: a true `clips` [hypothesis: menu-xml.md §3.1.1], or
 /// a true `clipwindow` in a menu whose model turned it on ([`mark_clip_windows`]).
@@ -267,7 +310,7 @@ fn place(ui: &Ui, t: TileId, parent: Place, measure: &Measure<'_>) -> Place {
     if tile.kind == "text" {
         if tile.get("width").is_none() || tile.get("height").is_none() {
             let string = tile.get("string").map(Value::text).unwrap_or_default();
-            let wrap = tile.get("wrapwidth").map(Value::num);
+            let wrap = wrap_width(tile);
             let (w, h) = measure(num(ui, t, "font", 0.0), &string, wrap);
             area.width = num(ui, t, "width", w);
             area.height = num(ui, t, "height", h);
@@ -898,6 +941,39 @@ mod tests {
 
     fn at(x: f64, y: f64) -> Input {
         Input { at: Some((x, y)), ..Input::default() }
+    }
+
+    #[test]
+    fn a_wrap_width_below_zero_ends_inside_the_window() {
+        // [design] The shape of a mod's list of messages: a window of a width, a container
+        // of none, rows whose text takes its wrap width from that container.
+        let src = MemSource::default().with(
+            "menus\\list.xml",
+            r#"<menu name="List"><hotrect name="Window"><x>100</x><width>600</width><clipwindow>1</clipwindow>
+              <hotrect name="Rows"><x>0</x><hotrect name="Row"><x>145</x><clips>1</clips>
+                <text name="Open"><x>79</x><string>words</string><wrapwidth><copy src="grandparent()" trait="width"/><sub>30</sub></wrapwidth></text>
+                <text name="Own"><x>79</x><string>words</string><wrapwidth>200</wrapwidth></text>
+                <text name="None"><string>words</string></text>
+              </hotrect></hotrect></hotrect>
+              <text name="Outside"><string>words</string><wrapwidth>-30</wrapwidth></text></menu>"#,
+        );
+        let mut ui = Ui::new();
+        ui.load_menu(&src, "menus\\list.xml").unwrap();
+        ui.update();
+        let texts = ["Window/Rows/Row/Open", "Window/Rows/Row/Own", "Window/Rows/Row/None", "Outside"].map(|p| id(&ui, &format!("List/{p}")));
+        let wraps = |ui: &Ui| texts.map(|t| wrap_width(ui.tile(t)));
+        assert_eq!(wraps(&ui), [Some(-30.0), Some(200.0), None, Some(-30.0)]);
+        mark_open_wraps(&mut ui, &texts);
+        assert_eq!(wraps(&ui), [Some(600.0 - 145.0 - 79.0 - 15.0), Some(200.0), None, Some(-30.0)]);
+        // It follows the row, and the container's width when it gets one.
+        assert!(ui.set_float("List/Window/Rows/Row/x", 45.0));
+        mark_open_wraps(&mut ui, &texts);
+        assert_eq!(wraps(&ui)[0], Some(600.0 - 45.0 - 79.0 - 15.0));
+        let rows = id(&ui, "List/Window/Rows");
+        ui.set_trait(rows, "width", Value::Num(400.0));
+        ui.update();
+        mark_open_wraps(&mut ui, &texts);
+        assert_eq!(wraps(&ui)[0], Some(370.0));
     }
 
     #[test]

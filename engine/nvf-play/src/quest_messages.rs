@@ -148,6 +148,22 @@ pub(crate) fn objective_text(o: &Objective) -> String {
     }
 }
 
+/// Objectives as corner messages, one each, the first with the list's sound.
+pub(crate) fn as_corner_messages(n: &QuestNotice) -> Vec<crate::script_events::Note> {
+    use fnv_game::itr_corner::CornerKind;
+    let QuestNotice::Objectives(list) = n else { return Vec::new() };
+    let mut sound = sound(n);
+    list.iter()
+        .map(|o| crate::script_events::Note {
+            text: objective_text(o),
+            seconds: Some(LIST_SECONDS),
+            sound: sound.take(),
+            kind: if o.completed { CornerKind::ObjectiveDone } else { CornerKind::Objective },
+            ..Default::default()
+        })
+        .collect()
+}
+
 /// A line for the log. Each objective is followed by its quest's FormID and its index
 /// ("[quest 0010A214, objective 3]"), so a check can name the objective without its text.
 pub fn describe(n: &QuestNotice) -> String {
@@ -556,6 +572,18 @@ mod tests {
         assert_eq!(q.waiting(), 0);
         q.push(QuestNotice::Added("D".into()));
         assert_eq!(q.waiting(), 1, "added quests still show");
+    }
+
+    /// ITR's bSuppressObjectives: the lines as corner messages, the sound with the first.
+    #[test]
+    fn objectives_go_to_the_corner_one_by_one() {
+        use fnv_game::itr_corner::CornerKind;
+        let n = objectives(&[("C", false), ("D", true)]);
+        let notes = as_corner_messages(&n);
+        assert_eq!(notes.iter().map(|n| n.kind).collect::<Vec<_>>(), [CornerKind::Objective, CornerKind::ObjectiveDone]);
+        assert!(notes[0].text.contains('C') && notes[1].text.contains('D'));
+        assert_eq!((notes[0].sound, notes[1].sound), (sound(&n), None));
+        assert!(as_corner_messages(&QuestNotice::Added("Q".into())).is_empty(), "a banner stays one");
     }
 
     fn objectives(list: &[(&str, bool)]) -> QuestNotice {

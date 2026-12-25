@@ -173,6 +173,10 @@ pub enum Control {
     HideHud,
     /// End the Pip-Boy radio's song or talk now (iSkipRadioSongKey).
     SkipRadioSong,
+    /// A save in the next of the rotating slot saves (iIncrementalSaveKey).
+    SlotSave,
+    /// Load the newest save, as after a death (iReloadCurrentSaveKey).
+    ReloadSave,
     // The controller's split holds (docs/design/controller.md §2a, [`SPLITS`]): built into
     // their original control until the player binds them elsewhere; controller only.
     /// Circle the camera round the player while held (built into Toggle POV's hold).
@@ -225,7 +229,7 @@ pub enum Control {
 /// until the player binds it under Controls, Actions (the pause menu's Photo Mode entry
 /// opens it meanwhile) [design, #3634: the maintainer's decision]; Vanity Camera on Z, Grab's
 /// key, with no controller button (module notes) [design, #6536: the owner's choice of key].
-pub const GAME_CONTROLS: [(Control, &str, u32); 73] = [
+pub const GAME_CONTROLS: [(Control, &str, u32); 75] = [
 
     (Control::Forward, "Forward", 0x0011FF13),
     (Control::Back, "Back", 0x001FFF14),
@@ -290,6 +294,8 @@ pub const GAME_CONTROLS: [(Control, &str, u32); 73] = [
     (Control::PlaceMarkerHere, "Place Marker Here", 0xFFFFFFFF),
     (Control::HideHud, "Hide HUD", 0xFFFFFFFF),
     (Control::SkipRadioSong, "Skip Radio Song", 0xFFFFFFFF),
+    (Control::SlotSave, "Slot Save", 0xFFFFFFFF),
+    (Control::ReloadSave, "Reload Save", 0xFFFFFFFF),
     // The controller's split holds ([`SPLITS`], [`PAD_ONLY`]): no key, never in [Controls].
     (Control::OrbitCamera, "Orbit Camera", 0xFFFFFFFF),
     (Control::WeaponWheel, "Weapon Wheel", 0xFFFFFFFF),
@@ -1038,6 +1044,8 @@ pub fn label(c: Control) -> &'static str {
         PlaceMarkerHere => "Place Marker Here",
         HideHud => "Hide HUD",
         SkipRadioSong => "Skip Radio Song",
+        SlotSave => "Slot Save",
+        ReloadSave => "Reload Newest Save",
         OrbitCamera => "Orbit Camera",
         WeaponWheel => "Weapon Wheel",
         ActivateGrab => "Grab (Hold)",
@@ -1472,6 +1480,68 @@ pub fn apply_stored(world: &mut World) {
     if found < LINES {
         store(world);
         info!("controls: the {} missing line(s) written to [{SECTION}] and [{PAD_SECTION}]", LINES - found);
+    }
+}
+
+/// The optional controls' keys in `nvse_stewie_tweaks.ini`, each a DirectX scancode (0 none)
+/// [documented: the file's own comments].
+const STEWIE_KEYS: &[(&str, &str, Control)] = &[
+    ("Hotkeys", "iPlaceMapMarkerAtPlayerPosKey", Control::PlaceMarkerHere),
+    ("Hotkeys", "iDisableCollisionKey", Control::NoCollision),
+    ("Hotkeys", "iDropEquippedWeaponKey", Control::DropWeapon),
+    ("Hotkeys", "iEquipLastWeaponKey", Control::LastWeapon),
+    ("Hotkeys", "iExitGameKey", Control::ExitGame),
+    ("Hotkeys", "iExitToMainMenuKey", Control::ExitToMainMenu),
+    ("Hotkeys", "iHideHUDKey", Control::HideHud),
+    ("Hotkeys", "iHolsterWeaponKey", Control::HolsterWeapon),
+    ("Hotkeys", "iOpenLocalMapKey", Control::OpenLocalMap),
+    ("Hotkeys", "iOpenMapKey", Control::OpenWorldMap),
+    ("Hotkeys", "iOpenQuestsKey", Control::OpenQuests),
+    ("Hotkeys", "iOpenRadioKey", Control::OpenRadio),
+    ("Hotkeys", "iRadioVolumeDownKey", Control::RadioVolumeDown),
+    ("Hotkeys", "iRadioVolumeUpKey", Control::RadioVolumeUp),
+    ("Hotkeys", "iRepeatActivateKey", Control::RepeatActivate),
+    ("Hotkeys", "iSkipRadioSongKey", Control::SkipRadioSong),
+    ("Hotkeys", "iToggleCrosshairKey", Control::ToggleCrosshair),
+    ("Hotkeys", "iToggleMenusKey", Control::ToggleMenus),
+    ("Hotkeys", "iTogglePipboyLightKey", Control::ToggleLight),
+    ("Hotkeys", "iToggleSmoothCameraKey", Control::SmoothCamera),
+    ("Hotkeys", "iToggleSneakIndicatorKey", Control::ToggleSneakLabel),
+    ("Hotkeys", "iToggleTrueIronSightsKey", Control::ToggleIronSights),
+    ("Save Manager", "iIncrementalSaveKey", Control::SlotSave),
+    ("Save Manager", "iReloadCurrentSaveKey", Control::ReloadSave),
+];
+
+/// Give the optional controls the keys of the player's Stewie's Tweaks file: one with no
+/// input of its own, a key no other control has. What the player binds here stands.
+pub fn take_stewie_keys(ini: &fnv_game::stewie_inis::StewieIniMap, b: &mut Bindings) -> Vec<String> {
+    let mut taken = Vec::new();
+    for &(section, name, c) in STEWIE_KEYS {
+        if section == "Save Manager" && ini.get_bool("Tweaks", "bImprovedAutosave") != Some(true) {
+            continue;
+        }
+        let Some(key) = ini.get_i32(section, name).and_then(|v| u8::try_from(v).ok()).filter(|v| *v != 0).and_then(dik_key) else { continue };
+        if b.get(c) != Binding::default() {
+            continue;
+        }
+        if let Some((other, _)) = b.all().find(|(o, x)| x.key == Some(key) && !o.in_glance()) {
+            taken.push(format!("{} not on {}: {} has it", Bindings::name(c), key_name(key).unwrap_or("?"), Bindings::name(other)));
+            continue;
+        }
+        b.set(c, Binding { key: Some(key), mouse: None });
+        taken.push(format!("{} on {}", Bindings::name(c), key_name(key).unwrap_or("?")));
+    }
+    taken
+}
+
+/// Startup, after [`apply_stored`]: [`take_stewie_keys`] in a session that plays a mod
+/// manager's list. The keys are for this session; nothing is written.
+pub fn apply_stewie_keys(b: Option<ResMut<Bindings>>) {
+    let start = fnv_game::stewie_inis::load_start_values();
+    let Some(mut b) = b.filter(|_| start.base) else { return };
+    let taken = take_stewie_keys(&start.map, &mut b);
+    if !taken.is_empty() {
+        info!("controls: from nvse_stewie_tweaks.ini: {}", taken.join(", "));
     }
 }
 
@@ -2198,7 +2268,7 @@ impl ControlHold {
     /// or save a picture [design]. The glance's own controls are read only by the glance.
     pub fn glance_keeps(c: Control) -> bool {
         use Control::*;
-        c.in_glance() || matches!(c, Forward | Back | SlideLeft | SlideRight | Run | AlwaysRun | CrouchSneak | Sprint | Jump | PipBoyGlance | MenuMode | Console | Screenshot | ExitToMainMenu | ExitGame | QuickSave | QuickLoad | ToggleMenus | HideHud | ToggleVisualPreset)
+        c.in_glance() || matches!(c, Forward | Back | SlideLeft | SlideRight | Run | AlwaysRun | CrouchSneak | Sprint | Jump | PipBoyGlance | MenuMode | Console | Screenshot | ExitToMainMenu | ExitGame | QuickSave | QuickLoad | SlotSave | ReloadSave | ToggleMenus | HideHud | ToggleVisualPreset)
     }
 }
 

@@ -45,6 +45,8 @@ pub struct SaveFile {
 pub struct SaveFiles {
     pub saved: Option<SaveFile>,
     pub loaded: Option<SaveFile>,
+    /// The name of whichever came last: the save the game being played stands at.
+    pub active: Option<String>,
 }
 
 /// Batch 4's state that a load clears: the scripts MarkScriptOnLoad marked since it.

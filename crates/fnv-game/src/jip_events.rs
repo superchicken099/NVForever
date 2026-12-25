@@ -483,13 +483,20 @@ impl Game<'_> {
         self.jip_event("playgroup", Some(actor), vec![XVal::Num(f64::from(group))])
     }
 
+    /// Whether a SetOnMenuClickEventHandler handler listens for a click on this tile (see
+    /// [`Game::jip_menu_click`]).
+    pub fn menu_click_heard(&self, menu: &str, path: &str, id: f64) -> bool {
+        self.jip.handlers.iter().any(|h| h.event == "menuclick" && matches!(h.filters.first(), Some(XVal::Str(f)) if click_path_matches(f, menu, path, id)))
+    }
+
     /// SetOnMenuClickEventHandler's event: a tile was clicked (task T8). `menu` is the
     /// menu's name, `path` the tile's full path, `id` its `<id>` (-1 without one), `name`
     /// the name passed. A handler's tile path matches when it is `Menu#<id>` of this tile,
     /// or the tile's path or a path above it [documented: SetOnMenuClickEventHandler,
     /// "a partial path … ANY tile beginning with that path"; hypothesis: compared by
     /// whole segments, without case, `/` and `\` alike]. The handler gets the menu's ID,
-    /// the tile's id and its name in lower case [documented].
+    /// the tile's id and its name in lower case [documented]. A click in the start menu
+    /// finds it open (`Game::over_page_menu`).
     pub fn jip_menu_click(&mut self, menu: &str, path: &str, menu_id: f64, id: f64, name: &str) -> usize {
         if self.jip.handlers.is_empty() {
             return 0;
@@ -499,7 +506,8 @@ impl Game<'_> {
             _ => false,
         };
         let hs = self.jip.handlers.iter().filter(|h| h.event == "menuclick" && h.filters.first().is_some_and(matches)).map(|h| self.jip.attempt(h)).collect();
-        self.jip_run("menuclick", hs, None, vec![XVal::Num(menu_id), XVal::Num(id), XVal::Str(name.to_ascii_lowercase())])
+        let args = vec![XVal::Num(menu_id), XVal::Num(id), XVal::Str(name.to_ascii_lowercase())];
+        self.over_page_menu(menu_id, |g| g.jip_run("menuclick", hs, None, args))
     }
 
     /// SetOnDialogTopicEventHandler's event: `speaker` spoke `info` under `topic`

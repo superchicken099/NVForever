@@ -105,7 +105,8 @@ overlap]. Whether the original lets go of the hold there is open (to observe).
 Open (to observe): whether a disabled key still reaches scripts that do not pass
 `ignoreStatus` (presumably not, given the flag); whether DisableKey/DisableControl last
 across a save and load (ext-save.md lists only DisablePlayerControlsAlt as cleared on
-load); TapKey on a disabled key; whether a tap shows in IsKeyPressed the same frame.
+load, so NVForever keeps them, and the gamepad inputs switched off, for the session
+[hypothesis]); TapKey on a disabled key; whether a tap shows in IsKeyPressed the same frame.
 
 ## 3a. Controller buttons (plugin functions)
 
@@ -143,6 +144,13 @@ is called, `GetDeadZoneLS` defaults to `0.24` and `GetDeadZoneRS` defaults to `0
 staging copy, read-only, `w6d13_22_gamepad_controller_buttons_triggers_sticks_deadzones`
 (`tools/capture/nvse/catalogs/wave6d13_ui_controls_camera_anim.json`):
 `dz(0.24->0.35,0.27->0.40)`; no DLL or source consulted].
+
+**DisableButton**, **DisableTrigger** and **SetStickDisabled** take the input from the game
+and its menus, not from the scripts' own questions: a mod for the original switches the
+V.A.T.S. button off and starts its own action when `IsButtonPressed` says it is down, and a
+mod menu switches every button off while it waits for the one to bind [observed: mods for
+the original]. A button switched off while held reads to the game as let go; switched on
+while held it is held, not newly pressed [design].
 
 ## 4. Session tests
 

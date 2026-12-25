@@ -273,6 +273,8 @@ pub struct Report {
     pub decisions: Vec<Decision>,
     pub duplicates: usize,
     pub warnings: Vec<String>,
+    /// Files' own includes left out because the lists add the same file (menu-xml.md §7).
+    pub left_out: Vec<String>,
 }
 
 impl Report {
@@ -326,6 +328,7 @@ impl Report {
                 d.applied
             )
         }));
+        lines.extend(self.left_out.iter().cloned());
         lines
     }
 }
@@ -528,6 +531,31 @@ mod tests {
     }
 
     #[test]
+    fn a_menus_own_include_of_a_listed_file_is_left_out() {
+        // MCM's own start_menu.xml includes the file UIO's list adds too, by another file.
+        let src = MemSource::default()
+            .with_loose("menus/start.xml", r#"<menu name="StartMenu"><rect name="Column"><include src="mod\\mod.xml"/></rect><include src="includes_start.xml"/></menu>"#)
+            .with_loose("menus/prefabs/includes_start.xml", r#"<include src="Mod\\Mod.xml"/><rect name="Other"/>"#)
+            .with_loose("menus/prefabs/mod/mod.xml", r#"<rect name="Mod"/>"#);
+        let names = |ui: &Ui, root| ui.tile(root).children.iter().map(|&c| ui.tile(c).name.clone()).collect::<Vec<_>>();
+        let mut plain = Ui::new();
+        plain.configure_uio(&src, |_| true);
+        let root = plain.load_menu(&src, "menus/start.xml").unwrap();
+        assert_eq!(names(&plain, root), ["Column", "Mod", "Other"]);
+        assert!(plain.uio.left_out.is_empty());
+        let src = src.with("uio/supported.txt", "mod\\mod.xml:startmenu\ntrue");
+        let mut ui = Ui::new();
+        ui.configure_uio(&src, |_| true);
+        for _ in 0..2 {
+            let root = ui.load_menu(&src, "menus/start.xml").unwrap();
+            assert_eq!(names(&ui, root), ["Column", "Other", "Mod"]);
+        }
+        assert_eq!(ui.uio.left_out.len(), 1, "{:?}", ui.uio.left_out);
+        // One the menu's file puts inside a tile of its own is not the addition's.
+        assert!(ui.find_tile("StartMenu/Column/Mod").is_some());
+    }
+
+    #[test]
     fn prefab_named_targets_whole_fragments_and_templates() {
         let src = fixture().with(
             "uio/public/test.txt",
@@ -559,9 +587,10 @@ mod tests {
 
     #[test]
     fn renderer_tracks_the_addition_not_every_use_of_its_filename() {
-        // [design] A loose prefab may be included normally and by UIO in the same menu.
+        // [design] A loose prefab may be included normally and by UIO in the same menu, the
+        // file's own include of it inside a tile (at the top level the addition takes its place).
         let src = MemSource::default()
-            .with("menus/hud.xml", "<menu name=\"HUD\"><include src=\"same.xml\"/></menu>")
+            .with("menus/hud.xml", "<menu name=\"HUD\"><rect name=\"Holder\"><include src=\"same.xml\"/></rect></menu>")
             .with_loose("menus/prefabs/same.xml", "<include src=\"archived.xml\"/>")
             .with("menus/prefabs/archived.xml", "<rect name=\"Same\"/>")
             .with("uio/public/test.txt", "same.xml::HUD\ntrue");
@@ -570,7 +599,7 @@ mod tests {
         let root = ui.load_menu(&src, "menus/hud.xml").unwrap();
         let children = &ui.tile(root).children;
         assert_eq!(children.len(), 2);
-        assert!(!ui.mod_tile_drawn(children[0], None));
+        assert!(!ui.mod_tile_drawn(ui.tile(children[0]).children[0], None));
         assert!(ui.mod_tile_drawn(children[1], None));
         assert_eq!(ui.mod_added_tiles(root), [children[1]]);
         assert!(matches!(ui.tile(children[1]).origin, Origin::File { loose: false, .. }));

@@ -105,6 +105,14 @@ fn proc_level_refs(g: &mut Game<'_>, level: i32) -> Option<Vec<FormId>> {
     Some(out)
 }
 
+/// GetActorProcessingLevel called on `r`.
+fn own_level(g: &mut Game<'_>, r: FormId) -> f64 {
+    match g.run_query("Begin Function {}\nSetFunctionValue (GetActorProcessingLevel)\nEnd\n", RunCtx { self_ref: Some(r), ..Default::default() }) {
+        Ok(XVal::Num(n)) => n,
+        other => panic!("{r:?}: {other:?}"),
+    }
+}
+
 #[test]
 fn level_zero_excludes_unloaded_package_actors_and_tracks_loaded_relocations_and_created_actors() {
     let f = fixture();
@@ -117,6 +125,9 @@ fn level_zero_excludes_unloaded_package_actors_and_tracks_loaded_relocations_and
     assert_eq!(proc_level_refs(&mut g, 0), Some(vec![ACTOR_LOADED]));
     // Unloaded package actor belongs in level 3 alongside other enabled unloaded placed actors.
     assert_eq!(proc_level_refs(&mut g, 3), Some(vec![ACTOR_FAR_PKG, ACTOR_FAR_IDLE]));
+    // Asked of one actor: the same, a disabled one has none, the player is level 0.
+    let levels = [ACTOR_LOADED, ACTOR_DISABLED, ACTOR_FAR_PKG, ACTOR_FAR_IDLE, FormId::PLAYER_REF].map(|r| own_level(&mut g, r));
+    assert_eq!(levels, [0.0, -1.0, 3.0, 3.0, 0.0]);
     // Levels 1, 2, and unsupported -1 return ar_Null.
     assert_eq!(proc_level_refs(&mut g, 1), None);
     assert_eq!(proc_level_refs(&mut g, 2), None);
@@ -200,6 +211,18 @@ fn assert_same_as_walks(g: &mut Game<'_>, when: &str) {
     assert_eq!(proc_level_refs(g, 0), (!level_zero.is_empty()).then_some(level_zero), "GetActorsByProcessingLevel 0, {when}");
     let level_three = level_three_by_walk(g);
     assert_eq!(proc_level_refs(g, 3), level_three, "GetActorsByProcessingLevel 3, {when}");
+    // Each actor's own level says the same: -1 without a process, else its list's.
+    let high = loaded_processing_actors_by_walk(g);
+    let mut actors: Vec<FormId> = g.world.placed.refs.iter().filter(|(_, p)| matches!(&p.sig, b"ACHR" | b"ACRE")).map(|(r, _)| *r).collect();
+    actors.extend(high.iter().filter(|r| **r >= FormId::FIRST_DYNAMIC));
+    for r in actors {
+        let want = match (g.world.is_enabled(r).unwrap_or(false), high.contains(&r)) {
+            (false, _) => -1.0,
+            (true, true) => 0.0,
+            (true, false) => 3.0,
+        };
+        assert_eq!(own_level(g, r), want, "GetActorProcessingLevel of {r:?}, {when}");
+    }
     for sig in [*b"ACHR", *b"ACRE", *b"REFR"] {
         assert_eq!(super::loaded_refs_of(g, sig), loaded_refs_of_by_walk(g, sig), "{} references, {when}", String::from_utf8_lossy(&sig));
     }

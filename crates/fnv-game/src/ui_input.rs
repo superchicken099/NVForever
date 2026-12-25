@@ -45,7 +45,7 @@ pub fn step(g: &mut Game, menus: &[TileId], input: &Input, measure: &Measure<'_>
     if let Some((from, to)) = report.over {
         if let Some(t) = to.or(from).filter(|&t| g.ui_tree.is_live(t)) {
             let id = menu_id(&g.ui_tree, t);
-            g.jip_event("mouseoverchange", None, vec![XVal::Num(id)]);
+            g.over_page_menu(id, |g| g.jip_event("mouseoverchange", None, vec![XVal::Num(id)]));
             if report.over_by_key {
                 g.jg8_keyboard_selection(id);
             }
@@ -73,7 +73,7 @@ pub fn focus_tile(g: &mut Game, tile: TileId, by_key: bool) -> bool {
     }
     if g.ui_tree.is_live(tile) {
         let id = menu_id(&g.ui_tree, tile);
-        g.jip_event("mouseoverchange", None, vec![XVal::Num(id)]);
+        g.over_page_menu(id, |g| g.jip_event("mouseoverchange", None, vec![XVal::Num(id)]));
         if by_key {
             g.jg8_keyboard_selection(id);
         }
@@ -91,7 +91,7 @@ pub fn notify_focus_tile(g: &mut Game, tile: TileId, by_key: bool) -> bool {
     }
     let _ = g.ui_pointer.focus_tile(&mut g.ui_tree, tile, by_key);
     let id = menu_id(&g.ui_tree, tile);
-    g.jip_event("mouseoverchange", None, vec![XVal::Num(id)]);
+    g.over_page_menu(id, |g| g.jip_event("mouseoverchange", None, vec![XVal::Num(id)]));
     if by_key {
         g.jg8_keyboard_selection(id);
     }

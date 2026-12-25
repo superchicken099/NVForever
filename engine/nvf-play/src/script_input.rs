@@ -21,7 +21,9 @@ pub(crate) struct ScriptInputSet;
 impl Plugin for ScriptInputPlugin {
     fn build(&self, app: &mut App) {
         crate::os_key_layout::capture_main_thread();
-        app.init_resource::<ScriptBlocked>()
+        app.init_resource::<crate::pad::ScriptPads>()
+            .add_systems(PreUpdate, block_pads.in_set(ScriptInputSet).after(script_input))
+            .init_resource::<ScriptBlocked>()
             .add_message::<MouseWheel>()
             .configure_sets(PreUpdate, ScriptInputSet.after(bevy::input::InputSystems))
             // [design, #2200] Scripts see consumed switching presses as absent too.
@@ -467,6 +469,23 @@ fn pad_trigger_value(pad: &crate::pad::device::ActionPad<'_>, button: GamepadBut
     }
 }
 
+/// The gamepad inputs scripts switched off, for the readers of the pads
+/// ([`crate::pad::ScriptPads`]).
+fn block_pads(script: Option<Res<crate::script::ScriptState>>, mut out: ResMut<crate::pad::ScriptPads>) {
+    let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) else {
+        out.set_if_neq(default());
+        return;
+    };
+    let pad = &rt.game.jip2.told.pad;
+    if pad.disabled_buttons == 0 && pad.disabled_triggers == [false; 2] && pad.disabled_sticks == [false; 2] && *out == default() {
+        return;
+    }
+    let buttons = PAD_BITS.iter().filter(|(_, mask)| pad.disabled_buttons & mask != 0).map(|&(b, _)| b);
+    let triggers = [GamepadButton::LeftTrigger2, GamepadButton::RightTrigger2].into_iter().zip(pad.disabled_triggers).filter_map(|(b, off)| off.then_some(b));
+    let all = buttons.chain(triggers).collect();
+    out.set(all, pad.disabled_sticks);
+}
+
 /// Publish live gamepad state across all connected action-filtered pads so controller
 /// queries, `OnButtonDown`/`OnButtonUp`, and `SetOnTriggerDownEventHandler`/
 /// `SetOnTriggerUpEventHandler` (via `Game::jip_keys` in `Game::tick` / `Game::page_tick`)
@@ -477,7 +496,7 @@ fn sync_pad_state(game: &mut fnv_game::game::Game, pads: &crate::pad::ActionPads
     let mut triggers = [0.0f32; 2];
     let mut left_stick = Vec2::ZERO;
     let mut right_stick = Vec2::ZERO;
-    for g in pads.iter() {
+    for g in pads.iter_for_scripts() {
         connected = true;
         for &(b, mask) in &PAD_BITS {
             if g.pressed(b) {

@@ -2116,6 +2116,23 @@ fn a_planted_explosive_goes_off_after_the_timer() {
     assert_eq!(g.pickpocket_refusal(victim), Some(fnv_game::pickpocket::Refusal::NotAllowed));
 }
 
+#[test]
+fn an_enemys_pocket_costs_no_karma_with_the_overhauls_option() {
+    let karma = |g: &Game| -> f64 { g.crimes.notes.iter().map(|n| if let fnv_game::crime::Note::Karma { change, .. } = n { *change } else { 0.0 }).sum() };
+    let f = fixture();
+    let (own, player, item) = (FormId(OWN_REF), FormId::PLAYER_REF, FormId(0x0000_4330));
+    // (the option on, the victim an enemy, whether karma is lost)
+    for (on, foe, lost) in [(false, false, true), (false, true, true), (true, false, true), (true, true, false)] {
+        let mut g = game(&f);
+        (g.tweaks.pickpocket_overhaul, g.tweaks.pp_friendly_karma) = (on, on);
+        if foe {
+            assert!(g.attacked_by(own, player), "a grudge");
+        }
+        g.pickpocket_took(own, item, 1);
+        assert_eq!(karma(&g) < 0.0, lost, "option {on}, enemy {foe}");
+    }
+}
+
 /// Plant `blast` on `victim` and run the clock past the timer; the blasts.
 fn plant_and_wait(g: &mut Game, victim: FormId, blast: fnv_game::pickpocket::Explosive) -> Vec<fnv_game::pickpocket::Blast> {
     let rules = fnv_game::pickpocket::Rules::default();

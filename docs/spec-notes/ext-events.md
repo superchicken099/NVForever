@@ -111,7 +111,7 @@ type-check filters on them [documented: User-Defined Event].
 - **Lambdas** work as handlers, block or one-line [documented: SetEventHandler; Lambda].
 - **Session only**: handlers are not saved; they last for the session, so scripts
   register them again when a session starts (GetGameRestarted) [documented:
-  SetEventHandler].
+  SetEventHandler]. A load does not end them, a lambda's neither (ext-save.md §8).
 - Registering the same handler twice with identical event, filters, and priority is
   deduplicated and returns `0` on the duplicate call for both `SetEventHandler` and
   `SetEventHandlerAlt`, firing once per dispatch [observed: 2026-11-24, Fallout: New

@@ -607,6 +607,22 @@ fn format_k_prints_the_keys_name() {
 }
 
 #[test]
+fn ini_values_are_read_without_their_quotation_marks() {
+    let f = fixture();
+    let mut g = game(&f);
+    let mut read = |value: &str, get: &str| {
+        q(&mut g, &format!("SetINIString \"Main:Key\" \"{value}\" \"OwnedMarks.ini\""));
+        q(&mut g, &format!("SetFunctionValue ({get} \"Main:Key\" \"OwnedMarks.ini\")"))
+    };
+    assert_eq!(read("%qOwned.esm%q", "GetINIString"), s("Owned.esm"));
+    assert_eq!(read("'Owned.esm'", "GetINIString"), s("Owned.esm"));
+    assert_eq!(read("%q2.5%q", "GetINIFloat"), XVal::Num(2.5));
+    assert_eq!(read("%qOpen", "GetINIString"), s("\"Open"));
+    assert_eq!(read("A %qB%q C", "GetINIString"), s("A \"B\" C"));
+    assert_eq!(read("%q%q", "GetINIString"), s(""));
+}
+
+#[test]
 fn cached_ini_file_quotes_are_removed_without_changing_default_or_cached_values() {
     let f = fixture();
     let mut g = game(&f);

@@ -16,7 +16,8 @@ pub(super) fn resolve(forms: &CombatForms, chain: &ShotChain, game: Option<&fnv_
     let projectile = chain.projectile.and_then(|requested| {
         let traits = game.and_then(|g| g.projectile_launch_traits(requested));
         let original = traits.map_or(requested, |t| t.original);
-        let mut p = forms.projectiles.get(&original)?.clone();
+        // A clone has its own entry once it is known (`script_record_changes`).
+        let mut p = forms.projectiles.get(&requested).or_else(|| forms.projectiles.get(&original))?.clone();
         if let Some(t) = traits {
             if let Some(speed) = t.speed { p.speed = speed; }
             if let Some(range) = t.range { p.range = range; }

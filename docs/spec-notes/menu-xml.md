@@ -453,6 +453,13 @@ docs/handoff/ui-tile-tree-tasks.md]: `x` `y` `width` `height` `depth` `alpha` `v
   no live children, non-target, plus `<systemcolor>`, explicit `<red>`/`<green>`/`<blue>`,
   or `<brightness>0</brightness>`), so zero visible vanilla `<hotrect>` tiles are newly
   painted [design, #6785].
+  A target with children paints its box as well [observed: the original's files: `box.xml`,
+  a hotrect's body, sets the hotrect's own `alpha` from its `_fill_alpha`, and
+  `computers_menu.xml` gives that 224 for its panel, `hotkey.xml` 80 for its selection].
+  NVForever paints every hotrect with explicit `<alpha>`, no `<filename>` and either a
+  `<red>`/`<green>`/`<blue>` of its own (none of the 253 has one) or a mod as its maker (an
+  injected tile, or one a script made of a template); the original's other highlights wait
+  for the model that draws them (`layout::HOTRECT_FILL`) [design].
 - [design] Image `filename` is passed through (empty if absent); `texatlas` is retained
   as a raw value for later atlas resolution using interface.rs's existing `.tai` reader.
   [hypothesis] Missing `zoom` means 100 percent. [design] Explicit `zoom`, `tile`,
@@ -557,7 +564,11 @@ NVForever's own HUD, from the layout of §3.1.1. What it takes the traits to mea
   heights. Measure an absent height again once no ancestor clips. The HUD checks
   injected sizing after scripts settle and evaluates dependent expressions before
   drawing if sizing changed.
-- [hypothesis] Colour: a tile's own `systemcolor`; else its own non-black
+- `brightness` `&uselocalcolor;` gives the tile its own `red`/`green`/`blue` whatever its
+  `systemcolor` [observed: the comments of the original's `computers_menu.xml`, whose
+  highlighted row's text turns dark so]. It is a number, as files add it up; -1, no level
+  [hypothesis].
+- [hypothesis] Colour otherwise: a tile's own `systemcolor`; else its own non-black
   `red`/`green`/`blue` when it sets any; else the nearest tile above's `systemcolor` (so
   child prefabs that copy missing `red`/`green`/`blue` traits from a parent — evaluating to
   0/0/0 — still inherit an enclosing menu's `systemcolor`, while `&nosystemcolor;` /
@@ -586,7 +597,10 @@ NVForever's own HUD, from the layout of §3.1.1. What it takes the traits to mea
   `iSystemColorHUDAlt*`, radiation.md §6]. `brightness` (clamped to 0–255) scales the
   colour, `alpha` (§3.1.1's product) is its opacity.
 - [hypothesis] Stacking: the pieces draw in order of their summed `depth`, ties in
-  layout order; all over NVForever's HUD and its messages, under the dialogue menu and
+  layout order, but within one panel (a tile directly in the menu) its pictures before its
+  texts [design: ELMO's message log lists its texts before the background they stand on,
+  both at one depth; of the game's own files only select_menu.xml does the like, and none
+  lists a picture to hide a text of its depth]; all over NVForever's HUD and its messages, under the dialogue menu and
   the Pip-Boy [design: `GlobalZIndex` 60]. `clips` crops through a clipping node at the
   clip rectangle.
 - [observed: hud.md §14.1, the font files] The code writes three HUD text tiles' `width`
@@ -1039,8 +1053,14 @@ pages]
     documented: MCM Guide v6, `StartMenu/MCM/*:4` is MCM's fourth child and `*:1/*:2`
     Option2, mcm.md §2.1] (`fnv_ui::Count`, #2298). MCM mods write their pages by these
     places; counted from the last they reached the wrong tiles.
-  Unindexed matching still searches in file order [hypothesis; the pause column's
-  `lb_item_hotrect` read Quit, the last, with GetUIFloat, §10.1: open].
+  **Without an index**, rows the game's code made alike give the last of them, as `:0`
+  [observed: the pause column's `lb_item_hotrect` read Quit, the last, with GetUIFloat,
+  §10.1; Perk Scout's scripts walk the level-up menu's rows as `LUM_Perk`, `LUM_Perk:1`, …
+  with GetUIFloatAlt]; the file's own tiles of one name stay in file order [hypothesis].
+  `GetUIString` counts from the last too [observed: UI Improvements reads the seven
+  attributes of the character menu with it, `:6` Strength, the first, to `:0` Luck], and
+  GetActiveUIComponentFullName's `:N` is counted so [observed: Perk Scout reads one path of
+  it with both].
 - A source written without brackets (`src="parent"`, `src="me"`, `src="sibling"`,
   `src="globals"`, …) is the source it names when no tile bears the name [observed:
   Vanilla UI Plus writes them so throughout its menus; mcm.md §2.5].
@@ -1210,7 +1230,13 @@ this change.
    `menus\options\start_menu.xml`).
 2. **An include the replaced file adds**: MCM's `start_menu.xml` includes
    `includes_StartMenu.xml`, which includes `MCM\MCM.xml`, so other mods can add to the
-   same `includes_` file.
+   same `includes_` file. With UIO, whose own list adds `mcm\mcm.xml` to the start menu,
+   the file's include goes [observed: UIO 2.30's log of the owner's game, 2026-12-14,
+   patching `Options\start_menu.xml`: "Removing duplicate reference
+   'includes_StartMenu.xml'", then the file injected]. [design] `Ui::load_menu` leaves out
+   an include, at the menu's top level and by whatever file it comes, of a file the lists
+   add there too; the including file's other content stays. Twice in the menu, MCM's own
+   check (`StartMenu/MCM:0` and `:1`) told the player of multiple menu entries.
 3. **UIO include lists.** [observed: the data files below, read 2026-10-29 from
    `E:\Games\Viva New Vegas\mods`; no DLL or source read] The lists pair an include
    line with a condition. Folder case varies (`UIO\Public`, `uio\public`, `Menus`).
@@ -1675,6 +1701,48 @@ MCM 1.5 and Just Assorted Mods active, window 1280 x 720), with the pause menu o
     own Back and Defaults, is open.
   - Open: the list's `_count` read 1 here where the original's read 2 with the same
     mod; the main menu's column.
+
+**The pause menu's first page** (2026-12-24). The original's pause menu is its start menu
+the whole time, so mods add to it as it opens: ELMO's scripts put a "notification log"
+button beside the column in the menu-open handler for 1013, and open the log over the menu
+by that button or by its key, the column's `_enabled` turned to 0 meanwhile [observed: its
+scripts and XML]. With a mod's tiles in `StartMenu` NVForever therefore treats the first
+page of its own pause menu as that menu too (nvf-play `tiles::mods::front_tick`) [design]:
+the column traits above are written and the menu-open handlers run on its first frame (once
+an opening: the Mods page after it sends no second one), the scripts' MenuMode 1013 blocks,
+key handlers and delayed calls run each frame, the tiles mods put there are drawn over the
+page and take the pointer, and the menu-close handlers run when the pause menu goes. A
+handler of a click on one, or of the pointer coming over it, finds the start menu open
+(`MenuMode 1013`, `GetActiveMenuMode` 1013, `Game::over_page_menu`), as ELMO's does before
+it opens its log. Not
+drawn there: MCM's tiles, which the Mods entry stands for. Keys and the controller's buttons
+stay the column's; a script's own key handlers hear them as well. With no mod's tiles in the
+start menu, and no handler of clicks on its column, nothing runs under the first page, as
+before. While such a page of a mod's is up (the column's `_enabled` 0), Escape closes it
+[design; what the original does with Escape there is not known]: the column comes back and
+the mods' tiles directly in the start menu that showed only since then get `visible` 0, the
+two traits ELMO's own way back writes. A page that closes itself by the same press (ELMO's
+handler for a controller's B) keeps the pause menu open: for a few frames after such a page
+was up Escape does not leave the menu. Where a mod brings the whole start_menu.xml (MCM
+does), every tile directly in the menu counts as a mod's for this.
+
+Two readings such pages rely on. `globals()`'s `_background_fill_alpha`, 32 in globals.xml,
+reads 193.8 (255 x the INI's `fMenuBackgroundOpacity` of 0.76) in the running original
+[observed on the container's and the tutorial's backgrounds, which copy it]; NVForever
+writes that into the global, so a mod's background is as dark as the game's own. And a
+`wrapwidth` that comes out below zero (ELMO's log takes it from a container that has no
+width) wraps the text inside the window that crops it instead of not at all
+(`fnv_ui::input::mark_open_wraps`) [design].
+
+**The quit question.** The original's asks in `StartMenu/NOGLOW_BRANCH/confirm_container`,
+its choices rows named by their texts (`sMainMenu`, `sExitGameAffirm`, `sCancel`) [observed:
+No Exit to Main Menu's script, which listens for clicks on the column's `lb_item_hotrect`
+and, when the question is up, hides the Main Menu row and moves the others up]. As the
+pause menu's own question opens, NVForever puts those three rows into that box and sends
+the click to the handlers; while it asks, a hidden Main Menu row leaves that choice out of
+its own question too [design]. Clicks on the column's other entries are not sent. The three
+texts are in no plugin: `GetStringGameSetting` answers with the menu files' label for such a
+name (§2.4), as `GetStringSetting` did already.
 
 ### 10.2 MCM.dll's list functions (2026-11-12)
 

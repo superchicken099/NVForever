@@ -85,6 +85,8 @@ pub struct VrActions {
     start: xr::Action<bool>,
     /// What the fingers rest on: a thumb on a button, pad or stick, an index on a trigger.
     thumb_touch: [xr::Action<bool>; 2],
+    /// The thumb on the left stick itself.
+    stick_touch: xr::Action<bool>,
     index_touch: [xr::Action<bool>; 2],
     /// The hands' joints (left, right), where the runtime tracks them.
     trackers: Option<[xr::HandTracker; 2]>,
@@ -132,6 +134,7 @@ impl VrActions {
             set.create_action::<bool>("thumb_left", "Left thumb resting", &[]).map_err(e)?,
             set.create_action::<bool>("thumb_right", "Right thumb resting", &[]).map_err(e)?,
         ];
+        let stick_touch = set.create_action::<bool>("stick_touch_left", "Left thumb on the stick", &[]).map_err(e)?;
         let index_touch = [
             set.create_action::<bool>("index_left", "Left index resting", &[]).map_err(e)?,
             set.create_action::<bool>("index_right", "Right index resting", &[]).map_err(e)?,
@@ -169,6 +172,7 @@ impl VrActions {
             xr::Binding::new(&haptic[0], p("/user/hand/left/output/haptic")?),
             xr::Binding::new(&haptic[1], p("/user/hand/right/output/haptic")?),
         ];
+        touch.push(xr::Binding::new(&stick_touch, p("/user/hand/left/input/thumbstick/touch")?));
         for (hand, side, faces) in [(0, "left", ["x", "y"]), (1, "right", ["a", "b"])] {
             for part in ["thumbstick", "thumbrest", faces[0], faces[1]] {
                 touch.push(xr::Binding::new(&thumb_touch[hand], p(&format!("/user/hand/{side}/input/{part}/touch"))?));
@@ -232,6 +236,7 @@ impl VrActions {
             row!(index_touch[0], "/user/hand/left/input/trigger/touch"),
             row!(index_touch[1], "/user/hand/right/input/trigger/touch"),
             row!(thumb_touch[0], "/user/hand/left/input/thumbstick/touch"),
+            row!(stick_touch, "/user/hand/left/input/thumbstick/touch"),
             row!(thumb_touch[0], "/user/hand/left/input/dpad_up/touch"),
             row!(thumb_touch[0], "/user/hand/left/input/dpad_down/touch"),
             row!(thumb_touch[0], "/user/hand/left/input/dpad_left/touch"),
@@ -316,7 +321,7 @@ impl VrActions {
         }).flatten();
         info!("VR: hand tracking {}", if trackers.is_some() { "asked for (each finger by itself)" } else { "not offered (the fingers follow what they rest on)" });
         info!("VR: controller actions ready (Touch, Index and simple controller bindings suggested)");
-        Ok(Self { set, haptic, move_stick, turn_stick, trigger_r, trigger_l, grip_r, grip_l, a, b, x, y, click_l, click_r, menu, view, start, thumb_touch, index_touch, trackers, dpad, aim_r, aim_l, space_r, space_l, palm_r, palm_l, palm_space_r, palm_space_l })
+        Ok(Self { set, haptic, move_stick, turn_stick, trigger_r, trigger_l, grip_r, grip_l, a, b, x, y, click_l, click_r, menu, view, start, thumb_touch, stick_touch, index_touch, trackers, dpad, aim_r, aim_l, space_r, space_l, palm_r, palm_l, palm_space_r, palm_space_l })
     }
 }
 
@@ -342,6 +347,8 @@ pub struct VrInput {
     pub squeeze_r: f32,
     pub squeeze_l: f32,
     pub thumb_touch: [bool; 2],
+    /// The thumb is on the left stick itself.
+    pub stick_touch: bool,
     pub index_touch: [bool; 2],
     /// Each finger's curl (0 open, 1 closed; thumb to little) from the tracked hand.
     pub tracked: [Option<[f32; 5]>; 2],
@@ -395,6 +402,7 @@ impl VrInput {
         self.view = b(&a.view);
         self.start = b(&a.start);
         self.thumb_touch = [b(&a.thumb_touch[0]), b(&a.thumb_touch[1])];
+        self.stick_touch = b(&a.stick_touch);
         self.index_touch = [b(&a.index_touch[0]), b(&a.index_touch[1])];
         if let Some(t) = &a.trackers {
             for (hand, tracker) in t.iter().enumerate() {
@@ -503,6 +511,29 @@ struct PadState {
     axes: Vec<(GamepadAxis, f32)>,
 }
 
+/// A push of the left stick with the thumb off it under this is not a walking aid's: the
+/// stick springing back, or an aid's rest [design, after the user's StrideWalkReborn 1.1,
+/// whose `fStrideFloor` is 0.3].
+const JOG_FLOOR: f32 = 0.3;
+/// The furthest a thumb's own push goes while the walking aid row is on: it still runs
+/// (`pad::STICK_WALK_BELOW`), and a script that looks for a full push does not take it for
+/// jogging [observed: FNVVR Reborn gives the game 0.86 to 0.92 for a run by hand and 1.0 for
+/// StrideS with that proxy; the user's "StrideS Sprint" script sprints from 0.97].
+const THUMB_MOST: f32 = 0.92;
+
+/// The left stick under the Jog in place row (`VrComfort::jog_in_place`): with the thumb
+/// `on` it at most [`THUMB_MOST`] of the way, with the thumb off it a push over
+/// [`JOG_FLOOR`] all the way.
+fn walking_aid(stick: Vec2, on: bool) -> Vec2 {
+    if on {
+        stick.clamp_length_max(THUMB_MOST)
+    } else if stick.length() > JOG_FLOOR {
+        stick.normalize()
+    } else {
+        stick
+    }
+}
+
 fn feed_gamepad(
     mut commands: Commands,
     vr: Res<VrInput>,
@@ -537,9 +568,10 @@ fn feed_gamepad(
     // `vrApplyLootListScroll`).
     let list_left = (playing && nvf_play::quick_loot::holds_input()).then(nvf_play::activate::prompt_at_left);
     let still = playing && super::body::eating(script.as_deref());
+    let walk = if playing && comfort.jog_in_place { walking_aid(vr.move_stick, vr.stick_touch) } else { vr.move_stick };
     let axes = [
-        (GamepadAxis::LeftStickX, if still { 0.0 } else { dead(vr.move_stick.x) }),
-        (GamepadAxis::LeftStickY, if still || list_left == Some(true) { 0.0 } else { dead(vr.move_stick.y) }),
+        (GamepadAxis::LeftStickX, if still { 0.0 } else { dead(walk.x) }),
+        (GamepadAxis::LeftStickY, if still || list_left == Some(true) { 0.0 } else { dead(walk.y) }),
         // Turning is this module's while playing (steps); menus scroll with it.
         (GamepadAxis::RightStickX, if playing { 0.0 } else { dead(vr.turn_stick.x) }),
         (GamepadAxis::RightStickY, if playing { 0.0 } else { dead(vr.turn_stick.y) }),
@@ -1539,6 +1571,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_walking_aid_pushes_the_stick_all_the_way_and_a_thumb_a_little_less() {
+        let at = |x: f32, y: f32, on| super::walking_aid(Vec2::new(x, y), on);
+        assert!((at(0.0, 1.0, true).length() - super::THUMB_MOST).abs() < 1e-6);
+        assert_eq!(at(0.0, 0.5, true), Vec2::new(0.0, 0.5), "a light push is as it is");
+        assert!((at(0.3, 0.4, false).length() - 1.0).abs() < 1e-6, "jogging, whatever its pace");
+        assert_eq!(at(0.0, 0.2, false), Vec2::new(0.0, 0.2), "the stick at rest");
+        assert!(super::THUMB_MOST > nvf_play::pad::STICK_WALK_BELOW, "the thumb still runs");
+    }
 
     #[test]
     fn two_hands_aim_along_the_line_between_them_keeping_the_roll() {

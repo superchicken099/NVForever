@@ -336,6 +336,30 @@ at the same view size). That is the work of each migration task, not guessed up 
      switch of its own, `[UI] VatsMenuFile` (on unless set to 0; the engine-drawn screen is
      its fallback), since VATS is no `Game::menu` here and the file is built only while
      that screen is up [design: `tiles/vats_menu.rs`, vats-classic.md §11].
+   - **Mods switch menus on.** Without a `TileMenus=` line a menu is drawn from its file
+     when a mod needs it to be: a loose copy of the file or its includes (#6769,
+     `TileMenus::auto_enable_mod_overrides`), or an entry of a UIO list that holds and names
+     the menu (`TileMenus::enable_injected`, once the lists are read) [design]. The
+     hand-built drawing would leave the mod's tiles out: Sleep Wait Hardcore Needs' figures
+     (`SleepWaitMenu`), UI Improvements' description box (`CharGenMenu`). The HUD is not
+     switched by a list, since step 2 draws the tiles over it.
+   - **Mods' tiles over menus with no tile drawing** [design: `tiles/mod_overlay.rs`]: the
+     two terminal menus (`HackingMenu`, `ComputersMenu`) and the casino's (`BlackJackMenu`,
+     `RouletteMenu`, `SlotMachineMenu`, `CaravanMenu`). The tiles mods added are drawn over
+     the hand-built page by the `locus` rule, and only they take the pointer; the keys reach
+     them as in every tile menu. A terminal's are painted into the terminal's own picture
+     (its canvas is the menu's 960 x 720 units), so they are on the monitor on a flat screen
+     and on the terminal in the room in VR, the laser on them; the casino's lie over the
+     window's page.
+   - **A mod's page in place of the terminal's.** The open terminal follows its file
+     (`terminal.rs` `follow_file`): while a mod hides `hacking_depth_rect` or
+     `computers_depth_rect` (WordleHack, whose own word game then stands there) the
+     hand-built page and its input step aside, and only Esc, Tab and the controller's B are
+     the terminal's, to leave it; `hacking_intro_rect` counts as over from the start; the
+     menu's `user2` set to 1 is the lockout screen; and a menu closed by a script
+     (`CloseActiveMenu`) closes the terminal, with a terminal activated in the same moment
+     opened next [observed: the traits WordleHack's UIO files and scripts use; design: the
+     rest].
    - The game rules stay where they are (`menu::model`, `pipboy::items`,
      `wait::model`, …). Only the view changes: the model writes `io()` traits and
      template rows, input comes back as clicked tiles.

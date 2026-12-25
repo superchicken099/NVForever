@@ -18,6 +18,9 @@ use rand_core::SeedableRng;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod session_edits;
+mod session_lambdas;
+
 /// The last hit an actor took (`crate::combat`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LastHit {
@@ -3467,9 +3470,9 @@ pub struct Session {
     handlers: Vec<Handler>,
     /// JIP `SetOn*EventHandler` registrations of loaded plugin `SCPT` records
     /// (`SetOnRagdollEventHandler` is flushed on every load [documented: GECK Wiki
-    /// SetOnRagdollEventHandler]; other non-ragdoll loaded-`SCPT` handlers carry across
-    /// same-session loads [hypothesis; design: excludes lambdas, `CompileScript` handles,
-    /// array filters, and dynamic `0xFF` ref filters]).
+    /// SetOnRagdollEventHandler]; other non-ragdoll handlers of loaded `SCPT` records, and
+    /// of lambdas in them, carry across same-session loads [hypothesis; design: excludes
+    /// `CompileScript` handles, array filters, and dynamic `0xFF` ref filters]).
     jip_handlers: Vec<crate::jip_events::JipHandler>,
     /// SetGameMainLoopCallback's callbacks of function scripts without flag 8
     /// [documented: SetGameMainLoopCallback, 8 "auto-remove on load game"; observed:
@@ -3478,6 +3481,11 @@ pub struct Session {
     /// Registrar provenance for carried `jip_handlers` / `main_loop` entries plus the prior `JipEvents.seq`.
     jip_registrars: std::collections::HashMap<u64, std::sync::Arc<crate::jip_provenance::Registrar>>,
     jip_seq: u64,
+    /// The handlers' lambdas and the temporary variables.
+    lambdas: session_lambdas::SessionLambdas,
+    /// Scripts' changes to plugin forms, by the stores that hold them.
+    edits: session_edits::SessionEdits,
+    inputs_off: session_edits::InputsOff,
     restarted_seen: BTreeSet<String>,
     drivables_horses: crate::drivables::DrivablesHorses,
     handler_seq: u64,
@@ -3719,10 +3727,10 @@ impl<'a> Game<'a> {
         // JIP LN's write for JIP Companions Command & Control's MCM page (`crate::jip_ccc`).
         crate::jip_ccc::write_globals(&data.load_order, &mut world);
         // Stewie Tweaks modular override folders (`Data\NVSE\Plugins\Tweaks\INIs\*.ini`
-        // and `Data\NVSE\Plugins\Tweaks\GameSettings\*.ini`): no-op when absent or empty.
+        // and `Data\NVSE\Plugins\Tweaks\GameSettings\*.ini`): no-op when absent or empty;
+        // under a mod manager's list the base INI beneath them.
         let mut tweaks = crate::tweaks::Tweaks::default();
-        let (_, modular_tweaks) = crate::stewie_inis::load_modular_inis_from_data();
-        crate::stewie_inis::apply_modular_tweaks_to_game(&modular_tweaks, &mut tweaks);
+        crate::stewie_inis::apply_modular_tweaks_to_game(&crate::stewie_inis::load_start_values().map, &mut tweaks);
         crate::stewie_inis::apply_modular_game_settings_to_world(&mut world);
         // ppNVSE / VanillaPlugins+ Devkit text files (`Data/Devkit/`): no-op when absent.
         let mut pp = crate::nvse_pp::PpState::default();
@@ -6138,18 +6146,19 @@ impl<'a> Game<'a> {
 
     /// What lasts for the session across a load (task E3): the SetEventHandler
     /// registrations [documented: they last for the session; SetEventHandlerAlt ones are
-    /// flushed on every load] of function scripts with filters that are not arrays (a
-    /// lambda or an array belongs to the old game's state, so those go [hypothesis]), and
-    /// which scripts saw GetGameRestarted.
+    /// flushed on every load] of function scripts and of plugin scripts' lambdas, with
+    /// filters that are not arrays (an array belongs to the old game's state, so those go
+    /// [hypothesis]), the temporary variables ([`session_lambdas`]), the changes to plugin
+    /// forms ([`session_edits`]), and which scripts saw GetGameRestarted.
     pub fn take_session(&mut self) -> Session {
         let mut session = Session::default();
-        let handlers = self
+        let handlers: Vec<Handler> = self
             .handlers
             .iter()
             .filter(|h| !h.alt)
             // Drivables flushes its event handlers on load (author guide, Events).
             .filter(|h| !h.event.starts_with("drv:on"))
-            .filter(|h| self.session_function(&h.func))
+            .filter(|h| self.session_callable(&h.func))
             .filter(|h| h.filters.iter().all(|(_, v)| !matches!(v, fnv_script::vm::XVal::Array(_))))
             .cloned()
             .collect();
@@ -6159,12 +6168,13 @@ impl<'a> Game<'a> {
             .iter()
             // SetOnRagdollEventHandler is flushed on every game load [documented: GECK
             // Wiki SetOnRagdollEventHandler]; other JIP SetOn*EventHandler registrations
-            // of loaded plugin SCPT records carry across same-session loads [hypothesis;
-            // design: excludes lambdas, CompileScript handles, array filters, and dynamic
-            // 0xFF ref filters].
+            // of loaded plugin SCPT records and of lambdas in them carry across same-session
+            // loads [hypothesis; design: excludes CompileScript handles, array filters, and
+            // dynamic 0xFF ref filters].
             .filter(|h| {
                 h.event != "ragdoll"
-                    && matches!(&h.func, fnv_script::vm::XVal::Ref(id) if self.data.script(FormId(*id)).is_some())
+                    && matches!(&h.func, fnv_script::vm::XVal::Ref(id) if self.data.script(FormId(*id)).is_some() || self.lambda_slots.contains_key(id))
+                    && self.session_callable(&h.func)
             })
             .filter(|h| {
                 h.filters.iter().all(|v| {
@@ -6186,6 +6196,7 @@ impl<'a> Game<'a> {
             })
             .collect();
         let (jip_registrars, jip_seq) = self.jip.take_session_registrars(&jip_handlers, &main_loop);
+        let lambdas = self.take_session_lambdas(handlers.iter().map(|h| &h.func).chain(jip_handlers.iter().map(|h| &h.func)));
         let pp = self.pp_take_session();
         session.drivables_horses = std::mem::take(&mut self.other.drivables.horses);
         let sr_registered = self.sr.take_registered();
@@ -6227,13 +6238,17 @@ impl<'a> Game<'a> {
             .into_iter()
             .filter(|(id, _)| (id.0 >> 24) != 0xFF)
             .collect();
-        Session { handlers, jip_handlers, main_loop, jip_registrars, jip_seq, restarted_seen: std::mem::take(&mut self.restarted_seen), handler_seq: self.handler_seq, pp, itr_kept: std::mem::take(&mut self.other.itr.kept), temp_particles: self.take_temp_particle_requests(), sr_registered, jip_kept: std::mem::take(&mut self.jip.kept), dialogue_edits: self.dialogue_edits.for_session(), save_files: std::mem::take(&mut self.save_files), kept_calls: self.take_kept_calls(), list_edits: std::mem::take(&mut self.list_edits), owner_ranks: std::mem::take(&mut self.other.owner_ranks), destruction: std::mem::take(&mut self.other.jip6.destruction), perk_edits: std::mem::take(&mut self.lu3.perk_edits), ref_radius: std::mem::take(&mut self.other.lutana.ref_radius), radiation: std::mem::take(&mut self.showoff.radiation), terminal_password_notes: std::mem::take(&mut self.terminals.password_notes), package_overrides, zone_changes: std::mem::take(&mut self.other.zone_changes), base_field_overrides, acbs_flags, power_armor, playable_overrides, drivables_encounters: std::mem::take(&mut self.other.drivables.encounters), drivables_references: std::mem::take(&mut self.other.drivables.references), drivables_specs: std::mem::take(&mut self.other.drivables.lifecycle_specs), jippp_nodes, ..session }
+        Session { handlers, jip_handlers, main_loop, jip_registrars, jip_seq, lambdas, edits: self.take_session_edits(), inputs_off: self.inputs_off(), restarted_seen: std::mem::take(&mut self.restarted_seen), handler_seq: self.handler_seq, pp, itr_kept: std::mem::take(&mut self.other.itr.kept), temp_particles: self.take_temp_particle_requests(), sr_registered, jip_kept: std::mem::take(&mut self.jip.kept), dialogue_edits: self.dialogue_edits.for_session(), save_files: std::mem::take(&mut self.save_files), kept_calls: self.take_kept_calls(), list_edits: std::mem::take(&mut self.list_edits), owner_ranks: std::mem::take(&mut self.other.owner_ranks), destruction: std::mem::take(&mut self.other.jip6.destruction), perk_edits: std::mem::take(&mut self.lu3.perk_edits), ref_radius: std::mem::take(&mut self.other.lutana.ref_radius), radiation: std::mem::take(&mut self.showoff.radiation), terminal_password_notes: std::mem::take(&mut self.terminals.password_notes), package_overrides, zone_changes: std::mem::take(&mut self.other.zone_changes), base_field_overrides, acbs_flags, power_armor, playable_overrides, drivables_encounters: std::mem::take(&mut self.other.drivables.encounters), drivables_references: std::mem::take(&mut self.other.drivables.references), drivables_specs: std::mem::take(&mut self.other.drivables.lifecycle_specs), jippp_nodes, ..session }
     }
 
     /// Take over what lasts for the session ([`Game::take_session`]).
     pub fn put_session(&mut self, s: Session) {
-        self.handlers = s.handlers;
-        self.put_jip_session(s.jip_handlers, s.main_loop, s.jip_registrars, s.jip_seq);
+        self.put_session_edits(s.edits);
+        self.put_inputs_off(s.inputs_off);
+        let names = self.put_session_lambdas(s.lambdas);
+        self.handlers = s.handlers.into_iter().filter_map(|h| Some(Handler { func: names.func(h.func)?, ..h })).collect();
+        let jip_handlers = s.jip_handlers.into_iter().filter_map(|h| Some(crate::jip_events::JipHandler { func: names.func(h.func)?, ..h })).collect();
+        self.put_jip_session(jip_handlers, s.main_loop, s.jip_registrars, s.jip_seq);
         self.restarted_seen = s.restarted_seen;
         self.handler_seq = s.handler_seq;
         self.pp_put_session(s.pp);
@@ -7436,6 +7451,22 @@ impl<'a> Game<'a> {
         self.page_menu = before;
     }
 
+    /// Runs `what`, the handlers of a click on or a pointer over a tile of the menu with
+    /// this ID, with the start menu (1013) open for `MenuMode` and `GetActiveMenuMode`: the
+    /// pointer reaches its tiles between two [`Game::page_tick`]s, where the page standing
+    /// in for it is not the open menu [observed: menu-xml.md §10.1, the original's pause
+    /// menu reads 1013 throughout; ELMO's button asks it before it opens its log]. Other
+    /// menus, open in their own right, are left as they are.
+    pub(crate) fn over_page_menu<R>(&mut self, menu_id: f64, what: impl FnOnce(&mut Self) -> R) -> R {
+        let before = self.page_menu;
+        if menu_id == f64::from(menus::START) {
+            self.page_menu = Some(menus::START);
+        }
+        let out = what(self);
+        self.page_menu = before;
+        out
+    }
+
     /// The page standing in for the original's menu `code` opened or closed (the pause
     /// menu's Mods page for the start menu, 1013): JIP's menu-open or menu-close handlers
     /// for that code run, with `MenuMode <code>` true, and the open menu is left as it is
@@ -7474,7 +7505,7 @@ impl<'a> Game<'a> {
         if self.menu != Some(code) {
             // ShowBarterMenu can reach this before the engine consumes its request.
             // Prepare at dispatch so both callers see evaluated tiles in their handlers.
-            if matches!(code, menus::CONTAINER | menus::BARTER) {
+            if matches!(code, menus::CONTAINER | menus::BARTER | menus::LEVEL_UP) {
                 let report = crate::ui_loading::prepare_opening(self, code);
                 for change in report.changes {
                     tracing::info!("ui: {change}");
@@ -7482,6 +7513,9 @@ impl<'a> Game<'a> {
                 for warning in report.warnings {
                     tracing::warn!("ui: {warning}");
                 }
+            }
+            if code == menus::LEVEL_UP {
+                crate::levelup_tiles::opening(self);
             }
             self.menu = Some(code);
             self.hud_cursor_menu_opened();

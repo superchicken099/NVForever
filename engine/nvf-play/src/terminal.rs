@@ -169,6 +169,13 @@ pub struct TerminalPointer {
     pub canvas: Option<Vec2>,
 }
 
+/// The open menu's file hides the page drawn here by hand: a mod has put one of its own in
+/// its place (another hacking game, its tiles drawn by `crate::tiles::mod_overlay`). The
+/// screen keeps its ground and its scanlines, and the keys and the pointer are the mod's,
+/// but for leaving the terminal ([`follow_file`]).
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModPage(pub bool);
+
 /// Test aid `power`: the engine clicks the monitor's power button.
 #[derive(Resource, Default)]
 pub struct PowerAid(pub bool);
@@ -510,6 +517,7 @@ impl Plugin for TerminalPlugin {
             .init_resource::<TerminalStats>()
             .init_resource::<Words>()
             .init_resource::<TerminalPointer>()
+            .init_resource::<ModPage>()
             .init_resource::<PowerAid>()
             .init_resource::<MenuRows>()
             .init_resource::<TerminalOpening>()
@@ -522,7 +530,7 @@ impl Plugin for TerminalPlugin {
             .add_systems(Startup, (read_words, setup_image, touch::load))
             .add_systems(
                 Update,
-                (run_aid, follow_open, open, backdrop, touch::input, (keys, mouse, apply, leave_for_barter, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))
+                (run_aid, follow_open, open, backdrop, touch::input, (follow_file, keys, mouse, apply, leave_for_barter, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
@@ -712,10 +720,18 @@ fn open(
     time: AidTime,
     mut stats: ResMut<TerminalStats>,
     mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>,
-    (mut doors, mut opening_anim): (Option<ResMut<crate::doors::Doors>>, ResMut<TerminalOpening>),
+    (mut doors, mut opening_anim, mut again): (Option<ResMut<crate::doors::Doors>>, ResMut<TerminalOpening>, Local<Option<OpenTerminal>>),
 ) {
-    let Some(asked) = requests.read().last().copied() else { return };
-    if *state.get() != PlayState::Playing || screen.0.is_some() || paused.0 {
+    let playing = *state.get() == PlayState::Playing && screen.0.is_none() && !paused.0;
+    let kept = if playing { again.take() } else { None };
+    let Some(asked) = requests.read().last().copied().or(kept) else { return };
+    // A script closed this menu and activates a terminal before the screen has gone (a
+    // mod's hacking game, once won, opens the terminal it unlocked): it opens then.
+    if screen.0.is_some() && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.menu.is_none()) {
+        *again = Some(asked);
+        return;
+    }
+    if !playing {
         info!("terminal: request for {:08X} ignored, the player is not in the world", asked.reference);
         return;
     }
@@ -849,10 +865,81 @@ pub fn step_cursor(p: &Puzzle, cursor: usize, dx: i32, dy: i32) -> usize {
 /// How long the granted screen stays with the Faster Hacking tweak [design: docs/design/tweaks.md].
 const FAST_GRANTED_SECONDS: f32 = 0.5;
 
-fn keys(keys: crate::pad::ActionButtons<KeyCode>, screen: Res<TerminalScreen>, mut out: MessageWriter<TerminalInput>, mut touch: Option<ResMut<touch::TouchState>>, tweaks: Option<Res<crate::tweaks::TweakSettings>>) {
+/// What the open menu's file says of the page drawn here by hand ([`file_says`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileSays {
+    /// It is the one on the screen.
+    Shown,
+    /// A mod hides it for its own.
+    Hidden,
+    /// A mod's game was lost: the lockout screen.
+    LockedOut,
+}
+
+/// The page against its menu's file, which mods work on: a mod that puts its own page in
+/// place of the terminal's hides the file's (`hacking_depth_rect`, `computers_depth_rect`
+/// [observed: WordleHack's `uio\public\WordleHack.txt` and the two overrides it names]).
+/// Without mods' tiles in the menu the file has no say. The file's boot text
+/// (`hacking_intro_rect`) counts as over from the start: the hand-built page types itself
+/// out and has no such text [design]. The menu's `user2` is its locked-out state
+/// [observed: `hacking_menu.xml`, `hacking_locked_message_rect` shows by it].
+fn file_says(ui: &mut fnv_ui::Ui, page: &Page) -> FileSays {
+    let (menu, rect) = match page {
+        Page::Hacking(_) => ("HackingMenu", "HackingMenu/hacking_depth_rect/visible"),
+        Page::Menu(_) => ("ComputersMenu", "ComputersMenu/computers_depth_rect/visible"),
+        Page::LockedOut(_) => return FileSays::Shown,
+    };
+    if !ui.menu(menu).is_some_and(|m| ui.has_mod_added_tiles(m)) {
+        return FileSays::Shown;
+    }
+    let is = |ui: &fnv_ui::Ui, path: &str| ui.get(path).map(fnv_ui::Value::truthy);
+    if matches!(page, Page::Hacking(_)) {
+        const INTRO: &str = "HackingMenu/hacking_depth_rect/hacking_intro_rect/visible";
+        if is(ui, INTRO) == Some(true) {
+            ui.set_float(INTRO, 0.0);
+        }
+        if is(ui, "HackingMenu/user2") == Some(true) {
+            return FileSays::LockedOut;
+        }
+    }
+    if is(ui, rect) == Some(false) { FileSays::Hidden } else { FileSays::Shown }
+}
+
+/// The open terminal follows its menu, for scripts that work on it: closed by a script
+/// (CloseActiveMenu) it is left, and its file may hide its page ([`ModPage`]) or lock the
+/// player out ([`file_says`]).
+fn follow_file(mut screen: ResMut<TerminalScreen>, mut script: Option<ResMut<ScriptState>>, mut next: ResMut<NextState<PlayState>>, mut mod_page: ResMut<ModPage>) {
+    let mut says = FileSays::Shown;
+    if let (Some(s), Some(rt)) = (screen.0.as_mut(), script.as_mut().and_then(|s| s.rt.as_mut())) {
+        if rt.game.menu.is_none() {
+            leave(&mut next, "a script closed its menu");
+        }
+        says = file_says(&mut rt.game.ui_tree, &s.page);
+        if says == FileSays::LockedOut {
+            let lines = lockout_lines(&rt.game);
+            info!("terminal: locked out by a mod's game: on screen: {} / {}", lines[0], lines[1]);
+            s.page = Page::LockedOut(lines);
+        }
+    }
+    let hidden = says == FileSays::Hidden;
+    if mod_page.0 != hidden {
+        mod_page.0 = hidden;
+        info!("terminal: {}", if hidden { "a mod's page is in place of the terminal's" } else { "the terminal's own page again" });
+    }
+}
+
+fn keys(keys: crate::pad::ActionButtons<KeyCode>, screen: Res<TerminalScreen>, mod_page: Res<ModPage>, mut out: MessageWriter<TerminalInput>, mut touch: Option<ResMut<touch::TouchState>>, tweaks: Option<Res<crate::tweaks::TweakSettings>>) {
     let keys = keys.snapshot();
     use KeyCode::*;
     let Some(s) = screen.0.as_ref() else { return };
+    // A mod's page has the keys, the letters and Backspace among them; Esc and Tab (B on a
+    // controller) leave the terminal as from its own game [design].
+    if mod_page.0 {
+        if keys.any_just_pressed([Escape, Tab]) {
+            out.write(TerminalInput::Exit);
+        }
+        return;
+    }
     if let Some(touch) = touch.as_deref_mut().filter(|t| t.configuring()) {
         if keys.just_pressed(Escape) { touch.close_options(); }
         return;
@@ -902,7 +989,7 @@ fn keys(keys: crate::pad::ActionButtons<KeyCode>, screen: Res<TerminalScreen>, m
 /// The pointer on the screen's canvas ([`TerminalPointer`]) puts the cursor on the dump
 /// character or the menu row under it, and a click enters that.
 fn mouse(
-    (screen, touch): (Res<TerminalScreen>, Res<touch::Settings>),
+    (screen, touch, mod_page): (Res<TerminalScreen>, Res<touch::Settings>, Res<ModPage>),
     buttons: crate::pad::ActionButtons<MouseButton>,
     pointer: Res<TerminalPointer>,
     rows: Res<MenuRows>,
@@ -913,6 +1000,7 @@ fn mouse(
     let buttons = buttons.snapshot();
     let Some(s) = screen.0.as_ref() else { return };
     if touch.enabled { return; } // The accessible flat adapter owns its own hit targets.
+    if mod_page.0 { return; } // The mod's own tiles are what is under it.
     match &s.page {
         Page::Hacking(h) => {
             let under = pointer.canvas.and_then(screen::canvas_index);
@@ -1327,7 +1415,7 @@ type PageShown = (String, f32);
 #[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
-    screen: Res<TerminalScreen>,
+    (screen, mod_page): (Res<TerminalScreen>, Res<ModPage>),
     data: Option<Res<GameData>>,
     script: Option<Res<ScriptState>>,
     mut images: ResMut<Assets<Image>>,
@@ -1347,7 +1435,8 @@ fn draw(
     // picture of it on the window scales (`screen::spawn_backdrop`, #1631).
     let _canvas = crate::interface::original_units();
     let grey = grey_read();
-    let key = screen.0.as_ref().map(|s| (format!("{}:{grey}", view_key(s)), crate::cjk_font::revision()));
+    let hidden = mod_page.0 && !matches!(screen.0.as_ref().map(|s| &s.page), Some(Page::LockedOut(_)));
+    let key = screen.0.as_ref().map(|s| (format!("{}:{grey}:{hidden}", view_key(s)), crate::cjk_font::revision()));
     // A closing screen keeps its picture while it fades (`fade_out`); one opened meanwhile
     // takes its place at once.
     if !fading.is_empty() {
@@ -1404,7 +1493,7 @@ fn draw(
         }
         loaded
     });
-    rows.0 = screen::spawn(&mut commands, image.camera, faces, s, &rt.game, on, grey.then_some(&*read), typed_for, picture.as_ref());
+    rows.0 = screen::spawn(&mut commands, image.camera, faces, s, hidden, &rt.game, on, grey.then_some(&*read), typed_for, picture.as_ref());
 }
 
 /// How long the screen fades out as it closes, seconds [documented:
@@ -1565,6 +1654,50 @@ mod tests {
         }
         let words = vec![Word { text: "LOOTING".into(), len: 7, start: 9, removed: false }, Word { text: "MEETING".into(), len: 7, start: 204, removed: false }];
         Puzzle { chars, address: 0xF650, words, password: 1, attempts: ATTEMPTS, used: Vec::new(), log: Vec::new(), state: GameState::Guessing, rules: Default::default(), guessed: Vec::new() }
+    }
+
+    /// The hacking menu's file with (or without) a mod's rect injected into it. Written for
+    /// this test: only the names scripts use are the game's.
+    fn hacking_file(modded: bool) -> fnv_ui::Ui {
+        let mut src = fnv_ui::MemSource::default()
+            .with("menus/hacking_menu.xml", "<menu name=\"HackingMenu\"><user2>0</user2><rect name=\"hacking_depth_rect\"><visible>&true;</visible><rect name=\"hacking_intro_rect\"><visible>&true;</visible></rect></rect></menu>")
+            .with_loose("menus/prefabs/board.xml", "<rect name=\"board\"><width>10</width></rect>");
+        if modded {
+            src = src.with("uio/public/board.txt", "board.xml::HackingMenu\ntrue");
+        }
+        let mut ui = fnv_ui::Ui::new();
+        ui.configure_uio(&src, |_| false);
+        ui.load_menu(&src, "menus\\hacking_menu.xml").expect("a menu");
+        ui.update();
+        ui
+    }
+
+    #[test]
+    fn a_mods_page_takes_the_terminals_place() {
+        const RECT: &str = "HackingMenu/hacking_depth_rect/visible";
+        const INTRO: &str = "HackingMenu/hacking_depth_rect/hacking_intro_rect/visible";
+        let page = Page::Hacking(Hacking::new(puzzle(), 0));
+        let mut ui = hacking_file(true);
+        assert_eq!(file_says(&mut ui, &page), FileSays::Shown, "a mod's tiles alone do not hide the page");
+        assert_eq!(ui.get_float(INTRO), Some(0.0), "the boot text is over, which mods wait for");
+        ui.set_float(RECT, 0.0);
+        assert_eq!(file_says(&mut ui, &page), FileSays::Hidden);
+        // A terminal the mod leaves to the normal game: its page again.
+        ui.set_float(RECT, 1.0);
+        assert_eq!(file_says(&mut ui, &page), FileSays::Shown);
+        // Lost in the mod's game.
+        ui.set_float("HackingMenu/user2", 1.0);
+        assert_eq!(file_says(&mut ui, &page), FileSays::LockedOut);
+        assert_eq!(file_says(&mut ui, &Page::LockedOut(Default::default())), FileSays::Shown, "the lockout screen stays");
+    }
+
+    #[test]
+    fn without_mods_the_file_has_no_say() {
+        let mut ui = hacking_file(false);
+        ui.set_float("HackingMenu/hacking_depth_rect/visible", 0.0);
+        ui.set_float("HackingMenu/user2", 1.0);
+        assert_eq!(file_says(&mut ui, &Page::Hacking(Hacking::new(puzzle(), 0))), FileSays::Shown);
+        assert_eq!(ui.get_float("HackingMenu/hacking_depth_rect/hacking_intro_rect/visible"), Some(1.0), "nor is it written to");
     }
 
     #[test]

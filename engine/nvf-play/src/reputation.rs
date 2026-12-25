@@ -203,6 +203,7 @@ pub(crate) fn watch(
     mut shown: ResMut<Shown>,
     mut sounds: MessageWriter<PlaySound>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>,
 ) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let g = &mut rt.game;
@@ -230,8 +231,16 @@ pub(crate) fn watch(
         if tweaks.as_ref().is_some_and(|t| t.no_reputation_messages) {
             continue;
         }
-        g.show_box(rep);
         let sound = if fame > f0 { "UIRepGood" } else { "UIRepBad" };
+        // ITR's bSuppressReputation: a corner message in the box's place, the name and the
+        // new title [design: what ITR's says is not known].
+        if let Some(c) = corner.as_deref_mut().filter(|_| g.corner_settings().reputations) {
+            let text = format!("{name}: {}", title_shown(fame, infamy, |n| string_setting(&sim.forms.settings, n)));
+            g.notify_corner_message(&text, face(fame, infamy), f64::from(crate::corner_messages::DEFAULT_SECONDS));
+            c.push(crate::script_events::Note { text, icon: Some(face(fame, infamy).into()), sound: Some(sound), kind: fnv_game::itr_corner::CornerKind::Reputation, ..Default::default() });
+            continue;
+        }
+        g.show_box(rep);
         if let Some(s) = sim.forms.by_edid(sound) {
             sounds.write(PlaySound { sound: s, at: None });
         }

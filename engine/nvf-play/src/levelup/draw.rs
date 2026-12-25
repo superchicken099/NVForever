@@ -232,8 +232,16 @@ fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &View) {
                         }
                     }
                     Page::Perks => {
-                        let color = if r.dim { amber(DIM_ROW) } else { bright };
-                        if r.marked {
+                        let color = match &r.seen {
+                            Some((alpha, _)) => amber(alpha.clamp(0.0, 255.0)),
+                            None if r.dim => amber(DIM_ROW),
+                            None => bright,
+                        };
+                        // A script's own picture in the square's place, or none of it.
+                        let own = r.seen.as_ref().and_then(|(_, mark)| mark.as_deref()).filter(|m| !m.to_ascii_lowercase().ends_with("square_filled.dds"));
+                        if let Some(picture) = own {
+                            c.image(row, picture, at(MARK.x, MARK.y, MARK_SIZE, MARK_SIZE), color, ());
+                        } else if r.seen.as_ref().map_or(r.marked, |(_, mark)| mark.is_some()) {
                             if sharp {
                                 // Sharp: the picture's square in vector (`crate::vector_menu::marker`).
                                 c.drawing(row, &crate::vector_menu::marker(MARK_SIZE), MARK.x, MARK.y, color);

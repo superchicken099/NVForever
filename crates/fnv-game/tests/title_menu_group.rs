@@ -445,13 +445,20 @@ fn cold_load_session_preserves_jip_handlers_and_base_field_overrides() {
     const CONTROL_HITS: u32 = 0xA21;
     const RAGDOLL_HITS: u32 = 0xA22;
     const LAMBDA_HITS: u32 = 0xA23;
+    const LOAD_HITS: u32 = 0xA24;
+    const OWNER_HITS: u32 = 0xA25;
+    const CAPTURED: u32 = 0xA26;
     const TEST_ITEM: u32 = 0xD10;
+    const TEST_WEATHER: u32 = 0xD11;
 
     let globals = [
         (RELOAD_HITS, "ReloadHits"),
         (CONTROL_HITS, "ControlHits"),
         (RAGDOLL_HITS, "RagdollHits"),
         (LAMBDA_HITS, "LambdaHits"),
+        (LOAD_HITS, "LoadHits"),
+        (OWNER_HITS, "OwnerHits"),
+        (CAPTURED, "CapturedLength"),
     ]
     .into_iter()
     .map(|(id, name)| {
@@ -482,6 +489,13 @@ fn cold_load_session_preserves_jip_handlers_and_base_field_overrides() {
 Begin MenuMode
   if GetGameRestarted
     Player.AuxVarSetFlt "*_NumFiles" 42
+    Player.AuxVarSetStr "*_Word" "crane"
+    SetWeatherTraitNumeric SessionTestWeather 15 1234
+    SetEditorID SessionTestItem "RenamedAtTheStart"
+    SetEventHandler "PostLoadGame" (Begin Function {}
+      set LoadHits to LoadHits + 1
+    End)
+    Call ColdMakerUdf 7
     SetValueAlt SessionTestItem 60
     SetOnReloadWeaponEventHandler ColdReloadUdf 1
     SetOnControlDownEventHandler ColdControlUdf 1 7
@@ -490,6 +504,26 @@ Begin MenuMode
       set LambdaHits to LambdaHits + 1
     End) 1
   endif
+End"#,
+        ),
+        source_record(
+            0xB24,
+            "ColdMakerUdf",
+            0,
+            r#"
+int iMade
+string_var sMade
+ref rAdd
+Begin Function {iMade}
+  let sMade := "five5"
+  let rAdd := (Begin Function {}
+    set OwnerHits to OwnerHits + iMade
+  End)
+  SetEventHandler "PostLoadGame" (Begin Function {}
+    Call rAdd
+    set CapturedLength to sv_Length sMade
+  End)
+  Player.AuxVarSetRef "*_Add" rAdd
 End"#,
         ),
         source_record(
@@ -543,12 +577,14 @@ End"#,
         7,
         &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())],
     );
+    let weather = record(b"WTHR", 0, TEST_WEATHER, &[sub(b"EDID", z("SessionTestWeather"))]);
     let bytes = [
         tes4(),
         top(b"NPC_", &player),
         top(b"GLOB", &globals),
         top(b"MISC", &item),
         top(b"SCPT", &sources),
+        top(b"WTHR", &weather),
         top(b"QUST", &quest),
     ]
     .concat();
@@ -580,7 +616,8 @@ End"#,
 
     // 3. Fire reload, control-down, and ragdoll after cold load:
     //    - Named JIP reload & control handlers survive and read preserved SetValueAlt override.
-    //    - SetOnRagdollEventHandler and lambda handlers are flushed on load.
+    //    - SetOnRagdollEventHandler handlers are flushed on load; a plugin script's lambda
+    //      stays, as the script it is written in does.
     restored.weapon_reloaded(FormId::PLAYER_REF, FormId(TEST_ITEM));
     restored.jip_event("controldown", None, vec![XVal::Num(7.0)]);
     restored.jip_event("ragdoll", Some(FormId::PLAYER_REF), Vec::new());
@@ -588,18 +625,37 @@ End"#,
     assert_eq!(value(&restored, RELOAD_HITS), 1.0, "named SetOnReloadWeaponEventHandler + base override survive cold load");
     assert_eq!(value(&restored, CONTROL_HITS), 1.0, "named SetOnControlDownEventHandler survives cold load");
     assert_eq!(value(&restored, RAGDOLL_HITS), 0.0, "SetOnRagdollEventHandler is flushed on load");
-    assert_eq!(value(&restored, LAMBDA_HITS), 0.0, "lambda JIP handlers are flushed on load");
+    assert_eq!(value(&restored, LAMBDA_HITS), 1.0, "a plugin script's lambda JIP handler survives cold load");
 
-    // 4. Temporary `*_NumFiles` AuxVar clears on load (ext-save.md §7), while SetValueAlt base-form override survives.
+    // The start menu's SetEventHandler lambdas hear the load that follows, over the quest's
+    // variables or the ones their function script left them, a lambda and a string among them.
+    assert_eq!(restored.dispatch_event("PostLoadGame", vec![XVal::Num(1.0)], None), 2);
+    assert_eq!(value(&restored, LOAD_HITS), 1.0, "a quest script's lambda handler survives cold load");
+    assert_eq!(value(&restored, OWNER_HITS), 7.0, "a function script's lambda keeps its variables");
+    assert_eq!(value(&restored, CAPTURED), 5.0, "a captured string is the new game's own copy");
+    let again = restored
+        .run_query("ref rF\nBegin Function {}\nlet rF := Player.AuxVarGetRef \"*_Add\"\nCall rF\nSetFunctionValue (Player.AuxVarGetStr \"*_Word\")\nEnd\n", RunCtx::default())
+        .unwrap();
+    assert_eq!(again, XVal::Str("crane".into()), "temporary strings survive cold load");
+    assert_eq!(value(&restored, OWNER_HITS), 14.0, "a lambda in a temporary variable is still that lambda");
+
+    // 4. The temporary `*_NumFiles` AuxVar and the SetValueAlt base-form override survive.
     let num_files = restored
         .run_query("Begin Function {}\nSetFunctionValue (Player.AuxVarGetFlt \"*_NumFiles\")\nEnd\n", RunCtx::default())
         .unwrap();
-    assert_eq!(num_files, XVal::Num(0.0), "temporary *_NumFiles AuxVar does not carry across load");
+    assert_eq!(num_files, XVal::Num(42.0), "temporary *_NumFiles AuxVar survives cold load");
 
     let item_val = restored
         .run_query("Begin Function {}\nSetFunctionValue (GetValueAlt SessionTestItem)\nEnd\n", RunCtx::default())
         .unwrap();
     assert_eq!(item_val, XVal::Num(60.0), "SetValueAlt base-form override survives cold load");
+
+    // The other changes to plugin forms stay as well, whichever store holds them.
+    let edits = |g: &mut Game| {
+        ["GetWeatherTraitNumeric SessionTestWeather 15", "GetEditorID SessionTestItem"]
+            .map(|q| g.run_query(&format!("Begin Function {{}}\nSetFunctionValue ({q})\nEnd\n"), RunCtx::default()).unwrap())
+    };
+    assert_eq!(edits(&mut restored), [XVal::Num(1234.0), XVal::Str("RenamedAtTheStart".into())]);
 
     // 5. Fresh-process restore without put_session has neither temp AuxVars nor session overrides.
     let fresh_world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
@@ -612,6 +668,9 @@ End"#,
         .run_query("Begin Function {}\nSetFunctionValue (Player.AuxVarGetFlt \"*_NumFiles\")\nEnd\n", RunCtx::default())
         .unwrap();
     assert_eq!(fresh_files, XVal::Num(0.0), "temporary * AuxVars are not serialized into snapshots");
+    let [fog, id] = edits(&mut fresh);
+    assert_ne!(fog, XVal::Num(1234.0));
+    assert_eq!(id, XVal::Str("SessionTestItem".into()));
 
     clean(&restored);
     clean(&fresh);

@@ -64,8 +64,8 @@ Observed rules:
   variable as its own]. Still open: what makes a variable public rather than private (the
   name rule); the *Auxiliary Variables* page or a GECK-compiled probe from a plugin
   settles it.
-- Temporary means not written to the save [documented by the class names; persistence
-  not probed: it needs a save and a reload].
+- Temporary means not written to the save [documented by the class names; observed:
+  ext-save.md §7]. They last for the session, over a load too (ext-save.md §8).
 
 ## 2. RefMap arrays
 

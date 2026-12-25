@@ -49,6 +49,8 @@ pub struct LevelUpOpen {
     pub count: Option<i32>,
     /// The menu's title in place of `sLevelUpTitleText`'s.
     pub title: Option<String>,
+    /// The skills page leads to the perks (ShowLevelUpMenuEx at a perk level).
+    pub then_perks: bool,
 }
 
 /// The level-up menu as scripts see it: what the engine's menu says each frame, and what
@@ -295,7 +297,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             }
             let n = num(args, 0, -1.0) as i32;
             let count = if n > -1 { n } else { i32::from(crate::levelup::perk_due(g, level)) * crate::levelup::PERKS_PER_LEVEL as i32 };
-            g.showoff.b5.levelup.open_as = Some(LevelUpOpen { perks_only: true, count: Some(count), title: text(args, 1) });
+            g.showoff.b5.levelup.open_as = Some(LevelUpOpen { perks_only: true, count: Some(count), title: text(args, 1), then_perks: false });
             g.showoff.b5.levelup.page = Some(1);
             g.showoff.b5.levelup.points = [0, 0, 0, 0];
             g.open_menu(crate::game::menus::LEVEL_UP);
@@ -314,7 +316,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             if points <= 0 && num(args, 1, 1.0) == 0.0 {
                 return Some(Ok(zero));
             }
-            g.showoff.b5.levelup.open_as = Some(LevelUpOpen { perks_only: false, count: Some(points), title: text(args, 2) });
+            g.showoff.b5.levelup.open_as = Some(LevelUpOpen { perks_only: false, count: Some(points), title: text(args, 2), then_perks: false });
             // The page and the points read at once, in the same script [observed 2026-11-08:
             // showoff5.levelup.skillmenu, ShowSkillMenu 3 then page 0, points 3, allotted 0,
             // perks 0]; the engine keeps them from its first frame on.

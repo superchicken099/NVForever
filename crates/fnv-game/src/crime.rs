@@ -425,12 +425,21 @@ impl Game<'_> {
 
     // ---- karma ---------------------------------------------------------------------
 
+    /// The karma of the actor record `def` of the base `base`: SetBaseKarma's, else its own.
+    pub(crate) fn base_karma(&self, base: FormId, def: &crate::data::ActorDef) -> f64 {
+        match self.field_overrides.get(&(base, "ACBS/karma".into())) {
+            Some(fnv_script::vm::XVal::Num(k)) => *k,
+            _ => def.karma,
+        }
+    }
+
     /// An actor's alignment by its Karma (module notes). For an NPC base (an owner), its
     /// record's karma.
     pub fn alignment(&mut self, r: FormId) -> Alignment {
         let b = self.crime_settings().bounds;
         let karma = if self.data.actors.contains_key(&r) {
-            self.template_source(r, r, |d| d.template_traits).map_or(self.data.actors[&r].karma, |(_, d)| d.karma)
+            let (base, def) = self.template_source(r, r, |d| d.template_traits).unwrap_or((r, &self.data.actors[&r]));
+            self.base_karma(base, def)
         } else {
             actor_value(self, r, KARMA).unwrap_or(0.0)
         };
@@ -443,7 +452,7 @@ impl Game<'_> {
     /// gave no karma, a Fiend and a Powder Ganger holding −500 themselves gave +100,
     /// crime-karma.md §4.1]. [`Game::alignment`] when `r` has no actor base.
     pub fn kill_alignment(&mut self, r: FormId) -> Alignment {
-        let own = base_of(self, r).filter(|_| r != FormId::PLAYER_REF).and_then(|b| self.template_source(b, r, |_| false)).map(|(_, d)| d.karma);
+        let own = base_of(self, r).filter(|_| r != FormId::PLAYER_REF).and_then(|b| self.template_source(b, r, |_| false)).map(|(b, d)| self.base_karma(b, d));
         match own {
             Some(karma) => Alignment::of(karma, self.crime_settings().bounds),
             None => self.alignment(r),

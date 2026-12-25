@@ -29,6 +29,7 @@
 
 pub mod draw;
 pub mod model;
+pub mod tiles;
 
 use crate::chargen;
 use crate::pause::AidTime;
@@ -70,9 +71,18 @@ pub struct LevelUpMenu {
     /// How many lines the description reaches past its box, as last drawn, and the row
     /// it was drawn for (#7553).
     text_most: Option<model::TextReach>,
+    /// The row was chosen with the keys, not the pointer.
+    by_key: bool,
+    /// The menu's tiles as mods' scripts left them ([`tiles`]).
+    seen: Option<fnv_game::levelup_tiles::Seen>,
 }
 
 impl LevelUpMenu {
+    /// The menu is up.
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     /// [design, #2403 / file refs] Read-only page, list position and allocation
     /// progress (`model::LevelUp`); hover and redraw flags do not count.
     pub fn progress(&self) -> Option<impl std::fmt::Debug + '_> {
@@ -179,7 +189,7 @@ impl Plugin for LevelUpPlugin {
             }),
             Err(_) => Vec::new(),
         };
-        app.init_resource::<LevelUpMenu>().insert_resource(LevelUpAid(aid)).add_systems(Update, (sync, input, draw_menu).chain().in_set(PlaySet::Ui).after(chargen::ChargenSet));
+        app.init_resource::<LevelUpMenu>().insert_resource(LevelUpAid(aid)).add_systems(Update, (sync, input, tiles::read, draw_menu).chain().in_set(PlaySet::Ui).after(chargen::ChargenSet));
     }
 }
 
@@ -197,6 +207,7 @@ fn sync(mut st: ResMut<LevelUpMenu>, script: Option<ResMut<ScriptState>>, sim: O
     st.answered = false;
     // Another menu's texts: nothing of them is measured yet.
     st.text_most = None;
+    st.seen = None;
     if !open {
         st.open = None;
         with_game(&mut script, &mut sim, |g| g.showoff.b5.levelup = Default::default());
@@ -219,11 +230,11 @@ fn sync(mut st: ResMut<LevelUpMenu>, script: Option<ResMut<ScriptState>>, sim: O
                 m.to_perks(p);
                 info!("levelup: opened on the perks page alone (ShowPerkMenu), {} to take", ask.count.unwrap_or(1));
             } else {
-                m.perk_due = false;
+                m.perk_due = ask.then_perks;
                 if let Some(n) = ask.count {
                     m.skills.points = n.max(0);
                 }
-                info!("levelup: opened on the skills page alone (ShowSkillMenu), {} points", m.skills.points);
+                info!("levelup: opened by a script on the skills page, {} points, {}", m.skills.points, if m.perk_due { "then the perks" } else { "the last page" });
             }
         }
         g.showoff.b5.levelup.can_exit_early = false;
@@ -361,6 +372,9 @@ fn input(
         }
     }
     let st: &mut LevelUpMenu = &mut st;
+    if live {
+        ops.extend(tiles::script_presses(&mut script, &mut sim).into_iter().map(|op| (op, tiles::SCRIPT)));
+    }
     // The pointer over a button or an arrow draws it lit.
     if let (Some((p, over)), Some(m)) = (hover, st.open.as_mut()) {
         let next = if over { Some(p) } else if m.hover == Some(p) { None } else { m.hover };
@@ -373,6 +387,9 @@ fn input(
         }
     }
     for (op, how) in ops {
+        if matches!(op, Op::Step(_) | Op::Select(_)) {
+            st.by_key = how == "key";
+        }
         if let Some(event) = apply(st, &mut script, &mut sim, op, how) {
             sounds.write(UiSound { menu: UiMenu::LevelUp, event });
         }
@@ -421,6 +438,9 @@ fn apply(st: &mut LevelUpMenu, script: &mut ScriptState, sim: &mut SimState, op:
     }
     if st.answered || st.open.is_none() {
         return None;
+    }
+    if how != tiles::SCRIPT && st.open.as_ref().is_some_and(|m| !tiles::press(m, script, sim, &op)) {
+        return Some(UiEvent::Refused);
     }
     if op == Op::Continue {
         st.dirty = true;
@@ -606,7 +626,10 @@ fn draw_menu(
     if st.answered {
         return;
     }
-    let Some(view) = st.open.as_ref().and_then(|m| with_game(&mut script, &mut sim, |g| m.view(g))) else { return };
+    let Some(mut view) = st.open.as_ref().and_then(|m| with_game(&mut script, &mut sim, |g| m.view(g))) else { return };
+    if let Some((m, seen)) = st.open.as_ref().zip(st.seen.as_ref()) {
+        tiles::show(m, &mut view, seen);
+    }
     let bc = crate::interface::bc_supported(formats.as_deref());
     let st = st.into_inner();
     let kit = st.kit.get_or_make(|| chargen::draw::Kit::load(data.as_deref(), &mut images, bc));

@@ -78,7 +78,8 @@ pub(crate) fn carry_climate_sky(from: &SkyState, s: &mut SkyState, global_value:
 /// and their moon textures (SetMoonTexture): the sky is made again with them, keeping its
 /// weather when the climate changes [hypothesis: the original goes on to the new
 /// climate's weathers from there]. Outdoors only; the worldspace's own climate comes back
-/// when no script wants one.
+/// when no script wants one. The sun's textures and the star model scripts gave the climate
+/// (`Game::climate_look`) are drawn the same way.
 #[allow(clippy::too_many_arguments)]
 pub fn script_sky(
     mut commands: Commands,
@@ -89,6 +90,7 @@ pub fn script_sky(
     sky_entities: Query<Entity, SkyEntity>,
     args: Res<Args>,
     mut failed: Local<Option<u32>>,
+    mut look_read: Local<(u64, u32)>,
 ) {
     let Some(g) = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game) else { return };
     let moons = g.moon_textures();
@@ -127,6 +129,17 @@ pub fn script_sky(
             }
         }
     }
+    // Read again when a script changed a record or the sky's climate is another; a sky made
+    // anew has the record's own look (`sky.look_set`).
+    let now = (g.field_changes_stamp(), sky.climate.form_id);
+    if sky.interior.is_none() && (*look_read != now || !sky.look_set) {
+        *look_read = now;
+        if set_look(&mut sky.climate, g.climate_look(fnv_sim::FormId(now.1))) {
+            info!("sky: climate {:08X} as scripts changed it: sun {:?}, glare {:?}, stars {:?}", now.1, sky.climate.sun_texture, sky.climate.sun_glare_texture, sky.climate.model);
+            remake = true;
+        }
+        sky.look_set = true;
+    }
     if sky.moon_textures != moons {
         info!("sky: moon textures set by a script: {:?}", moons.iter().enumerate().filter_map(|(k, t)| Some((k, t.as_deref()?))).collect::<Vec<_>>());
         sky.moon_textures = moons;
@@ -138,6 +151,19 @@ pub fn script_sky(
         }
         commands.run_system_cached(sky::setup_sky);
     }
+}
+
+/// Put a script's sun texture, glare texture and star model in the climate's place; whether
+/// anything is another file than before.
+fn set_look(climate: &mut fnv_world::sky::Climate, look: [Option<&str>; 3]) -> bool {
+    let mut changed = false;
+    for (own, set) in [&mut climate.sun_texture, &mut climate.sun_glare_texture, &mut climate.model].into_iter().zip(look) {
+        if let Some(set) = set.filter(|s| !own.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(s))) {
+            *own = Some(set.to_string());
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Switch to the travel's worldspace when it is another one (runs before `world::travel`).
@@ -231,4 +257,18 @@ pub(crate) fn switch_to<S: Into<Option<SkyState>>>(
 
     water.clear(commands);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scripts_files_take_the_climates_place() {
+        let mut c = fnv_world::sky::Climate { sun_texture: Some("Sky\\Sun.dds".into()), model: Some("Sky\\Stars.nif".into()), ..Default::default() };
+        assert!(!set_look(&mut c, [None; 3]), "nothing set");
+        assert!(!set_look(&mut c, [Some("sky\\sun.dds"), None, None]), "the same file");
+        assert!(set_look(&mut c, [None, Some("sky\\glare.dds"), Some("sky\\other.nif")]));
+        assert_eq!((c.sun_texture.as_deref(), c.sun_glare_texture.as_deref(), c.model.as_deref()), (Some("Sky\\Sun.dds"), Some("sky\\glare.dds"), Some("sky\\other.nif")));
+    }
 }

@@ -8,6 +8,7 @@ use crate::common;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
+use fnv_game::combat::HitInfo;
 use fnv_game::game::{Game, GameConfig};
 use fnv_game::nav_ask::NavAsk;
 use fnv_game::GameData;
@@ -235,6 +236,26 @@ fn values(g: &mut Game, expr: &str) -> Vec<XVal> {
 
 fn s(v: &str) -> XVal {
     XVal::Str(v.into())
+}
+
+#[test]
+fn an_actor_under_fire_looks_for_no_weapon_by_the_players_combat_ai_tweaks_file() {
+    let f = fixture();
+    let mut g = game(&f);
+    let npc = FormId(NPC_REF);
+    let hit = |g: &mut Game| g.hit(npc, 1.0, HitInfo { attacker: Some(FormId::PLAYER_REF), ..HitInfo::default() });
+    // Without the file nothing is kept.
+    hit(&mut g);
+    assert!(!g.under_fire(npc));
+    // A plugin whose settings are not read here is not reloaded.
+    assert_eq!(num(&mut g, "ReloadPluginConfig \"itr-nvse\""), 0.0);
+    assert!(g.mod_files.write_bytes("Config\\CombatAITweaksNVSE.ini", b"[WeaponPickup]\nfUnderFireCooldown = 1.5\n"));
+    assert_eq!(num(&mut g, "ReloadPluginConfig \"CombatAITweaksNVSE\""), 1.0);
+    assert!(!g.under_fire(npc));
+    hit(&mut g);
+    assert!(g.under_fire(npc));
+    g.time += 1.6;
+    assert!(!g.under_fire(npc));
 }
 
 #[test]

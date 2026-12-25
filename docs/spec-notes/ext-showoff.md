@@ -63,7 +63,7 @@ ran.
   `CombatRequest::Explode { source }` without fabricating a weapon `Cause`), before armour is
   taken off, and deals what the handlers leave, matching the observed pre-armor DT behavior.
 
-## 2a. ShowOff:OnProjectileImpact, ShowOff:OnPreProjectileExplode and ShowOff:OnExplosionHitAnyRef
+## 2a. The projectile, explosion and book events
 
 Forced Entry (a Nuclear Sunset mod) registers all three in its game-mode quest; its gun
 and explosive lock damage runs from them. NVForever accepted the registrations but
@@ -96,6 +96,15 @@ this section).
     A prevented placed charge stays where it is [design]. An impact grenade's step can
     report its Hit before its Explode; the Hit hands the shot's reference to the pending
     hit, so the event uses the reference the shot had before that step [design].
+- **`ShowOff:OnProjectileCreate` and `ShowOff:OnProjectileDestroy`** [documented: ShowOff's
+  changelog on its Nexus page, version 1.46, that they exist; observed: the handlers of Ammo
+  Script Fixes and Critical and Effects]: the calling reference is the projectile, the
+  arguments its owner and its source weapon. Create runs when a shot is fired or a script
+  places a projectile, before the shot flies on, so a handler can still change its weapon or
+  its damage. Destroy runs once, when the shot is over, while its reference is still there.
+- **`ShowOff:OnReadBook`** [documented: the changelog, version 1.65; observed: Perk Scout's
+  handler]: the calling reference is the reader, the argument the book. NVForever runs it for
+  skill books [hypothesis: not for the others].
 - **`IsWeaponRanged` on an item reference.** Forced Entry's projectile roll calls
   `rWeaponInvRef.IsWeaponRanged` on `Player.GetEquippedItemRef 5`. NVForever read a calling
   reference only as an actor (its equipped weapon), so an inventory reference read 0 and

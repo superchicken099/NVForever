@@ -109,6 +109,22 @@ fn arrow_open(text: &str) -> Option<(usize, &str)> {
     Some((at, &t[brace + 1..]))
 }
 
+/// The lambda a line opens, in the arrow form ([`arrow_open`]) or the block one
+/// ([`lambda_open`]).
+fn opened(l: &lex::Line) -> Option<OpenLambda> {
+    let words = |t: &str| t.split(['{', '}', ',', ' ']).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    if let Some((at, inside)) = arrow_open(&l.text) {
+        return Some((l.clone(), l.text[..at].to_string(), words(inside), Vec::new(), true));
+    }
+    let (at, len) = lambda_open(&l.text.to_ascii_lowercase())?;
+    // The parameters are what the braces hold; an arrow after them, `(begin function{} =>`,
+    // is no parameter [observed: LifeAfterDeath.esm ships a CallAfter lambda written so with
+    // compiled bytes, #2275].
+    let after = &l.text[at + len..];
+    let after = after.find('}').map_or(after, |c| &after[..c]);
+    Some((l.clone(), l.text[..at].to_string(), words(after), Vec::new(), false))
+}
+
 /// A lambda [`Gen::take_lambdas`] has open: its first line, the text before its `(`, its
 /// parameters, its lines, and whether it is the arrow form (closed by `)`, not `end)`).
 type OpenLambda = (lex::Line, String, Vec<String>, Vec<lex::Line>, bool);
@@ -310,20 +326,16 @@ impl<'a> Gen<'a> {
         let mut open: Vec<OpenLambda> = Vec::new();
         for l in lines {
             let low = l.text.to_ascii_lowercase();
-            if let Some((at, inside)) = arrow_open(&l.text) {
-                let names = inside.split([',', ' ']).filter(|w| !w.is_empty()).map(str::to_string).collect();
-                open.push((l.clone(), l.text[..at].to_string(), names, Vec::new(), true));
-                continue;
-            }
-            if let Some((at, len)) = lambda_open(&low) {
-                // The parameters are what the braces hold; an arrow after them, `(begin
-                // function{} =>`, is no parameter [observed: LifeAfterDeath.esm ships a
-                // CallAfter lambda written so with compiled bytes, #2275].
-                let after = &l.text[at + len..];
-                let after = after.find('}').map_or(after, |c| &after[..c]);
-                let names = after.split(['{', '}', ',', ' ']).filter(|w| !w.is_empty()).map(str::to_string).collect();
-                let names: Vec<String> = names;
-                open.push((l.clone(), l.text[..at].to_string(), names, Vec::new(), false));
+            let closes = {
+                let t = low.trim_start();
+                match open.last() {
+                    Some(o) if o.4 => t.starts_with(')'),
+                    Some(_) => t.starts_with("end") && t[3..].trim_start().starts_with(')'),
+                    None => false,
+                }
+            };
+            if let Some(o) = opened(&l).filter(|_| !closes) {
+                open.push(o);
                 continue;
             }
             if let Some(end_fn) = bare_lambda_open(&low) {
@@ -337,15 +349,7 @@ impl<'a> Gen<'a> {
                     continue;
                 }
             }
-            let closes = {
-                let t = low.trim_start();
-                match open.last() {
-                    Some(o) if o.4 => t.starts_with(')'),
-                    _ => t.starts_with("end") && t[3..].trim_start().starts_with(')'),
-                }
-            };
-            if closes && !open.is_empty() {
-                let (first, before, names, body, _) = open.pop().unwrap_or_else(|| unreachable!());
+            if let Some((first, before, names, body, _)) = open.pop_if(|_| closes) {
                 let i = self.lambdas.len();
                 self.lambdas.push((names, body));
                 let rest = &l.text[l.text.find(')').map_or(l.text.len(), |p| p + 1)..];
@@ -354,10 +358,20 @@ impl<'a> Gen<'a> {
                 let sep = if before.ends_with(lex::word_char) { " " } else { "" };
                 let text = format!("{before}{sep}__lambda{i}{rest}");
                 let merged = lex::Line { no: first.no, toks: lex::tokens(&text), text };
+                // The call's next argument may be a block lambda too, opened on the line that
+                // closes this one (`end) (begin function {}`) [observed: WordleHack.esm ships
+                // a CallWhile with its two lambdas written so and compiled bytes].
+                if let Some(o) = opened(&merged) {
+                    open.push(o);
+                    continue;
+                }
                 match open.last_mut() {
                     Some(o) => o.3.push(merged),
                     None => out.push(merged),
                 }
+                continue;
+            }
+            if l.text == ")" {
                 continue;
             }
             match open.last_mut() {
@@ -544,6 +558,11 @@ impl<'a> Gen<'a> {
         }
         if let Some(i) = self.env.form(name) {
             return Some(i);
+        }
+        // The Bobby Pin has this name as well, though its record says `Lockpick` [hypothesis:
+        // no plugin holds the name, and MCM Extender's start script writes it for a form].
+        if low == "bobbypin" {
+            return self.env.info(0x0A);
         }
         if name.len() == 8 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
             let g = self.env.local_form(u32::from_str_radix(name, 16).ok()?)?;

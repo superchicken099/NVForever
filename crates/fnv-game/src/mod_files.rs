@@ -667,8 +667,12 @@ impl ModFiles {
     /// a mod's loose `Config` files are in that merge, not in any folder on disk
     /// [observed: Nuclear Sunset's Immersive Fast Travel Encounters, `Lime/Encounters.ini`
     /// in its mod's `config\Lime`, read as missing and its start error box shown].
+    /// A file a script wrote as `Data\...` under the game's folder ([`ModFiles::write_root`])
+    /// is the same file of Data: a mod writes its INI with WriteStringToFile and reads it
+    /// with GetINIFloat [design].
     fn read(&self, rel: &str) -> Option<String> {
-        if let Some(t) = self.written.get(&norm(rel)) {
+        let key = norm(rel);
+        if let Some(t) = self.written.get(&key).or_else(|| self.written.get(&format!("<root>\\data\\{key}"))) {
             return Some(t.clone());
         }
         let rel = rel.replace('/', "\\");
@@ -678,8 +682,10 @@ impl ModFiles {
             lower.strip_prefix("config\\").and_then(|_| on_disk(c, &rel["config\\".len()..]))
         });
         on_disk(Path::new(""), &rel)?;
+        let from_root = r.write.as_ref().and_then(|w| on_disk(&w.join(GAME_ROOT).join("Data"), &rel));
         config
             .into_iter()
+            .chain(from_root)
             .chain(r.disk_roots().into_iter().filter_map(|root| on_disk(root, &rel)))
             .find_map(|p| std::fs::read(p).ok())
             .or_else(|| r.reader.as_ref().and_then(|f| f(&rel)))
@@ -725,7 +731,11 @@ impl ModFiles {
     }
 
     /// A file under the game's own folder (JIP's array files): this session's write,
-    /// else NVForever's copy (its layer's `GameRoot` folder), else the game folder's.
+    /// else NVForever's copy (its layer's `GameRoot` folder), else for a `Data\...` path the
+    /// Data file as every other reader finds it ([`ModFiles::read`]: a Mod Organizer 2
+    /// profile's too), else the game folder's [observed: WordleHack reads its word lists as
+    /// `data\config\wordlehack\...` from its own mod folder; none came, and its game had no
+    /// answer].
     fn read_root(&self, rel: &str) -> Option<String> {
         on_disk(Path::new(""), rel)?;
         let key = format!("<root>\\{}", norm(rel));
@@ -735,8 +745,14 @@ impl ModFiles {
         let rel = rel.replace('/', "\\");
         let r = roots();
         let mine = r.write.as_ref().and_then(|w| on_disk(&w.join(GAME_ROOT), &rel));
+        if let Some(b) = mine.and_then(|p| std::fs::read(p).ok()) {
+            return Some(latin1(&b));
+        }
+        if let Some(t) = data_part(&rel).and_then(|rest| self.read(rest)) {
+            return Some(t);
+        }
         let game = r.read.last().and_then(|d| d.parent()).and_then(|d| on_disk(d, &rel));
-        mine.into_iter().chain(game).find_map(|p| std::fs::read(p).ok()).map(|b| b.iter().map(|&c| c as char).collect())
+        game.and_then(|p| std::fs::read(p).ok()).map(|b| latin1(&b))
     }
 
     /// Write a file of the game's own folder: into NVForever's layer, never the game's
@@ -879,8 +895,7 @@ impl ModFiles {
                 return Some(b);
             }
         }
-        let lower = rel.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("data\\").map(|_| &rel[5..]).filter(|s| !s.is_empty()) {
+        if let Some(rest) = data_part(&rel) {
             let data_key = norm(rest);
             if let Some(b) = self.written_bytes.get(&data_key) {
                 return Some(b.clone());
@@ -941,8 +956,9 @@ impl ModFiles {
     }
 
     /// Size in bytes and the disk file (for its times) of a file under the game's own
-    /// folder: this session's write, else NVForever's copy, else the game folder's
-    /// ([`ModFiles::read_root`]'s order). A session-only write has no disk file.
+    /// folder: this session's write, else NVForever's copy, else the game folder's, else
+    /// for a `Data\...` path the merged Data's file ([`ModFiles::read_root_bytes`]). A
+    /// session-only write and a file of the merge have no disk file.
     pub(crate) fn root_file(&self, rel: &str) -> Option<(u64, Option<PathBuf>)> {
         on_disk(Path::new(""), rel)?;
         let key = format!("<root>\\{}", norm(rel));
@@ -959,9 +975,19 @@ impl ModFiles {
         let r = roots();
         let mine = r.write.as_ref().and_then(|w| find_file(&w.join(GAME_ROOT), rel));
         let game = r.read.last().and_then(|d| d.parent()).and_then(|d| find_file(d, rel));
-        let p = mine.or(game)?;
+        let Some(p) = mine.or(game) else {
+            let rel = rel.replace('/', "\\");
+            let bytes = read_data_file(data_part(&rel)?)?;
+            return Some((bytes.len() as u64, None));
+        };
         Some((std::fs::metadata(&p).ok()?.len(), Some(p)))
     }
+}
+
+/// The part of a game-folder path (`\` between its parts) that lies in Data, if it does.
+fn data_part(rel: &str) -> Option<&str> {
+    let head = rel.get(..5)?;
+    head.eq_ignore_ascii_case("data\\").then(|| &rel[5..]).filter(|rest| !rest.is_empty())
 }
 
 /// Normalize only Config-relative INI names, bounded lexically by Data.
@@ -1046,6 +1072,14 @@ fn ini_section(text: &str, section: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// A value in single or double quotation marks is read without them [documented: Microsoft,
+/// GetPrivateProfileString; Fast Travel Overhaul's location files name their plugin and
+/// form so, for IsModLoaded and GetFormFromMod].
+fn unquoted(value: String) -> String {
+    let inner = |q: char| value.strip_prefix(q).and_then(|s| s.strip_suffix(q)).map(str::to_owned);
+    inner('"').or_else(|| inner('\'')).unwrap_or(value)
 }
 
 /// A cached file value loses one surrounding quote pair [observed: cached-ini-quotes.md].
@@ -1914,7 +1948,7 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
             let Some((s, k)) = text(args, 0).as_deref().and_then(section_key) else { return Some(Ok(zero)) };
             let path = ini_path(g, text(args, 1).as_deref());
             // "Each time" as LU does, through the kept text until a write (`read_ini`).
-            let v = g.mod_files.read_ini(&path).and_then(|t| ini_get(&t, &s, &k));
+            let v = g.mod_files.read_ini(&path).and_then(|t| ini_get(&t, &s, &k)).map(unquoted);
             // A text value reads 0 as a number [observed].
             if name == "getinifloat" { XVal::Num(v.map_or(0.0, |v| num_of(&v))) } else { XVal::Str(v.unwrap_or_default()) }
         }

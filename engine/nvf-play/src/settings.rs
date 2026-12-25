@@ -1130,7 +1130,7 @@ pub fn choices_now(world: &World) -> StartChoices {
 pub(crate) fn setup(app: &mut App) {
     app.init_resource::<Settings>();
     app.insert_resource(SettingsFile::for_run(crate::test_aid::Unattended::from_env().0));
-    app.add_systems(PostStartup, (apply_stored, crate::bindings::apply_stored));
+    app.add_systems(PostStartup, (apply_stored, (crate::bindings::apply_stored, crate::bindings::apply_stewie_keys).chain()));
     app.add_systems(PostStartup, fix_ui_scale.after(apply_stored));
     app.add_systems(PostStartup, fix_smooth_terrain.after(apply_stored));
     app.add_systems(PostStartup, check_notes.after(apply_stored));

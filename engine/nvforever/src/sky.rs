@@ -726,6 +726,9 @@ pub struct SkyState {
     /// Session `SetWeatherTraitNumeric` fog overrides (`15..=20`: day near/far, night
     /// near/far, day/night power) keyed by weather FormID, synced by [`sync_weather_fog`].
     pub weather_fog_overrides: HashMap<u32, [Option<f32>; 6]>,
+    /// The climate has the files scripts gave it (`worldspace::script_sky`); a sky made anew
+    /// has its record's.
+    pub look_set: bool,
     /// Session `SetWeatherRGBColor`, `SetWeatherImageSpaceMod`, and
     /// `SetWeatherTransitionTimeOverride` overrides synced by [`sync_weather_visuals`].
     pub weather_visual_overrides: WeatherVisualOverrides,
@@ -1019,6 +1022,7 @@ impl SkyState {
             image_space,
             world_image_space_id,
             weather_fog_overrides: HashMap::new(),
+            look_set: false,
             weather_visual_overrides: WeatherVisualOverrides::default(),
             adapters,
             changed: true,
@@ -4153,6 +4157,7 @@ mod tests {
             image_space: None,
             world_image_space_id: None,
             weather_fog_overrides: HashMap::new(),
+            look_set: false,
             weather_visual_overrides: WeatherVisualOverrides::default(),
             adapters: HashMap::new(),
             changed: true,
@@ -4233,6 +4238,7 @@ mod tests {
             image_space: None,
             world_image_space_id: None,
             weather_fog_overrides: HashMap::new(),
+            look_set: false,
             weather_visual_overrides: WeatherVisualOverrides::default(),
             adapters: HashMap::new(),
             changed: true,
@@ -5537,7 +5543,9 @@ mod tests {
     /// and every spot call site passes `true`, every cascade call site `false`.
     #[test]
     fn the_temporal_filter_takes_the_light_kind_from_its_caller() {
-        let sampling = include_str!("../../vendor/bevy_pbr/src/render/shadow_sampling.wesl");
+        // A Windows checkout may hold the shaders with CRLF line ends.
+        let lf = |text: &str| text.replace("\r\n", "\n");
+        let sampling = lf(include_str!("../../vendor/bevy_pbr/src/render/shadow_sampling.wesl"));
         let start = sampling.find("fn calculate_uv_offset_scale_jimenez_fourteen(").expect("the function");
         let body = &sampling[start..];
         let body = &body[..body.find("\nfn ").unwrap_or(body.len())];
@@ -5545,9 +5553,9 @@ mod tests {
         assert!(body.contains("&& !is_spot;"), "{body}");
         assert!(!body.contains("abs(texel_size - SPOT_SHADOW_TEXEL_SIZE)"), "{body}");
 
-        let shadows = include_str!("../../vendor/bevy_pbr/src/render/shadows.wesl");
-        let fog = include_str!("../../vendor/bevy_pbr/src/volumetric_fog/volumetric_fog.wesl");
-        let nif = include_str!("../../nvf-assets/src/nif_material.wesl");
+        let shadows = lf(include_str!("../../vendor/bevy_pbr/src/render/shadows.wesl"));
+        let fog = lf(include_str!("../../vendor/bevy_pbr/src/volumetric_fog/volumetric_fog.wesl"));
+        let nif = lf(include_str!("../../nvf-assets/src/nif_material.wesl"));
         // Spot lights: both of `shadows.wesl`'s spot calls and the volumetric fog's.
         assert_eq!(shadows.matches("SPOT_SHADOW_TEXEL_SIZE,\n            (*light).soft_shadow_size,\n            true,").count(), 1);
         assert_eq!(shadows.matches("SPOT_SHADOW_TEXEL_SIZE,\n        true,\n    );").count(), 1);

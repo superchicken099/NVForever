@@ -2331,7 +2331,7 @@ impl Plugin for ScriptPlugin {
             .insert_resource(crate::pause::WorldAidClock::from_env())
             .init_resource::<ClockScale>()
             .init_resource::<PlayerTimeScale>()
-            .add_plugins((crate::script_hud::ScriptHudPlugin, crate::script_draw::ScriptDrawPlugin, crate::dialogue::DialoguePlugin))
+            .add_plugins((crate::script_hud::ScriptHudPlugin, crate::script_draw::ScriptDrawPlugin, crate::strays::StraysPlugin, crate::dialogue::DialoguePlugin))
             .add_systems(Update, (take_pending_game, crate::script_hud::menu_keys, crate::tutorial_menu::keys, (crate::book_menu::keys, crate::book_menu::consume_keys).chain(), (sync_player_heading_to_sim, run_scripts, apply_script_player_heading).chain(), start_world_aids, sync_locks, walk_player, hold_player, time_multiplier, exit_game, exit_to_main_menu_event, crate::query_job::exit_when_done).chain().in_set(PlaySet::Scripts))
             .add_systems(
                 Last,
@@ -2622,6 +2622,7 @@ type ScreenAndMenus<'w, 's> = (
     Option<Res<'w, crate::main_menu::MainMenuStart>>,
     Option<Res<'w, crate::voice::VoiceSettings>>,
     Option<ResMut<'w, ActiveMenu>>,
+    Option<Res<'w, crate::pause::PauseView>>,
 );
 
 /// Whether the runtime waits, its data ready or not: held, or with the main menu still to
@@ -2814,7 +2815,7 @@ pub(crate) fn run_scripts(
     mut used: MessageReader<ItemUsed>,
     (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame, assets): UsesAndLoads,
     (paused, hold, (mut seamless, staged_phys, real)): (Res<crate::pause::Paused>, Option<Res<crate::coop_hold::CoopHold>>, SeamlessScripts),
-    (mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active): ScreenAndMenus,
+    (mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active, pause_view): ScreenAndMenus,
 ) {
     // Items the player used up in the inventory menu (the menu already removed them),
     // kept until the runtime runs.
@@ -2931,6 +2932,7 @@ pub(crate) fn run_scripts(
                             // loaded (`fnv_game::nvse_sup4`).
                             let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                             let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+                            rt.game.save_files.active = Some(name.clone());
                             rt.game.save_files.loaded = Some(fnv_game::nvse_sup4::SaveFile { name, bytes });
                             if let Some(doors) = doors.as_deref_mut() {
                                 doors.rest_as_restored(&sim);
@@ -3083,6 +3085,20 @@ pub(crate) fn run_scripts(
             with_world(rt, &mut sim, |rt| crate::tiles::mods::close(&mut rt.game, &mut mods_ticks));
         } else {
             *mods_ticks = Default::default();
+        }
+    }
+    // The pause menu's first page is the original's start menu as well: with something of
+    // mods' in that, its scripts run here too (`crate::tiles::mods::front_tick`), and hear of its
+    // closing once the pause menu goes. In co-op with the world running the scripts have
+    // their own frame below.
+    if let Some(rt) = st.rt.as_mut() {
+        let world_runs = hold.as_deref().is_some_and(|h| h.world_runs());
+        if !screen.active() && !world_runs && tiles.front_page(&rt.game) {
+            let asks_quit = pause_view.as_deref().is_some_and(|v| v.asks_quit());
+            rt.game.cfg.frame_seconds = time.delta_secs_f64();
+            with_world(rt, &mut sim, |rt| with_ray_caster(&mut phys, &play.0, location.world, || crate::tiles::mods::front_tick(&mut rt.game, &mut mods_ticks, asks_quit)));
+        } else if mods_ticks.front && !paused.0 {
+            with_world(rt, &mut sim, |rt| crate::tiles::mods::close(&mut rt.game, &mut mods_ticks));
         }
     }
     let door_holds = seamless.as_deref().is_some_and(|s| s.holds_world());
@@ -3535,6 +3551,17 @@ pub(crate) fn run_scripts(
             }
             // ShowOff's ToggleQuestMessages 0: no quest line is shown (`UiRequests::quest_messages_off`).
             ScriptEffect::Quest(n) if rt.game.ui.quest_messages_off => info!("quest message dropped (ToggleQuestMessages 0): {}", crate::quest_messages::describe(&n)),
+            // ITR's bSuppressObjectives: objectives as corner messages, one each
+            // (`fnv_game::itr_corner`); those the player's tweak hides stay hidden.
+            ScriptEffect::Quest(n @ crate::script_events::QuestNotice::Objectives(_)) if rt.game.corner_settings().objectives => {
+                info!("quest message, as corner messages: {}", crate::quest_messages::describe(&n));
+                if !quest_lines.hidden.hides(&n) {
+                    for note in crate::quest_messages::as_corner_messages(&n) {
+                        rt.game.notify_corner_message(&note.text, "", f64::from(note.seconds.unwrap_or(2.0)));
+                        corner.push(note);
+                    }
+                }
+            }
             ScriptEffect::Quest(n) => {
                 info!("quest message: {}", crate::quest_messages::describe(&n));
                 quest_lines.push(n);
@@ -4056,6 +4083,7 @@ mod restore_tests {
         rt.game.save_files = SaveFiles {
             saved: Some(SaveFile { name: "owned-active-save".into(), bytes: 41 }),
             loaded: Some(SaveFile { name: "owned-active-load".into(), bytes: 73 }),
+            active: Some("owned-active-save".into()),
         };
         let before = rt.game.save_files.clone();
         let played = sim.world.snapshot();

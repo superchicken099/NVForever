@@ -400,6 +400,7 @@ fn level_up(
     mut since_sound: Local<Option<f32>>,
     mut waiting: Local<Option<String>>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (saving, mut saves): (Option<Res<crate::save::SaveConfig>>, Option<ResMut<Messages<crate::save::SaveRequest>>>),
 ) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
         *since_sound = None;
@@ -452,6 +453,11 @@ fn level_up(
             // And the default objects' Level Up Music, when it has a file (#991).
             if let Some(m) = music.as_deref_mut() {
                 m.level_up = true;
+            }
+            // The player's setting: a save before the level is taken (`crate::save::manager`).
+            if let Some(saves) = saves.as_mut().filter(|_| saving.is_some_and(|c| c.autosave_level_up)) {
+                info!("save: autosave before a level-up");
+                saves.write(crate::save::SaveRequest { name: fnv_save::AUTO_NAME.into(), kind: fnv_save::SaveKind::Auto });
             }
             *since_sound = Some(0.0);
         }

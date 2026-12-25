@@ -63,6 +63,7 @@ pub mod list;
 pub mod map_menu;
 pub mod menus;
 pub mod model;
+pub mod mod_overlay;
 pub mod mods;
 pub mod notices;
 pub mod stats_menu;
@@ -187,6 +188,16 @@ impl MenuFiles<'_, '_> {
         self.windows.single().ok().map(|w| (w.width(), w.height()))
     }
 
+    /// Whether the pause menu's first page is up over a game with something of a mod's to
+    /// run there (`mods::front_wanted`, `mods::front_tick`).
+    pub(crate) fn front_page(&self, game: &fnv_game::Game<'_>) -> bool {
+        self.menus.as_ref().is_some_and(|m| m.start)
+            && self.paused.as_deref().is_some_and(|p| p.0)
+            && self.page.as_deref() == Some(&crate::pause::Page::Main)
+            && !self.main_menu_open()
+            && mods::front_wanted(game)
+    }
+
     pub(crate) fn write(&self, game: &mut fnv_game::Game<'_>) {
         self.install_measure(game);
         if game.ui_files.is_none() {
@@ -199,7 +210,7 @@ impl MenuFiles<'_, '_> {
             // And while the start menu's Mods page is up (`mods`): MCM's window centres
             // itself by `screen()` [observed: menu-xml.md §10.1].
             let mods_page = self.menus.as_ref().is_some_and(|m| m.start) && self.paused.as_deref().zip(self.page.as_deref()).is_some_and(|(p, pg)| crate::pause::mods_open(p, pg));
-            let units = self.menus.as_ref().is_some_and(|m| interface_screen(**m)) || game.ui_vats || mods_page;
+            let units = self.menus.as_ref().is_some_and(|m| interface_screen(**m)) || game.ui_vats || mods_page || self.front_page(game);
             if game.ui_vats {
                 write_screen_scaled(&mut game.ui_tree, window.width(), window.height(), crate::interface::menu_scale());
             } else {
@@ -584,9 +595,9 @@ struct MenusWritten {
     quantity_text_scale:Option<f32>,
     /// T15b: the Wait / Sleep menu.
     sleep_wait: Option<wait_menu::Shown>,
-    /// The text sizes written, the message box's, the prompt's, the Wait menu's and the
-    /// start menu's.
-    sizes: [menus::SizesWritten; 4],
+    /// The text sizes written, the message box's, the prompt's, the Wait menu's, the
+    /// start menu's and those of a menu under mods' tiles (`mod_overlay`).
+    sizes: [menus::SizesWritten; 5],
     /// [design] Each fallback reason is warned once per session, including after reopen.
     fallbacks: std::collections::HashSet<String>,
 }
@@ -638,6 +649,15 @@ impl MenuTiles<'_, '_> {
     /// (each measured again only when its string changed), before scripts [design:
     /// ui-tile-tree.md §4.1]. Off, or without the menu files, nothing.
     fn write(&mut self, game: &mut fnv_game::Game<'_>, switch: vanilla::TileMenus, fonts: &mut draw::FontKit, calendar: Option<fnv_sim::clock::Calendar>) {
+        // The text sizes of a hand-drawn menu with a mod's tiles over it, which they are
+        // placed by [observed: WordleHack centres its key names and messages on their own
+        // `width` and `height`].
+        if let Some(over) = mod_overlay::shown(game) {
+            let ui = &mut game.ui_tree;
+            let texts = menus::texts(ui, over.menu);
+            let size = fonts.menu_measure(&menus::fonts_of(ui, &texts));
+            menus::write_text_sizes_of(ui, &texts, &mut self.written.sizes[4], &size);
+        }
         let recipe_qty = self.recipe_quantity();
         if !(switch.message || switch.quantity || switch.sleep_wait || switch.container || switch.barter || switch.inventory || switch.start || recipe_qty.is_some()) || game.ui_files.is_none() {
             return;
@@ -1171,11 +1191,15 @@ impl Plugin for TilesPlugin {
             // T15b: after the tutorial menu's keys, in the scripts' chain, before they run.
             .add_systems(Update, write_tutorial.in_set(PlaySet::Scripts).after(crate::tutorial_menu::keys).before(crate::script::run_scripts))
             .add_systems(Update, write.after(PlaySet::Physics).after(crate::compass::place).before(PlaySet::Activation))
+            // The menus mods' UIO lists put tiles into, once the lists are read.
+            .add_systems(Update, vanilla::follow_injections.before(write))
             // T15c: the container menu's state for this frame's input.
             .add_systems(Update, write_container.after(write).before(input::feed))
             .add_systems(Update, barter_menu::write_system.after(write).before(input::feed))
             .add_systems(Update, recipe_menu::write_system.after(write).before(input::feed))
             .add_systems(Update, repair_services_menu::write_system.after(write).before(input::feed))
+            // The level-up menu's tiles, which its own page draws (`crate::levelup::tiles`).
+            .add_systems(Update, crate::levelup::tiles::write.after(write).before(input::feed))
             // [design] The trait and tag-skill lists, likewise.
             .add_systems(Update, trait_menu::write_system.after(write).before(input::feed))
             .add_systems(Update, selection_menu::write_system::<{ fnv_game::game::menus::TAG_SKILLS }>.after(write).before(input::feed))

@@ -206,7 +206,9 @@ pub fn lines(src: &str, long: &mut Vec<usize>) -> Vec<Line> {
             long.push(n + 1);
         }
         let text = strip_comment(raw).trim();
-        if !text.chars().any(|c| c.is_alphanumeric()) {
+        // A line of `)` alone closes what the lines above opened ([`join_open_conditions`],
+        // `Gen::take_lambdas`, which drops one that closes nothing).
+        if !text.chars().any(|c| c.is_alphanumeric()) && text != ")" {
             continue;
         }
         let toks = tokens(text);
@@ -221,18 +223,32 @@ pub fn lines(src: &str, long: &mut Vec<usize>) -> Vec<Line> {
 /// that start with `||`, `&&` or `)` until they close [observed: NpcCombatChem.esp ships
 /// `If (( iConf == 4 && … )` with `|| ( iConf == 3 && … )` and more on the lines below, and
 /// compiled bytes testing all of them in one condition, #2275; hypothesis: other lines do
-/// not continue, and a continuation starts so].
+/// not continue, and a continuation starts so]. Any other line whose parentheses are still
+/// open takes the next lines that start with an operator between two operands, which start
+/// no statement [observed: WordleHack.esm ships a `SetFunctionValue (… + "-"` with five lines
+/// that start with `+` below it and a `)` alone after them, and compiled bytes; before such an
+/// operator a line that starts with `)` is left alone, as it may close an arrow lambda]. Parentheses inside strings do not count.
 pub fn join_open_conditions(lines: Vec<Line>) -> Vec<Line> {
-    let depth = |t: &str| t.chars().fold(0i32, |d, c| match c {
-        '(' => d + 1,
-        ')' => d - 1,
-        _ => d,
-    });
+    let depth = |t: &str| {
+        t.chars()
+            .fold((0i32, false), |(d, text), c| match c {
+                '"' => (d, !text),
+                '(' if !text => (d + 1, text),
+                ')' if !text => (d - 1, text),
+                _ => (d, text),
+            })
+            .0
+    };
+    const BETWEEN: [&str; 14] = ["||", "&&", "+", "-", "*", "/", "%", "==", "!=", "<", ">", "|", "&", "^"];
     let mut out: Vec<Line> = Vec::new();
     let mut open = 0i32;
+    // Whether a `)` at a line's start is this expression's: in a condition, or once an operator
+    // has continued it.
+    let mut ours = false;
     for l in lines {
         let starts = |p: &str| l.text.starts_with(p);
-        if open > 0 && (starts("||") || starts("&&") || starts(")")) {
+        if open > 0 && (BETWEEN.iter().any(|p| starts(p)) || ours && starts(")")) {
+            ours = true;
             if let Some(prev) = out.last_mut() {
                 prev.text = format!("{} {}", prev.text, l.text);
                 prev.toks = tokens(&prev.text);
@@ -241,7 +257,8 @@ pub fn join_open_conditions(lines: Vec<Line>) -> Vec<Line> {
             }
         }
         let head = l.toks.first().map(|t| t.text.to_ascii_lowercase());
-        open = if matches!(head.as_deref(), Some("if" | "elseif")) { depth(&l.text) } else { 0 };
+        ours = matches!(head.as_deref(), Some("if" | "elseif"));
+        open = depth(&l.text);
         out.push(l);
     }
     out

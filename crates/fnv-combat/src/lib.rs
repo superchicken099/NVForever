@@ -37,6 +37,7 @@ pub mod mine;
 pub mod projectile;
 pub mod projectile_overrides;
 pub mod rng;
+pub mod script_fields;
 pub mod shot;
 pub mod spread;
 pub mod tuning;

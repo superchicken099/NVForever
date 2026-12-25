@@ -3238,6 +3238,11 @@ impl<'a> World<'a> {
         Ok(())
     }
 
+    /// The states of the plugins' own references that have one, in FormID order.
+    pub fn placed_states(&self) -> impl Iterator<Item = (FormId, &RefState)> {
+        self.sorted_refs.range(..FormId::FIRST_DYNAMIC).map(|&k| (k, &self.refs[&k]))
+    }
+
     /// References created at run time (drops), in FormID order, taken ones included
     /// (`RefState::deleted`).
     pub fn created(&self) -> impl Iterator<Item = (FormId, &RefState)> {

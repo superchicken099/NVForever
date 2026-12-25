@@ -381,6 +381,12 @@ after each adjustment:
   attempts, the separator and the cursor are drawn at once. No key skips it. Its sounds
   (`UIHackingCharSingle` / `…Multiple`, below) are not played.
 
+**Mods' tiles** [design: `tiles/mod_overlay.rs`, ui-tile-tree.md §6.2]. While a terminal is
+open its menu file is in the tile tree, and the tiles mods add to it are painted into the
+terminal's picture over the page. A mod that hides `hacking_depth_rect` (or
+`computers_depth_rect`) puts its own page there: the page and its keys step aside, Esc and Tab
+leave the terminal, and the mod's tiles have the rest of the keys and the pointer.
+
 ## 8. Words not in the plugins
 
 The header's password prompt line and attempts line (§2) are not in the masters

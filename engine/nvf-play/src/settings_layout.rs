@@ -468,6 +468,11 @@ mod shared_table_tests {
         ("autosave-wait", "Saving"),
         ("autosave-sleep", "Saving"),
         ("autosave-scripts", "Saving"),
+        ("autosave-minutes", "Saving"),
+        ("autosave-slots", "Saving"),
+        ("autosave-level-up", "Saving"),
+        ("autosave-quiet", "Saving"),
+        ("save-mark-active", "Saving"),
         ("hud-colour", "Interface"),
         ("hud-red", "Interface"),
         ("hud-green", "Interface"),
@@ -667,6 +672,7 @@ mod shared_table_tests {
         ("vr-foveation", "VR"),
         ("vr-sneak", "VR"),
         ("vr-roomscale", "VR"),
+        ("vr-jog-in-place", "VR"),
         ("vr-hand-hud", "VR"),
         ("vr-reticle", "VR"),
         ("vr-highlight", "VR"),
@@ -738,7 +744,7 @@ mod shared_table_tests {
         no-pipboy-in-combat frenzy-kill-xp free-wild-wasteland stats-xp-percent repair-same-first repair-low-first \
         repair-kits-in-list repair-preview crippled-fall-pain quantity-companion-cap armor-blocks-blood embolden-tags \
         pickpocket-overhaul pp-base pp-agility pp-luck pp-sneak pp-perception pp-detection pp-value pp-weight pp-worn \
-        pp-free-items pp-reward-xp hold-activate hold-containers hold-furniture hold-water quick-use \
+        pp-free-items pp-friendly-karma pp-reward-xp hold-activate hold-containers hold-furniture hold-water quick-use \
         vats-throw-visibility quiet-followers crit-message-limb no-dehydration-messages no-sleep-messages need-icons \
         repair-at-workbench character-radiation character-radiation-stages reallocate-skill-points \
         local-map-reset-cells hold-release-throws npcs-disarm-player npcs-drop-live-grenades water-shows-h2o no-respec \
@@ -776,7 +782,7 @@ mod shared_table_tests {
         improved-weather vats-stop-following-dead night-vision-toggle night-vision-off-first night-vision-by-day \
         kill-cam-outside-vats kill-cam-hit-location weather-trip-distance compass-pips-fade compass-places-fade \
         buffed-health-bars recent-dead-secs armor-sounds-3d mine-blasts-heard blasts-spare-items grabbed-weighs \
-        usable-ammo-first better-flycam recent-markers-red compass-quest-height compass-marker-height hud-marker-name \
+        usable-ammo-first better-flycam recent-markers-red compass-quest-height compass-marker-height compass-npc-height hud-marker-name \
         hud-region-names move-during-pipboy-raise region-borders-message-only marker-name-angle \
         marker-name-hide-unfound marker-name-units hide-hud-compass hide-hud-ammo hide-hud-needs hide-hud-sneak \
         hide-hud-on-load grey-read-notes remember-item-places player-weapon-volume npc-weapon-volume \

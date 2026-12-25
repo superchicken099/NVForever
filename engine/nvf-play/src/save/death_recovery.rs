@@ -83,7 +83,7 @@ pub(super) struct DeathRecovery {
 /// `fnv_save::list` already orders manual, quick, auto and system saves by saved time.
 /// Use the same complete format/plugin/body preflight as an ordinary load. A header
 /// alone cannot establish that a file is loadable, or that its player is alive.
-fn latest_living(dir: Option<&Path>, plugins: &[fnv_save::PluginEntry]) -> Option<PathBuf> {
+pub(super) fn latest_living(dir: Option<&Path>, plugins: &[fnv_save::PluginEntry]) -> Option<PathBuf> {
     let dir = dir?;
     for (path, _) in fnv_save::list(dir) {
         match super::read_for_load(&path, plugins) {

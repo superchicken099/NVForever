@@ -1089,11 +1089,19 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             zero
         }
         // 0 for the player and the loaded actors, 3 for the rest [observed: gaps6, the
-        // player 0, Doc out of the loaded cells 3].
-        "getactorprocessinglevel" => {
-            let a = subject.unwrap_or(FormId(0));
-            XVal::Num(if a == FormId::PLAYER_REF || g.package_actors().contains(&a) { 0.0 } else { 3.0 })
-        }
+        // player 0, Doc out of the loaded cells 3], -1 for a disabled one, which has no
+        // process [observed: ai-observer-jip.md; #2040]: the lists of
+        // GetActorsByProcessingLevel, asked of the one actor. It took the actors that
+        // choose packages (`Game::package_actors`), those of unloaded cells too, gathered
+        // anew each call: 4 ms on an imported save, and Damage Numbers
+        // asks it of every actor near, every other frame [observed: 2026-12-25, the script
+        // profiler, 66 plugins].
+        "getactorprocessinglevel" => XVal::Num(match subject {
+            Some(FormId::PLAYER_REF) => 0.0,
+            Some(a) if is_live_actor(g, a) && !g.world.is_enabled(a).unwrap_or(false) => -1.0,
+            Some(a) if is_loaded_actor(g, a) => 0.0,
+            _ => 3.0,
+        }),
         // `persistent:0/1`: sets or clears the persistent record flag (0x400) on the
         // calling reference (including `FormId::PLAYER_REF`)
         // [documented: GECK wiki SetPersistent]. The zero return is a [hypothesis]
@@ -2246,6 +2254,21 @@ fn loaded_refs_of(g: &Game, sig: [u8; 4]) -> Vec<FormId> {
     refs.dedup();
     refs.retain(|&r| ref_sig(g, r) == Some(sig));
     refs
+}
+
+/// Whether `r` is an actor's reference: a placed `ACHR`/`ACRE`, or a created one of an
+/// actor's base that is not deleted.
+fn is_live_actor(g: &Game, r: FormId) -> bool {
+    if r >= FormId::FIRST_DYNAMIC {
+        g.world.peek(r).is_some_and(|s| !s.deleted() && crate::ai::is_actor_base(g.world.forms, s.base))
+    } else {
+        g.world.placed.get(r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"))
+    }
+}
+
+/// Whether `r` is one of [`loaded_processing_actors`], without gathering them.
+fn is_loaded_actor(g: &Game, r: FormId) -> bool {
+    is_live_actor(g, r) && g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c))
 }
 
 /// Actors currently in the loaded cells (`GetActorsByProcessingLevel 0`): placed `ACHR`/`ACRE`

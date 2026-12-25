@@ -17,6 +17,30 @@ pub(crate) struct FieldOverrides {
     weapon_model_keys: std::collections::HashSet<(FormId, String)>,
     weapon_model_stamp_dirty: std::sync::atomic::AtomicBool,
     weapon_model_stamp_cache: std::sync::atomic::AtomicU64,
+    /// A number no other state of any store has, new with each change ([`Self::stamp`]).
+    stamp: u64,
+    /// [`Game::field_changes_session`].
+    session: u64,
+    /// The stamp of each form's last change ([`Self::changed_since`]).
+    form_stamps: std::collections::HashMap<FormId, u64>,
+}
+
+/// The changes of forms' record fields ([`Game::record_changes_since`]).
+pub type RecordChanges<'a> = std::collections::BTreeMap<FormId, Vec<(&'a str, Result<f64, Option<FormId>>)>>;
+
+fn next_stamp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The same value written again, as mods do every frame.
+fn same_value(a: &XVal, b: &XVal) -> bool {
+    match (a, b) {
+        (XVal::Num(a), XVal::Num(b)) => a == b,
+        (XVal::Ref(a), XVal::Ref(b)) => a == b,
+        (XVal::Str(a), XVal::Str(b)) => a == b,
+        _ => false,
+    }
 }
 
 impl Default for FieldOverrides {
@@ -26,6 +50,9 @@ impl Default for FieldOverrides {
             weapon_model_keys: std::collections::HashSet::new(),
             weapon_model_stamp_dirty: std::sync::atomic::AtomicBool::new(false),
             weapon_model_stamp_cache: std::sync::atomic::AtomicU64::new(0),
+            stamp: 0,
+            session: next_stamp(),
+            form_stamps: std::collections::HashMap::new(),
         }
     }
 }
@@ -33,6 +60,22 @@ impl Default for FieldOverrides {
 impl FieldOverrides {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Changes with every change of the store; 0 while nothing was ever put in.
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    /// `form` changed: a field of it, or it was made (a clone).
+    pub(crate) fn touch(&mut self, form: FormId) {
+        self.stamp = next_stamp();
+        self.form_stamps.insert(form, self.stamp);
+    }
+
+    /// The forms changed after the stamp `since`.
+    fn changed_since(&self, since: u64) -> impl Iterator<Item = FormId> + '_ {
+        self.form_stamps.iter().filter(move |(_, s)| **s > since).map(|(f, _)| *f)
     }
 
     #[inline]
@@ -51,6 +94,9 @@ impl FieldOverrides {
         if is_wm {
             self.weapon_model_keys.insert(k.clone());
         }
+        if !self.map.get(&k).is_some_and(|now| same_value(now, &v)) {
+            self.touch(k.0);
+        }
         let prev = self.map.insert(k, v);
         if is_wm {
             self.weapon_model_stamp_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -60,6 +106,9 @@ impl FieldOverrides {
 
     pub(crate) fn remove(&mut self, k: &(FormId, String)) -> Option<XVal> {
         let prev = self.map.remove(k);
+        if prev.is_some() {
+            self.touch(k.0);
+        }
         if prev.is_some() && Self::is_weapon_model_key(&k.1) {
             self.weapon_model_keys.remove(k);
             self.weapon_model_stamp_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -309,6 +358,45 @@ impl Game<'_> {
                 _ => None,
             }
         })
+    }
+
+    /// Changes whenever a script changes a record field or clones a form
+    /// ([`Game::record_changes_since`]); 0 before the first change.
+    pub fn field_changes_stamp(&self) -> u64 {
+        self.field_overrides.stamp()
+    }
+
+    /// A number of this game's own, another one after a load or a new game: what the changes
+    /// told before it no longer stand unless they are told again.
+    pub fn field_changes_session(&self) -> u64 {
+        self.field_overrides.session
+    }
+
+    /// The forms of the record types `sigs` whose fields scripts changed (or that
+    /// TempCloneForm made) after the stamp `since`, each with every change that stands: the
+    /// field as the schema names it (`DNAM/fire_rate`) and its number, or its form as the
+    /// error side. A field whose change was taken back is no longer among them, so a form
+    /// can come with none. For the engine's own tables (`nvf_play::combat`), read from the
+    /// records once.
+    pub fn record_changes_since(&self, since: u64, sigs: &[&[u8; 4]]) -> RecordChanges<'_> {
+        let mut out: RecordChanges<'_> = self
+            .field_overrides
+            .changed_since(since)
+            .filter(|&f| self.data.sig(self.unclone(f)).is_some_and(|s| sigs.contains(&&s)))
+            .map(|f| (f, Vec::new()))
+            .collect();
+        if out.is_empty() {
+            return out;
+        }
+        for ((form, field), v) in self.field_overrides.iter() {
+            let Some(changes) = out.get_mut(form) else { continue };
+            changes.push(match v {
+                XVal::Num(n) => (field.as_str(), Ok(*n)),
+                XVal::Ref(f) => (field.as_str(), Err((*f != 0).then_some(FormId(*f)))),
+                _ => continue,
+            });
+        }
+        out
     }
 
     /// Session critical damage used by both scripts and engine hit calculations.

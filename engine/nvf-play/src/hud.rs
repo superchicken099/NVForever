@@ -226,8 +226,9 @@ const CND_LABEL_GAP: f32 = 11.0;
 /// and moves the condition row left to make room (hud.md §4; the tile HUD does that).
 const AMMO_LABEL_X: f32 = 214.0;
 /// How far below the count's baseline the ammo label goes with the Move Ammo Type Label
-/// tweak, within the panel [design: docs/design/tweaks.md].
-const AMMO_LABEL_DROP: f32 = 17.0;
+/// tweak: on the armour row's line, clear of the count's letters [design:
+/// docs/design/tweaks.md].
+const AMMO_LABEL_DROP: f32 = ARMOR_DROP;
 /// The enemy bar's pips: as many as fit between the bracket's corner marks.
 const ENEMY_PIPS: usize = 31;
 /// The enemy's name: the line it stands on in its piece, centred.

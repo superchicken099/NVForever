@@ -30,6 +30,11 @@ NVForever can be installed anywhere outside the game folder.
   (its Mods page) are left out of a start from MO2, ticked or not, so only MO2's mods are
   there, in MO2's priority. The start says so: `setup: launcher mods folder: not used
   (Mod Organizer 2 start: its mods are in Data)` [design, #6738].
+- **Your extender plugins' settings** where NVForever has the same feature: the tweaks,
+  amounts and hotkeys of `nvse_stewie_tweaks.ini`, the Auto-Save Manager's settings and a
+  few patches of `jip_nvse.ini` are the starting values of NVForever's own settings. What
+  you change in NVForever's settings wins and is kept
+  ([details](spec-notes/stewie-modular-inis.md)).
 - MO2 started with `-i <instance>` is not followed: NVForever finds the instance as MO2
   does by default (a portable install's own, else MO2's current global instance).
 
@@ -67,7 +72,9 @@ The profile's `settings.ini` decides the rest, as it does for MO2:
   `initweaks.ini` (MO2's merge of the enabled mods' INI tweaks) above them, are the INI text
   the extender's INI functions read (`GetNumericINISetting`, `GetStringIniSetting` and the
   setters). NVForever's own settings are not taken from them.
-- `LocalSaves=true` — a bare `--load <name>` reads the profile's saves in `<profile>/saves`,
+- `LocalSaves=true` — Load Game's **Import original game save** lists the profile's saves
+  (`<profile>/saves`, newest first) and converts the chosen one, its script extender co-save
+  included, with the profile's plugins; a bare `--load <name>` reads the same folder,
   the folder MO2 maps over the game's own. NVForever never writes there: every save and
   autosave goes to NVForever's own home — `~/.local/share/nvforever/saves` on Linux, the
   one place `--mo2` is used (`Documents\My Games\NVForever\saves` on Windows). Without the

@@ -85,7 +85,13 @@ Notes and gaps:
   operand counts]. How the grammar decides: open.
 - `^` on a negative base or a fractional power, `/` by zero, `%` with float operands:
   open.
-- Mixing types (a string `+` a number, comparing a form to a number): open; `$` is the
+- `=` or `:=` after a call without parentheses assigns to the call's last argument when
+  that is a variable, and the call takes the value: `Ar_Size aTmp = ReadArrayFromFile …`
+  [hypothesis: Auto Item Collector's cell filter; a call's result is nothing to assign to].
+- A string `*` a number, either way round, is the string that many times over [hypothesis:
+  WordleHack builds a solved row's marks, one digit a letter, as the word's length `*` a
+  one-character string].
+- Mixing types otherwise (a string `+` a number, comparing a form to a number): open; `$` is the
   documented way to join a number to a string [documented: NVSE Expressions examples].
 - **How far a function's arguments reach.** In an ordinary block, a call's arguments
   are single operands and the operators after them apply to the call's result:
@@ -172,7 +178,15 @@ key exists and is false otherwise.
 in the variable list at the top: `let int i := 10`, `int i = 10`, `foreach array_var it
 <- arr`, `if eval ref r = GetCrosshairRef && IsReference r` [documented: Inline
 variable declaration]. The scope of such a variable (the whole script, or the block):
-open.
+open. A typed name before an operator declares the variable without parentheses round it
+in a longer condition too, and after an open parenthesis the expression goes on over the
+line's end where the next line begins or this one ends with an operator [observed:
+2026-12-24, scripts of the owner's mod list (Script Runner and `.gek` files) that run in
+the original; no text of theirs is kept here].
+
+**Two lambdas on one line**: a line may close one `begin function … end` block and open
+the next, as the second argument of the same call. A closing parenthesis alone on a line
+that nothing opened is dropped [observed: as above].
 
 **Return** stops the script for this run, every block below the line included; a
 GameMode-type block runs again next frame. **It cannot be used inside a while or

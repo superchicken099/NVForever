@@ -571,13 +571,31 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             g.other.unlisted2.improved_recipe_menu = true;
             XVal::Num(0.0)
         }
+        // `ShowLevelUpMenuEx iMode` (JIP LN): the level-up menu for the level the player has,
+        // as ShowLevelUpMenu's; 0 is returned either way [observed: §9, mode 0]. Mode 0 is a
+        // look at it: no skill points to give out, and the perks page when a perk is due by
+        // `iLevelsPerPerk` as it stands at the call [observed: Perk Scout, whose key to browse
+        // the perks sets the setting to 1 for the call and back after it, takes the perks'
+        // count away itself and leaves the skills' alone; hypothesis: because there are none].
+        // Any other mode opens it as a gained level does [hypothesis].
+        "showlevelupmenuex" => {
+            if g.menu.is_none() {
+                if num_arg(args, 0).unwrap_or(0.0) == 0.0 {
+                    let level = g.player_level() as i32;
+                    let then_perks = crate::levelup::perk_due(g, level);
+                    g.showoff.b5.levelup.open_as = Some(crate::nvse_showoff5::LevelUpOpen { count: Some(0), then_perks, ..Default::default() });
+                }
+                crate::levelup::open(g);
+            }
+            XVal::Num(0.0)
+        }
         // The answers the original gave, effects not seen (§9).
         "getscriptblockdisabled" | "setscriptblockdisabled" | "calculateshotspersec" | "isattackqueued" | "getrecipemenunumsubcategories"
         | "toggledepthclear" | "togglenomovementcombat" | "togglenozposreset" | "togglenodecollision"
         | "suppressquestmessages" | "unlockrecipemenuquantity" | "setitemfilter" | "settexturetransformkey" | "clearmodelalttextures"
         | "initrockitlauncher" | "setwindspeedmult" | "swapobjectlod" | "scrollmousewheel"
         | "inititemfilter" | "initminimap" | "updateminimap" | "reloadcharcontroller" | "reloadcloudtextures"
-        | "resetclouds" | "executescript" | "showlevelupmenuex" | "ccctaskpackageflags" | "gettranslatedpos"
+        | "resetclouds" | "executescript" | "ccctaskpackageflags" | "gettranslatedpos"
         | "transformworldtolocal" => XVal::Num(0.0),
         // `ref.GetWorldMapPosMults fX fY`: returns 0 and writes the reference's normalized
         // world-map `(u, v)` (matching `WorldMap::uv`, `MAP_SPAN = 51/64`, `CELL = 4096.0`)

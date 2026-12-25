@@ -1035,6 +1035,32 @@ fn mod_texts_without_a_width_are_measured_by_the_engine() {
     assert!(ui_hud::unmeasured_texts(&ui).contains(&clock));
 }
 
+/// A mod that lists the messages itself puts the original's away once, as the game is
+/// loaded: before the first frame, whether or not the file gives the piece a place, or later.
+#[test]
+fn a_message_list_moved_away_stays_away() {
+    for (place, early) in [("", true), ("<x>25</x><y>55</y>", true), ("", false)] {
+        let mut ui = Ui::new();
+        let xml = format!(r#"<menu name="HUDMainMenu"><rect name="Messages">{place}</rect></menu>"#);
+        ui.load_menu(&MemSource::default().with("hud.xml", &xml), "hud.xml").unwrap();
+        ui_hud::build(&mut ui);
+        screen(&mut ui, 1280.0, 720.0);
+        let steady = |ui: &mut Ui| {
+            for _ in 0..3 {
+                ui_hud::write(ui, all_shown(), &texts());
+                ui.update();
+            }
+        };
+        if !early {
+            steady(&mut ui);
+            assert_eq!(ui.get_float("HUDMainMenu/Messages/y"), Some(55.0));
+        }
+        assert!(ui.set_float("HUDMainMenu/Messages/y", -9999.0), "{place:?} {early}");
+        steady(&mut ui);
+        assert_eq!((ui.get_float("HUDMainMenu/Messages/x"), ui.get_float("HUDMainMenu/Messages/y")), (Some(25.0), Some(-9999.0)), "{place:?} {early}");
+    }
+}
+
 #[test]
 fn script_moved_info_and_reticle_positions_persist_until_screen_or_scale_changes() {
     let mut ui = fixture();

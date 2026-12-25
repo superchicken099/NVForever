@@ -399,6 +399,7 @@ pub fn real_input(rest: &str) -> Result<(RealInput, f32), String> {
         "tab" => RealInput::Key(KeyCode::Tab),
         "esc" => RealInput::Key(KeyCode::Escape),
         "enter" => RealInput::Key(KeyCode::Enter),
+        "backspace" => RealInput::Key(KeyCode::Backspace),
         "up" => RealInput::Key(KeyCode::ArrowUp),
         "down" => RealInput::Key(KeyCode::ArrowDown),
         "left" => RealInput::Key(KeyCode::ArrowLeft),

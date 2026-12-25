@@ -27,7 +27,7 @@ use fnv_script::vm::{ArrayKind, XKey, XVal};
 /// while `GetEventHandlers "OnCrosshairOn"` returns `ar_Null` (`ar_Size == -1`); zero
 /// DLL, PDB, or third-party source consulted; hypothesis: the other 10 implemented
 /// `ShowOff:*` events are registered with xNVSE the same way as `ShowOff:OnAdd`].
-const KNOWN: [&str; 60] = [
+const KNOWN: [&str; 66] = [
     "onactivate", "onactorequip", "onequip", "onactorunequip", "onunequip", "onadd", "onclose", "onopen",
     "oncombatend", "ondeath", "ondrop", "onhit", "onhitwith", "onload", "onmagiceffecthit", "onmurder",
     "onpackagestart", "onpackagechange", "onpackagedone", "onreset", "onsell", "onstartcombat", "ontrigger",
@@ -38,6 +38,8 @@ const KNOWN: [&str; 60] = [
     "showoff:onadd", "showoff:onexplosionhit", "showoff:onpreactivate", "showoff:onprescriptedactivate",
     "showoff:onpreactivateinventoryitem", "showoff:onpreactivateinventoryitemalt", "showoff:onpovchange",
     "showoff:oncompleteobjective", "showoff:ondisplayobjective", "showoff:onweaponunholster", "showoff:onfireweapon",
+    "showoff:onprojectileimpact", "showoff:onpreprojectileexplode", "showoff:onexplosionhitanyref",
+    "showoff:onprojectilecreate", "showoff:onprojectiledestroy", "showoff:onreadbook",
 ];
 
 /// The StringMap of a handler's filters: "first"/"second" for SetEventHandler, the

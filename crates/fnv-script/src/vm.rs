@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 mod anh;
 mod itr;
 mod jip;
+pub use jip::JipStores;
 mod quat;
 mod route;
 pub use jip::{JIP_NAMES, JIP_VERSION};
@@ -1471,6 +1472,7 @@ pub struct ExtStore {
     /// the saved ones, and the temporary ones (names starting `*`) that are not.
     #[serde(default, skip_serializing_if = "jip::JipStores::is_empty")]
     pub jip: jip::JipStores,
+    /// They last for the session, over loads too (`fnv_game::game::Game::take_session`).
     #[serde(skip)]
     pub jip_temp: jip::JipStores,
 }
@@ -4724,6 +4726,14 @@ fn xbinary(op: XOp, a: XVal, b: XVal) -> Result<XVal, VmError> {
             XOp::Ge => t(lx >= ly),
             _ => return Err(VmError::Type(format!("{op:?} on strings"))),
         });
+    }
+    // A string times a number is the string that many times over, either way round
+    // [hypothesis: WordleHack marks a solved row by the word's length times "3", one digit a
+    // letter]; none below 1, and no more than a string of `REPEATED_MOST` bytes [design].
+    if let (XOp::Mul, (XVal::Str(s), XVal::Num(n)) | (XVal::Num(n), XVal::Str(s))) = (op, (&a, &b)) {
+        const REPEATED_MOST: usize = 1 << 16;
+        let times = (n.max(0.0) as usize).min(REPEATED_MOST / s.len().max(1));
+        return Ok(XVal::Str(s.repeat(times)));
     }
     if matches!(a, XVal::Str(_)) || matches!(b, XVal::Str(_)) {
         return Err(VmError::Type(format!("{op:?} of a string and a number (use $ or #)")));

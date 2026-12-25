@@ -339,9 +339,32 @@ impl PageKeys<'_> {
     pub fn any_just_pressed(&self, keys: impl IntoIterator<Item = KeyCode>) -> bool { keys.into_iter().any(|k| self.just_pressed(k)) }
 }
 
+/// The gamepad inputs scripts switched off (DisableButton, DisableTrigger,
+/// SetStickDisabled): the game and its menus do not see them, the scripts' own questions
+/// (IsButtonPressed and the rest) do [observed: mods for the original switch a button off
+/// and then ask for it, a bullet time mod V.A.T.S.'s, a mod menu every button while it
+/// waits for one].
+#[derive(Resource, Default, Clone, Debug, PartialEq)]
+pub struct ScriptPads {
+    pub buttons: Vec<GamepadButton>,
+    /// The left stick, the right one.
+    pub sticks: [bool; 2],
+    /// `buttons` the frame before: one switched off while held reads as let go once, one
+    /// let go while off not at all, and one switched on while held as held, not as a new
+    /// press [design].
+    pub before: Vec<GamepadButton>,
+}
+impl ScriptPads {
+    pub fn set(&mut self, buttons: Vec<GamepadButton>, sticks: [bool; 2]) {
+        self.before = std::mem::replace(&mut self.buttons, buttons);
+        self.sticks = sticks;
+    }
+}
+
 /// Pad action view, using the same filter as keys/mouse [design, #2200].
 #[derive(SystemParam)]
 pub struct ActionPads<'w, 's> {
+    script: Option<Res<'w, ScriptPads>>,
     raw: Query<'w, 's, (Entity, &'static Gamepad)>,
     aim: Option<Res<'w, crate::controller_aim::Options>>,
     filter: Option<Res<'w, SwitchingInput>>,
@@ -370,10 +393,17 @@ impl ActionPads<'_, '_> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = ActionPad<'_>> {
-        self.raw.iter().map(|(entity, raw)| ActionPad { entity, raw, filter: self.filter.as_deref(), platform: self.platform.as_deref() })
+        self.iter_for_scripts().map(|p| ActionPad { script: self.script.as_deref(), ..p })
+    }
+
+    /// The pads as the scripts' questions see them, with what scripts switched off
+    /// ([`ScriptPads`]).
+    pub fn iter_for_scripts(&self) -> impl Iterator<Item = ActionPad<'_>> {
+        self.raw.iter().map(|(entity, raw)| ActionPad { entity, raw, script: None, filter: self.filter.as_deref(), platform: self.platform.as_deref() })
     }
 }
 pub struct ActionPad<'a> {
+    script: Option<&'a ScriptPads>,
     entity: Entity,
     raw: &'a Gamepad,
     filter: Option<&'a SwitchingInput>,
@@ -381,11 +411,16 @@ pub struct ActionPad<'a> {
 }
 impl ActionPad<'_> {
     fn platform_blocked(&self, b: GamepadButton) -> bool { self.platform.is_some_and(|g| g.active || g.pads.get(&self.entity).is_some_and(|p| p.buttons.contains(&b))) }
-    fn blocked(&self, b: GamepadButton) -> bool { self.platform_blocked(b) || self.filter.and_then(|f| f.buttons.get(&self.entity)).is_some_and(|v| v.contains(&b)) }
+    fn script_blocked(&self, b: GamepadButton) -> bool { self.script.is_some_and(|s| s.buttons.contains(&b)) }
+    fn blocked(&self, b: GamepadButton) -> bool { self.script_blocked(b) || self.platform_blocked(b) || self.filter.and_then(|f| f.buttons.get(&self.entity)).is_some_and(|v| v.contains(&b)) }
     pub fn pressed(&self, b: GamepadButton) -> bool { self.raw.pressed(b) && !self.blocked(b) }
     pub fn just_pressed(&self, b: GamepadButton) -> bool { self.raw.just_pressed(b) && !self.blocked(b) }
-    pub fn just_released(&self, b: GamepadButton) -> bool { self.raw.just_released(b) && !self.platform_blocked(b) }
-    fn analog_blocked(&self, i: usize) -> bool { self.platform.is_some_and(|g| g.active || g.pads.get(&self.entity).is_some_and(|p| p.analog[i])) || self.filter.and_then(|f| f.analog.get(&self.entity)).is_some_and(|a| a[i]) }
+    pub fn just_released(&self, b: GamepadButton) -> bool {
+        let was_off = self.script.is_some_and(|s| s.before.contains(&b));
+        let let_go = self.raw.just_released(b) || (self.script_blocked(b) && self.raw.pressed(b) && !self.raw.just_pressed(b));
+        let_go && !was_off && !self.platform_blocked(b)
+    }
+    fn analog_blocked(&self, i: usize) -> bool { self.script.is_some_and(|s| s.sticks.get(i) == Some(&true)) || self.platform.is_some_and(|g| g.active || g.pads.get(&self.entity).is_some_and(|p| p.analog[i])) || self.filter.and_then(|f| f.analog.get(&self.entity)).is_some_and(|a| a[i]) }
     pub fn left_stick(&self) -> Vec2 { if self.analog_blocked(0) { Vec2::ZERO } else { self.raw.left_stick() } }
     pub fn right_stick(&self) -> Vec2 { if self.analog_blocked(1) { Vec2::ZERO } else { self.raw.right_stick() } }
     pub fn get(&self, input: impl Into<GamepadInput>) -> Option<f32> {
@@ -797,6 +832,43 @@ pub(crate) mod tests {
         app.world_mut().resource_mut::<Bindings>().device = device;
         app.init_resource::<Seen>().add_systems(Update, see);
         (app, pad)
+    }
+
+    /// A button scripts switched off reads as let go once and then as not there; switched
+    /// on while held it is held, not newly pressed; a stick rests.
+    #[test]
+    fn inputs_scripts_switched_off_are_not_there_for_the_game() {
+        let (mut app, pad) = observed_app(InputDevice::Controller);
+        app.init_resource::<ScriptPads>();
+        let south = |app: &App| app.world().resource::<Seen>().pad;
+        let set = |app: &mut App, off: bool| {
+            let buttons = if off { vec![GamepadButton::South] } else { Vec::new() };
+            app.world_mut().resource_mut::<ScriptPads>().set(buttons, [off, false]);
+        };
+        button(&mut app, pad, true);
+        app.update();
+        assert_eq!(south(&app), [true, true, false]);
+        app.update();
+        set(&mut app, true);
+        app.update();
+        assert_eq!(south(&app), [false, false, true]);
+        set(&mut app, true);
+        app.update();
+        assert_eq!(south(&app), [false; 3]);
+        set(&mut app, false);
+        app.update();
+        assert_eq!(south(&app), [true, false, false]);
+        // Pressed and let go while off: nothing.
+        button(&mut app, pad, false);
+        app.update();
+        set(&mut app, true);
+        set(&mut app, true);
+        button(&mut app, pad, true);
+        app.update();
+        assert_eq!(south(&app), [false; 3]);
+        button(&mut app, pad, false);
+        app.update();
+        assert_eq!(south(&app), [false; 3]);
     }
 
     #[test]

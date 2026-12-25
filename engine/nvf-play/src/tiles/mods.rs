@@ -36,6 +36,15 @@
 //!   an empty list, and MCM stops at its "No MCM Mods" check [observed: MCM's script source].
 //!   The click waits for the list to have members, at most [`WAIT_FOR`] frames (a list no
 //!   mod fills still gets its click) [design].
+//! - **The first page** ([`front_tick`]): the pause menu's own column stands for the
+//!   original's start menu as well, so with a mod's tiles in `StartMenu` the menu-open
+//!   handlers and the menu's scripts run from its first frame, and what mods put beside
+//!   the column is drawn over it and takes the pointer ([`front_shown`], [`front_hits`];
+//!   MCM's own tiles not: the Mods entry stands for them) [observed: ELMO's scripts add
+//!   their "notification log" button in the menu-open handler, and open the log over the
+//!   menu, by its key too, with the column's `_enabled` turned off, which is the Pause
+//!   overlay below; design]. Script time stood still there before, and still does with no
+//!   mod's tiles in the start menu.
 use bevy::prelude::info;
 use fnv_game::game::menus;
 use fnv_ui::Ui;
@@ -158,6 +167,113 @@ pub struct ModsPage {
     /// True while a mod on the Mods page is capturing keyboard text input, so Backspace edits
     /// text instead of closing the Mods page [design, #6376].
     pub text_input: bool,
+    /// The start menu's opening was sent to the handlers on the pause menu's first page
+    /// ([`front_tick`]); its closing goes to them when the pause menu closes ([`close`]).
+    pub front: bool,
+    /// The quit question's opening was sent to the handlers ([`front_tick`]).
+    pub quit_asked: bool,
+    /// A mod hid the quit question's Main Menu: ours leaves it out ([`front_tick`]).
+    pub no_main_menu: bool,
+    /// The mods' tiles directly in the start menu that showed on the first page while no page
+    /// of a mod's had taken it over: closing such a page hides the others ([`close_pause_overlay`]).
+    pub standing: Option<Vec<fnv_ui::TileId>>,
+}
+
+/// The original's quit question in its start menu: its choices are rows named by their
+/// texts [observed: No Exit to Main Menu's script, which hides and moves them by name].
+const QUIT_BOX: &str = "StartMenu/NOGLOW_BRANCH/confirm_container";
+/// Its choices, the names of their texts, from the top [observed: the same script].
+const QUIT_ROWS: [&str; 3] = ["sMainMenu", "sExitGameAffirm", "sCancel"];
+/// A row's height there, for the rows' `y` [design].
+const QUIT_ROW_HEIGHT: f64 = 40.0;
+/// A row of the original's pause column [observed: menu-xml.md §10.1].
+const COLUMN_ROW: &str = "StartMenu/NOGLOW_BRANCH/main_container/lb_item_hotrect";
+
+/// Whether the pause menu's first page has something of a mod's to run: tiles in
+/// `StartMenu`, or a handler of clicks on the column's rows.
+pub fn front_wanted(game: &fnv_game::Game<'_>) -> bool {
+    modded(&game.ui_tree) || game.menu_click_heard(START_MENU, COLUMN_ROW, -1.0)
+}
+
+/// The quit question opened: its choices' rows are put into the original's box and the
+/// click on the column's row goes to the handlers, which may hide a choice.
+fn quit_question(game: &mut fnv_game::Game<'_>) {
+    use fnv_ui::value::Value;
+    for (i, setting) in QUIT_ROWS.into_iter().enumerate() {
+        let name = fnv_game::ui_loading::game_string(game, setting);
+        let row = game.ui_tree.find_tile(&format!("{QUIT_BOX}/{name}")).or_else(|| {
+            let empty = fnv_ui::MemSource::default();
+            let files = game.ui_files.as_deref().map_or(&empty as &dyn fnv_ui::Source, |f| f as &dyn fnv_ui::Source);
+            game.ui_tree.add_code_tile_from_template(files, QUIT_BOX, "lb_item_template", Some(&name))
+        });
+        if let Some(row) = row {
+            game.ui_tree.set_trait(row, "visible", Value::Num(1.0));
+            game.ui_tree.set_trait(row, "y", Value::Num(i as f64 * QUIT_ROW_HEIGHT));
+        }
+    }
+    let ran = game.jip_menu_click(START_MENU, COLUMN_ROW, f64::from(menus::START), -1.0, "lb_item_hotrect");
+    info!("tiles: the pause menu's Quit sent to {ran} JIP click handlers");
+}
+
+/// Whether `StartMenu` has tiles a mod added.
+pub fn modded(ui: &Ui) -> bool {
+    ui.menu(START_MENU).is_some_and(|m| ui.has_mod_added_tiles(m))
+}
+
+/// Whether what mods added to `StartMenu` is shown over the pause menu's first page: their
+/// tiles are there and [`front_tick`] made the menu ready.
+pub fn front_shown(ui: &Ui) -> bool {
+    modded(ui) && ui.find_tile(COLUMN).is_some_and(|c| ui.tile(c).get("childcount").is_some())
+}
+
+/// What the pointer can hit over the pause menu's first page: the tiles mods put into
+/// `menu` beside its own, not MCM's (the Mods entry's) nor the original's column, which is
+/// not drawn there.
+pub fn front_hits(ui: &Ui, menu: fnv_ui::TileId, measure: &fnv_ui::input::Measure<'_>) -> Vec<fnv_ui::input::HitCandidate> {
+    let mcm = ui.find_tile(MCM);
+    let mut hits = fnv_ui::input::hit_candidates_by_locus(ui, menu, measure);
+    hits.retain(|h| h.event.is_some_and(|t| ui.mod_tile_drawn(t, None)) && !mcm.is_some_and(|m| super::draw::under(ui, h.under, &[m])));
+    hits
+}
+
+/// One frame of the pause menu's first page with a mod's tiles in `StartMenu`: the start
+/// menu made ready ([`prepare_column`]) and its opening sent to the handlers on the first,
+/// then the menu's scripts, keys and delayed calls, as on the Mods page. With the quit
+/// question up (`asks_quit`) the handlers of clicks on the column hear of it first, and a
+/// Main Menu choice they hid is left out of ours ([`ModsPage::no_main_menu`]). The caller
+/// puts the played world in the game first.
+pub fn front_tick(game: &mut fnv_game::Game<'_>, page: &mut ModsPage, asks_quit: bool) {
+    let files = game.ui_files.as_deref().map(|f| f as &dyn fnv_ui::Source);
+    prepare_column(&mut game.ui_tree, files);
+    if !page.front {
+        *page = ModsPage { front: true, ..Default::default() };
+        let ran = game.page_menu_event(menus::START, true);
+        info!("tiles: the start menu's opening sent to {ran} JIP handlers (the pause menu's first page)");
+    }
+    if asks_quit && !page.quit_asked {
+        quit_question(game);
+    }
+    page.quit_asked = asks_quit;
+    game.page_tick(menus::START);
+    let main_menu = format!("{QUIT_BOX}/{}/visible", fnv_game::ui_loading::game_string(game, QUIT_ROWS[0]));
+    page.no_main_menu = asks_quit && game.ui_tree.get_float(&main_menu) == Some(0.0);
+    if !pause_overlay_active(&game.ui_tree) {
+        page.standing = Some(shown_mod_tiles(&game.ui_tree));
+    }
+}
+
+/// The mods' tiles directly in the start menu whose own `visible` is not false: all in it
+/// when its whole file is a mod's (MCM brings one).
+fn shown_mod_tiles(ui: &Ui) -> Vec<fnv_ui::TileId> {
+    let Some(menu) = ui.menu(START_MENU) else { return Vec::new() };
+    let mods = ui.mod_added_tiles(menu);
+    let whole = mods.contains(&menu);
+    ui.tile(menu)
+        .children
+        .iter()
+        .copied()
+        .filter(|t| (whole || mods.contains(t)) && ui.tile(*t).get("visible").is_none_or(fnv_ui::Value::truthy))
+        .collect()
 }
 
 /// Whether the page clicks MCM's trigger on this frame: its first frames done, MCM's
@@ -240,9 +356,19 @@ pub fn pause_overlay_z(ui: Option<&Ui>, mods: bool) -> i32 {
 
 /// [design] Close an active `StartMenu` Pause overlay on Escape: dispatches `OnMenuClick` on
 /// [`HELP_MENU_BACK`] if present, clears [`HELP_MENU_VISIBLE`] and [`HELP_SEARCH_ACTIVE`] if
-/// present on `StartMenu`, and restores `COLUMN/_enabled = 1`.
-pub fn close_pause_overlay(game: &mut fnv_game::Game<'_>) {
+/// present on `StartMenu`, and restores `COLUMN/_enabled = 1`. A mod's page that came to
+/// show with the overlay (it is not in `standing`, [`ModsPage::standing`]) is hidden by its
+/// `visible`, as the mod's own way back does (ELMO's message log sets its panel's `visible`
+/// 0 and the column's `_enabled` 1 together, and read the panel as still open here).
+pub fn close_pause_overlay(game: &mut fnv_game::Game<'_>, standing: Option<&[fnv_ui::TileId]>) {
     use fnv_ui::value::Value;
+    if let Some(standing) = standing {
+        for t in shown_mod_tiles(&game.ui_tree) {
+            if !standing.contains(&t) && game.ui_tree.tile(t).get("visible").is_some() {
+                game.ui_tree.set_trait(t, "visible", Value::Num(0.0));
+            }
+        }
+    }
     if let Some(back) = game.ui_tree.find_tile(HELP_MENU_BACK) {
         let path = game.ui_tree.indexed_path_of(back);
         let id = fnv_game::ui_input::tile_id(&game.ui_tree, back);
@@ -380,10 +506,12 @@ pub(crate) fn mcm_open_failure_details(game: &fnv_game::Game<'_>) -> String {
 /// the played world in the game first (`crate::script::with_world`).
 pub fn tick(game: &mut fnv_game::Game<'_>, page: &mut ModsPage) {
     if page.frames == 0 {
+        let sent = page.front;
         *page = ModsPage::default();
         // JIP's menu-open handlers for the start menu, as the original's pause menu opens
-        // (`Game::page_menu_event`); MCM Extender adds its menus to MCM's list there.
-        let ran = game.page_menu_event(menus::START, true);
+        // (`Game::page_menu_event`); MCM Extender adds its menus to MCM's list there. Once
+        // for an opening: the first page sent it already when it is there ([`front_tick`]).
+        let ran = if sent { 0 } else { game.page_menu_event(menus::START, true) };
         let listed = game.data.by_edid(MCM_MODS).map(|l| fnv_game::functions::list_members(game, l).len());
         info!("tiles: the start menu's opening sent to {ran} JIP handlers; MCM's list of mods (MCMMods) holds {listed:?}");
     }
@@ -545,7 +673,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut page = ModsPage { frames: 5, mcm_open: true, closed: false, clicking: true, clicked_at: Some(3), text_input: true };
+        let mut page = ModsPage { frames: 5, mcm_open: true, closed: false, clicking: true, clicked_at: Some(3), text_input: true, front: true, quit_asked: true, no_main_menu: true, standing: Some(Vec::new()) };
         close(game, &mut page);
 
         assert!(game.ui_tree.menu(START_MENU).is_none(), "StartMenu must be unloaded on close");
@@ -806,7 +934,7 @@ End
         assert!(pause_overlay_active(&game.ui_tree), "Help overlay activates after click");
         assert_eq!(pause_overlay_z(Some(&game.ui_tree), false), MODS_Z, "active Help overlay elevates above Pause chrome");
 
-        close_pause_overlay(game);
+        close_pause_overlay(game, None);
         assert!(!pause_overlay_active(&game.ui_tree), "close_pause_overlay cleanly dismisses Help overlay");
         assert_eq!(pause_overlay_z(Some(&game.ui_tree), false), PAUSE_OVERLAY_Z);
     }

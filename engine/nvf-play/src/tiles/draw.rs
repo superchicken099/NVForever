@@ -974,7 +974,12 @@ fn system_colour(v: &Value) -> Option<[f32; 3]> {
             "pipboy" => Some(rgb(interface::pipboy_rgb())),
             // [hypothesis: by their names, the tile's own colour].
             "nosystemcolor" | "uselocalcolor" => None,
-            // `&terminal;`, `&mainmenu;` and unknown names: the HUD's colour [hypothesis].
+            // [hypothesis: by its name, the terminals' screen colour, as their page is drawn].
+            "terminal" => {
+                let c = crate::terminal::screen::bright().to_srgba();
+                Some([c.red, c.green, c.blue])
+            }
+            // `&mainmenu;` and unknown names: the HUD's colour [hypothesis].
             _ => Some(rgb(interface::hud_rgb())),
         },
         // [observed: private jobs hud_jip file_0032, hud_hardcore2 hc4-hc5]
@@ -986,6 +991,7 @@ fn system_colour(v: &Value) -> Option<[f32; 3]> {
         // FalloutNV.exe 1.4.0.525, 2026-12-08, menu-xml.md §3.1.2]: 3 green, 5 amber.
         Value::Num(n) if *n == 3.0 => Some(rgb([33, 231, 121])),
         Value::Num(n) if *n == 5.0 => Some(rgb([255, 182, 66])),
+        Value::Num(n) if *n == fnv_ui::value::USE_LOCAL_COLOUR => None,
         // Other nonzero IDs retain the HUD colour [hypothesis: menu-xml.md §3.1.2].
         Value::Num(n) if *n != 0.0 => Some(rgb(interface::hud_rgb())),
         _ => None,
@@ -1049,7 +1055,7 @@ pub fn fit(tile: &fnv_ui::Tile) -> Fit {
 }
 
 /// Whether `id` is one of `of` or under one.
-fn under(ui: &Ui, id: TileId, of: &[TileId]) -> bool {
+pub(super) fn under(ui: &Ui, id: TileId, of: &[TileId]) -> bool {
     let mut at = Some(id);
     while let Some(t) = at {
         if of.contains(&t) {
@@ -1100,8 +1106,14 @@ fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, r
     let own = [c.red, c.green, c.blue].map(|x| x as f32 / 255.0);
     // `brightness` scales the colour, 255 the colour itself [hypothesis: as the
     // interface's `amber(brightness)`]; clamped to 0..=255 [design].
-    let b = (c.brightness.clamp(0.0, 255.0) / 255.0) as f32;
-    let [r, g, bl] = base_colour(ui, item.tile, own).map(|x| x * b);
+    // `&uselocalcolor;` there is no level: the tile's own colour, whatever its system
+    // colour [observed: the comments of the original's `computers_menu.xml`].
+    let [r, g, bl] = if c.brightness == fnv_ui::value::USE_LOCAL_COLOUR {
+        own
+    } else {
+        let b = (c.brightness.clamp(0.0, 255.0) / 255.0) as f32;
+        base_colour(ui, item.tile, own).map(|x| x * b)
+    };
     let mut alpha = (item.alpha / 255.0).clamp(0.0, 1.0) as f32;
     // A faint fill reads as the hand-built highlights' does, whose alpha is put through
     // the same curve (`crate::menu::look`, `crate::message_menu`) [design: not compared
@@ -1206,7 +1218,45 @@ pub fn pieces_with_fonts(
         }
     }
     out.sort_by(|a, b| a.depth.total_cmp(&b.depth));
+    texts_over_pictures(ui, menu, &mut out);
     (out, drawn_roots.len())
+}
+
+/// Among the pieces of one panel (a tile directly in `menu`) at one summed depth, the
+/// pictures before the texts, each kind in its order [design: ELMO's message log lists its
+/// texts, at depth 0, before the black background they stand on, at the same depth, and the
+/// texts were drawn under it. Of the game's own files only select_menu.xml has the like, a
+/// text before the background it stands on; none lists a picture to hide a text of its
+/// depth. The original's rule for a tie is not observed]. `out` is in drawing order.
+fn texts_over_pictures(ui: &Ui, menu: TileId, out: &mut [Piece]) {
+    let is_text = |p: &Piece| matches!(p.look, Look::Text { .. });
+    let panel = |mut t: TileId| {
+        while let Some(up) = ui.tile(t).parent.filter(|&up| up != menu) {
+            t = up;
+        }
+        t
+    };
+    for run in out.chunk_by_mut(|a, b| a.depth == b.depth) {
+        // The usual run has no picture after a text.
+        let Some(first) = run.iter().position(is_text) else { continue };
+        if run[first..].iter().all(is_text) {
+            continue;
+        }
+        let panels: Vec<TileId> = run.iter().map(|p| panel(p.tile)).collect();
+        let mut order: Vec<usize> = (0..run.len()).collect();
+        for (i, at) in panels.iter().enumerate() {
+            if panels[..i].contains(at) {
+                continue;
+            }
+            let places: Vec<usize> = (i..run.len()).filter(|&k| panels[k] == *at).collect();
+            let (texts, pictures): (Vec<usize>, Vec<usize>) = places.iter().partition(|&&k| is_text(&run[k]));
+            for (place, from) in places.iter().zip(pictures.into_iter().chain(texts)) {
+                order[*place] = from;
+            }
+        }
+        let pieces: Vec<Piece> = order.iter().map(|&k| run[k].clone()).collect();
+        run.clone_from_slice(&pieces);
+    }
 }
 
 /// [design] Pieces for an isolated projected-UI subtree rooted at `root`, shifted by
@@ -1817,6 +1867,8 @@ pub(crate) struct View<'w, 's> {
     vats: Option<Res<'w, super::vats_menu::VatsTiles>>,
     /// The open character menu, for the same decision as the hand-built trait menu's.
     chargen: Option<Res<'w, crate::chargen::ChargenMenus>>,
+    /// The terminal's picture, for mods' tiles on its page (`super::mod_overlay`).
+    terminal: Option<Res<'w, crate::terminal::TerminalImage>>,
 }
 
 /// The colours an [`Ink`] node may carry.
@@ -1863,6 +1915,8 @@ pub(crate) struct MenusDrawn {
     dialog: Drawn,
     /// The classic VATS target screen (`super::vats_menu`).
     vats: Drawn,
+    /// Mods' tiles over a menu drawn by hand (`super::mod_overlay`).
+    overlay: Drawn,
 }
 
 /// The stacking levels of the menus drawn from tiles besides the HUD: their hand-built
@@ -2175,8 +2229,16 @@ pub(crate) fn draw(mut commands: Commands, script: Res<ScriptState>, mut view: V
         && paused_now
         && view.page.as_deref() == Some(&crate::pause::Page::Main)
         && script.rt.as_ref().is_some_and(|rt| super::mods::pause_overlay_active(&rt.game.ui_tree));
-    let start_z = super::mods::pause_overlay_z(script.rt.as_ref().map(|rt| &rt.game.ui_tree), mods_on);
-    mods_page(&mut commands, &script, mods_on || pause_overlay_on, start_z, &mut kit, &mut others.start, &mut nodes, scale * interface::menu_scale(), heading, &glyphs);
+    // What mods put beside the column on its first page.
+    let front_on = !pause_overlay_on
+        && switch.start
+        && paused_now
+        && view.page.as_deref() == Some(&crate::pause::Page::Main)
+        && script.rt.as_ref().is_some_and(|rt| super::mods::front_shown(&rt.game.ui_tree));
+    let start_z = super::mods::pause_overlay_z(script.rt.as_ref().map(|rt| &rt.game.ui_tree), mods_on || front_on);
+    let shown = if front_on { StartTiles::Front } else if mods_on || pause_overlay_on { StartTiles::Page } else { StartTiles::None };
+    mods_page(&mut commands, &script, shown, start_z, &mut kit, &mut others.start, &mut nodes, scale * interface::menu_scale(), heading, &glyphs);
+    overlay_page(&mut commands, &script, view.terminal.as_deref(), &mut kit, &mut others.overlay, &mut nodes, scale * interface::menu_scale(), heading, &glyphs);
     // The HUD at the UI scale (#1631): its places are written for a view 960 / scale units
     // high (`fnv_game::ui_hud::write`), a unit `scale` times the size it is in the menus.
     let _hud = crate::interface::hud_units();
@@ -2303,33 +2365,82 @@ fn item_mod_page(commands: &mut Commands, game: Option<&fnv_game::Game<'_>>, vie
     }
 }
 
+/// The pieces of the tiles mods added to `menu` ([`Select::Mods`], by the `locus` rule), their
+/// fonts loaded, and how many such tiles there are.
+fn mod_pieces(ui: &Ui, menu: TileId, files: Option<&(dyn fnv_ui::Source + Send + Sync)>, kit: &mut FontKit, drawn: &mut Drawn) -> (Vec<Piece>, usize) {
+    kit.ensure_xfonts();
+    let mut stack = ui.mod_added_tiles(menu);
+    while let Some(t) = stack.pop() {
+        let tile = ui.tile(t);
+        if tile.kind == "text" {
+            kit.load(tile.get("font").map_or(0.0, Value::num));
+        }
+        stack.extend(tile.children.iter().copied());
+    }
+    let measured = |font: f64, text: &str, wrap: Option<f64>| kit.face(font).map_or((0.0, 0.0), |face| measure(&face.font, kit.font_number(font), text, wrap));
+    let resolve = |font: f64| kit.font_number(font);
+    let vanilla = files.and_then(|files| archived_names(ui, menu, files, &mut drawn.vanilla));
+    pieces_with_fonts(ui, menu, &measured, &resolve, Select::Mods { vanilla, by_locus: true }, true)
+}
+
+/// Mods' tiles over a menu drawn by hand (`super::mod_overlay`): a terminal's in the
+/// terminal's picture, a casino game's in the window.
+#[allow(clippy::too_many_arguments)]
+fn overlay_page(commands: &mut Commands, script: &ScriptState, terminal: Option<&crate::terminal::TerminalImage>, kit: &mut FontKit, drawn: &mut Drawn, nodes: &mut Nodes, scale: f32, heading: f32, glyphs: &crate::pad::PadGlyphs) {
+    use super::mod_overlay::{shown, Place, LEVEL_UP_Z, TERMINAL_Z, WINDOW_Z};
+    let game = script.rt.as_ref().map(|rt| &rt.game);
+    let open = game.and_then(|g| shown(g).map(|s| (g, s)));
+    // A closed overlay's root stays with its last target ([`paint`]).
+    let target = match open.map(|(_, s)| s.place) {
+        Some(Place::Window) => Some(Target::window(scale, WINDOW_Z).in_frame(interface::MIDDLE)),
+        Some(Place::LevelUp) => Some(Target::window(scale, LEVEL_UP_Z).in_frame(interface::MIDDLE)),
+        Some(Place::Terminal) => terminal.map(|t| Target::image(t.camera, crate::terminal::screen::CANVAS, 1.0, TERMINAL_Z)),
+        None => drawn.target,
+    };
+    let Some(target) = target else { return };
+    let ui = game.filter(|g| g.ui_files.is_some()).map(|g| &g.ui_tree);
+    let (pieces, roots) = match open {
+        Some((game, s)) => mod_pieces(&game.ui_tree, s.menu, game.ui_files.as_deref(), kit, drawn),
+        None => (Vec::new(), 0),
+    };
+    let counts = (roots, pieces.len());
+    if counts != drawn.counts {
+        if let Some((game, s)) = open {
+            info!("tiles: {}: {} mod tiles drawn over the hand-built page ({} items)", game.ui_tree.tile(s.menu).name, counts.0, counts.1);
+        }
+        drawn.counts = counts;
+    }
+    // The terminal's picture has its own pixels to a unit, whatever the UI scale is.
+    let _units = target.camera.map(|_| interface::original_units());
+    paint(commands, drawn, pieces, target, Brightness::File, heading, ui, kit, nodes, glyphs);
+}
+
+/// Which of mods' tiles in the start menu are drawn over the pause menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartTiles {
+    None,
+    /// The Mods page, or a mod's own page over the first one: all of them.
+    Page,
+    /// Beside the column, on its first page (`super::mods::front_shown`).
+    Front,
+}
+
 /// The pause menu's Mods page (T11, `super::mods`): the tiles mods added to `StartMenu`,
 /// drawn as T5 draws the HUD's ([`Select::Mods`]: a loose replacement's own tiles, not the
-/// archived file's), in interface units, at [`super::mods::MODS_Z`]; nothing while `on` is
-/// false.
+/// archived file's), in interface units, at [`super::mods::MODS_Z`].
 #[allow(clippy::too_many_arguments)]
-fn mods_page(commands: &mut Commands, script: &ScriptState, on: bool, z: i32, kit: &mut FontKit, drawn: &mut Drawn, nodes: &mut Nodes, scale: f32, heading: f32, glyphs: &crate::pad::PadGlyphs) {
+fn mods_page(commands: &mut Commands, script: &ScriptState, shown: StartTiles, z: i32, kit: &mut FontKit, drawn: &mut Drawn, nodes: &mut Nodes, scale: f32, heading: f32, glyphs: &crate::pad::PadGlyphs) {
     let files = script.rt.as_ref().and_then(|rt| rt.game.ui_files.as_deref());
     let ui = script.rt.as_ref().filter(|rt| rt.game.ui_files.is_some()).map(|rt| &rt.game.ui_tree);
-    let menu = ui.filter(|_| on).and_then(|ui| ui.menu(super::mods::START_MENU).map(|m| (ui, m)));
+    let menu = ui.filter(|_| shown != StartTiles::None).and_then(|ui| ui.menu(super::mods::START_MENU).map(|m| (ui, m)));
     let (pieces, roots) = match menu {
         Some((ui, menu)) => {
-            kit.ensure_xfonts();
-            let mut stack = ui.mod_added_tiles(menu);
-            while let Some(t) = stack.pop() {
-                let tile = ui.tile(t);
-                if tile.kind == "text" {
-                    kit.load(tile.get("font").map_or(0.0, Value::num));
-                }
-                stack.extend(tile.children.iter().copied());
-            }
-            let measured = |font: f64, text: &str, wrap: Option<f64>| kit.face(font).map_or((0.0, 0.0), |face| measure(&face.font, kit.font_number(font), text, wrap));
-            let resolve = |font: f64| kit.font_number(font);
-            let vanilla = files.and_then(|files| archived_names(ui, menu, files, &mut drawn.vanilla));
-            let (mut drawn, roots) = pieces_with_fonts(ui, menu, &measured, &resolve, Select::Mods { vanilla, by_locus: true }, true);
+            let (mut drawn, roots) = mod_pieces(ui, menu, files, kit, drawn);
             // MCM's trigger is its row in the original's pause column, which NVForever's
             // column stands for (its Mods entry): not drawn over it [design: owner-review.md #34].
-            if let Some(trigger) = ui.find_tile(super::mods::MCM_TRIGGER) {
+            // Beside the column, on its first page, nothing of MCM's is.
+            let stood_for = if shown == StartTiles::Front { super::mods::MCM } else { super::mods::MCM_TRIGGER };
+            if let Some(trigger) = ui.find_tile(stood_for) {
                 drawn.retain(|p| !under(ui, p.tile, &[trigger]));
             }
             (drawn, roots)
@@ -3273,6 +3384,27 @@ mod tests {
         assert_eq!(drawn[3].clip, Some(TileRect { left: 0.0, top: 0.0, width: 40.0, height: 40.0 }));
         assert_eq!(drawn[1].clip, None);
         assert_eq!(drawn[2].look, Look::Text { string: "x".into(), font: 1, wrap: None, alignment: Alignment::Left, scale: 1.0 });
+    }
+
+    /// A panel's texts stand over its own background of the same depth though the file has
+    /// the background later (ELMO's message log), a deeper picture still covers them, and
+    /// two panels keep their order to each other.
+    #[test]
+    fn a_panels_texts_draw_over_its_pictures_of_the_same_depth() {
+        let (mut ui, src) = hud();
+        let menu = ui.menu(HUD_MENU).unwrap();
+        assert!(ui.inject_text(
+            &src,
+            "HUDMainMenu",
+            r#"<rect name="Log"><rect name="Rows"><text name="Row1"><string>a</string></text><text name="Row2"><string>b</string></text></rect>
+                <image name="Ground"><filename>a.dds</filename><width>80</width><height>80</height></image>
+                <image name="Cover"><filename>b.dds</filename><depth>1</depth><width>80</width><height>80</height></image></rect>
+              <rect name="Other"><image name="Picture"><filename>c.dds</filename><width>9</width><height>9</height></image><text name="Last"><string>c</string></text></rect>"#
+        ));
+        ui.update();
+        let (drawn, _) = pieces(&ui, menu, &plain, Select::Mods { vanilla: None, by_locus: false }, false);
+        let names: Vec<_> = drawn.iter().map(|p| ui.tile(p.tile).name.as_str()).collect();
+        assert_eq!(names, ["Ground", "Row1", "Row2", "Picture", "Last", "Cover"]);
     }
 
     #[test]
@@ -4712,6 +4844,36 @@ mod tests {
         assert_eq!(probe.colour, [1.0, 0.0, 1.0, 1.0], "explicit-RGB leaf hotrect paints solid magenta");
         assert!(drawn.iter().all(|p| ui.tile(p.tile).name != "VanillaHighlight"), "unmarked vanilla hotrect stays unpainted");
         assert!(drawn.iter().all(|p| ui.tile(p.tile).name != "OmittedAlpha"), "omitted-alpha hotrect stays unpainted");
+    }
+
+    /// A button as WordleHack makes its letters: a target with a text in it, its fill by its
+    /// own colour once its state says so, else a faint one of the menu's colour.
+    #[test]
+    fn a_coloured_button_paints_its_box_in_its_own_or_the_system_colour() {
+        let key = |name: &str, state: u8| {
+            format!(
+                r#"<hotrect name="{name}"><_state>{state}</_state><target>&true;</target><width>20</width><height>20</height>
+                    <brightness><copy>0</copy>
+                        <add><copy>255</copy><onlyif><copy src="me()" trait="_state"/><eq>0</eq></onlyif></add>
+                        <add><copy>&uselocalcolor;</copy><onlyif><copy src="me()" trait="_state"/><gt>1</gt></onlyif></add>
+                    </brightness>
+                    <alpha><copy>51</copy><add><copy>51</copy><onlyif><copy src="me()" trait="_state"/><gt>1</gt></onlyif></add></alpha>
+                    <red><copy>255</copy><onlyif><copy src="me()" trait="_state"/><gt>1</gt></onlyif></red>
+                    <green>0</green><blue>0</blue>
+                    <text name="{name}Text"><string>Q</string></text></hotrect>"#
+            )
+        };
+        let xml = format!(r#"<menu name="HackingMenu"><systemcolor>3</systemcolor>{}{}</menu>"#, key("Plain", 0), key("Hint", 2));
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&MemSource::default().with("hacking.xml", &xml), "hacking.xml").unwrap();
+        ui.update();
+        let measure = |_: f64, _: &str, _: Option<f64>| (8.0, 8.0);
+        let drawn = pieces(&ui, menu, &measure, Select::Whole { kept: &[], strip: None }, true).0;
+        let of = |name: &str| drawn.iter().find(|p| ui.tile(p.tile).name == name).unwrap_or_else(|| panic!("{name} draws"));
+        assert_eq!(of("Hint").look, Look::Box);
+        assert_eq!(of("Hint").colour, [1.0, 0.0, 0.0, 0.4]);
+        assert_eq!(of("Plain").colour, [33.0 / 255.0, 231.0 / 255.0, 121.0 / 255.0, 0.2]);
+        assert_eq!(of("HintText").colour[3], 1.0, "the fill's alpha is not its text's");
     }
 
 }

@@ -72,11 +72,19 @@ pub fn menu_class_number(name: &str) -> Option<u16> {
     MENU_CLASSES.iter().find(|(s, _)| s.eq_ignore_ascii_case(name)).map(|(_, n)| *n)
 }
 
+/// `&uselocalcolor;`'s number ([`sym_number`]).
+pub const USE_LOCAL_COLOUR: f64 = -1.0;
+
 /// Menu class IDs use MENU_CLASSES' documented numbers. Arithmetic flags keep their
 /// existing numbers
 /// [hypothesis: `&true;` 1 and `&false;` 0, from the meter prefab picking its picture by
 /// `_filename_` + `_SolidMeter`; the platform flags 0 on a PC, since the files guard
 /// console-only lengths with them. Observer check: menu-xml.md §8].
+///
+/// `&uselocalcolor;` as a `brightness` picks the tile's own `red`, `green` and `blue` over
+/// its `systemcolor` [observed: the comments of the original's `computers_menu.xml`], and
+/// files add it up (`0`, plus it when the row is highlighted), so it is a number, and none
+/// of the levels 0 to 255 [hypothesis: which one].
 pub fn sym_number(name: &str) -> Option<f64> {
     if let Some(code) = menu_class_number(name) {
         return Some(f64::from(code));
@@ -86,6 +94,7 @@ pub fn sym_number(name: &str) -> Option<f64> {
         // [observed: private job hud_jip file_0032; hud_hardcore2 hc4-hc5]
         "hudmain" => 1.0,
         "hudalt" => 2.0,
+        "uselocalcolor" => USE_LOCAL_COLOUR,
         "false" | "xbox" | "console" | "xenon" => 0.0,
         _ => return None,
     })
@@ -247,6 +256,7 @@ mod tests {
     fn observed_hud_colour_ids() {
         assert_eq!(Value::Sym("hudmain".into()).num(), 1.0);
         assert_eq!(Value::Sym("hudalt".into()).num(), 2.0);
+        assert_eq!(Value::Sym("uselocalcolor".into()).num(), USE_LOCAL_COLOUR);
     }
 
     #[test]

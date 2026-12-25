@@ -190,6 +190,8 @@ pub struct OtherState {
     pub jg9: crate::nvse_jg9::Jg9State,
     /// JohnnyGuitar batch 10's requests and switches for the engine (`nvse_jg10`).
     pub jg10: crate::nvse_jg10::Jg10State,
+    /// The open level-up menu's rows in the tile tree (`levelup_tiles`).
+    pub levelup_tiles: crate::levelup_tiles::State,
 }
 
 /// The bit of DisablePlayerControlsAltEx's flags for each control group, in the order of

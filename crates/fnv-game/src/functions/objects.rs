@@ -116,6 +116,7 @@ pub fn place_at_me(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     for _ in 0..refs {
         let r = g.place_scene_base(base, cell, pos, rot, each)?;
         note_created(g, r);
+        g.projectile_placed(r, base);
         if explodes {
             g.combat_requests.push(crate::combat::CombatRequest::Explode { explosion: base, at: pos, source: Some(at) });
         }
@@ -148,6 +149,7 @@ pub fn place_at_reticle(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, Str
     for _ in 0..refs {
         let r = g.place_scene_base(base, cell, pos, rot, each)?;
         note_created(g, r);
+        g.projectile_placed(r, base);
         last = Some(r);
     }
     Ok(last.map(|r| Value::Ref(r.0)).unwrap_or(Value::NONE))

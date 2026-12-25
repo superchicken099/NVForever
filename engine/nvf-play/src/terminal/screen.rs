@@ -746,15 +746,19 @@ pub fn spawn_scanlines(c: &mut ChildSpawnerCommands, faces: &Faces, canvas: Rect
 /// `read`: the entries drawn dimmer (the Grey Read Notes tweak on).
 /// `typed_for`: the seconds since the page came up, how far its text has typed out
 /// ([`Typed`]).
+/// `hidden`: a mod's page is in place of the session's ([`super::ModPage`]): the ground and
+/// the scanlines only.
 #[allow(clippy::too_many_arguments)]
 /// `picture`: an open image note's picture and its size ([`note_picture`]), when it could be read.
-pub fn spawn(commands: &mut Commands, camera: Entity, faces: &Faces, session: &Session, game: &fnv_game::Game, cursor_on: bool, read: Option<&super::ReadEntries>, typed_for: f32, picture: Option<&(Handle<Image>, Vec2)>) -> Drawn {
+pub fn spawn(commands: &mut Commands, camera: Entity, faces: &Faces, session: &Session, hidden: bool, game: &fnv_game::Game, cursor_on: bool, read: Option<&super::ReadEntries>, typed_for: f32, picture: Option<&(Handle<Image>, Vec2)>) -> Drawn {
     TYPING.with(|t| t.set((typed_for, 0.0)));
     let mut rows = Drawn::default();
     let root = Node { overflow: Overflow::clip(), ..at(0.0, 0.0, CANVAS.x, CANVAS.y) };
     commands.spawn((ScreenRoot, root, UiTargetCamera(camera), Name::new("Terminal screen"))).with_children(|c| {
         spawn_background(c, faces, Rect::from_corners(Vec2::ZERO, CANVAS));
         match &session.page {
+            // A mod's page is drawn over the ground instead (`super::ModPage`).
+            _ if hidden => {}
             Page::Hacking(h) => hacking_page(c, &faces.text, &faces.lit, h, cursor_on),
             Page::LockedOut(lines) => lockout_page(c, &faces.text, lines),
             Page::Menu(m) => menu_page(c, &faces.text, &faces.lit, m, game, cursor_on, &mut rows, read, picture),
@@ -1605,7 +1609,7 @@ mod tests {
         };
         let drawn_note = {
             let mut commands = world.commands();
-            spawn(&mut commands, camera, &faces, &note_session, &game, true, None, f32::INFINITY, None)
+            spawn(&mut commands, camera, &faces, &note_session, false, &game, true, None, f32::INFINITY, None)
         };
         assert_eq!(drawn_note.note, Some(NoteWindow { note: note_id, first: 0, shown: 13, total: 20 }));
 
@@ -1629,7 +1633,7 @@ mod tests {
         };
         let drawn_list = {
             let mut commands = world.commands();
-            spawn(&mut commands, camera, &faces, &list_session, &game, true, None, f32::INFINITY, None)
+            spawn(&mut commands, camera, &faces, &list_session, false, &game, true, None, f32::INFINITY, None)
         };
         assert_eq!(drawn_list.rows.len(), 2);
         assert_eq!(drawn_list.rows[0].1.min.y, expected_welcome.body_y);
