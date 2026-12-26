@@ -324,6 +324,9 @@ Graphics, the launcher on High performance [design].
 - Continue (the newest save, with its picture, name, level and place: `--play --load`),
   Main menu (`--play --menu`), Play Co-Op (`--play --menu`, shown whenever the game exe is found), and More: New game (`--play --new-game`), the explorer
   (`--explore`) and "Close the launcher when the game starts" (`[Launcher] CloseOnPlay`).
+- The VR switch, between More and the big button (Windows only, off by default,
+  `[Launcher] VR`): while it is on, every start but the explorer's gets `--vr`
+  (`src/launch.rs` `vr_arg`) and the big button says "in VR" (vr.md) [design: 2026-12-25].
   No `--data` is passed: the game reads its folder from the INI, so a launcher start is a
   player's start in every way (reports included, by the player's own choice).
 - With no usable game folder every start goes to the Game folder page and says the folder

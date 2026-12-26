@@ -1692,7 +1692,8 @@ impl App {
         let layers = self.home.as_ref().map(|h| plugins::mod_content_layers(&h.mods())).unwrap_or_default();
         let logs = self.home.as_ref().map(EngineHome::logs);
         let repaint = ctx.clone();
-        let extra = self.home.as_ref().map(crate::codemods::launch_args).unwrap_or_default();
+        let mut extra = self.home.as_ref().map(crate::codemods::launch_args).unwrap_or_default();
+        extra.extend(launch::vr_arg(self.launcher_flag(VR_KEY, false), &start));
         let started = launch::spawn(&exe, &start, &extra, &layers).and_then(|c| crate::watch::Watch::start(c, logs, crate::watch::DRAIN_GRACE, move || repaint.request_repaint()));
         match started {
             Ok(w) => {
@@ -2543,7 +2544,10 @@ impl App {
                     nightly_badge(ui, (bar_h * 0.26).clamp(10.0, 18.0));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // As high as the big buttons, so More and the switch stand in their middle.
+                    ui.set_min_height(bar_h);
                     ui.add_enabled_ui(!running, |ui| {
+                        ui.set_min_height(bar_h);
                         theme::menu_button(ui, RichText::new("More").size((bar_h * 0.26).clamp(10.0, 28.0)), |ui| {
                             if ui.add(theme::button(theme::Kind::Regular, "New game")).clicked() {
                                 self.start(ctx, Start::NewGame);
@@ -2563,6 +2567,10 @@ impl App {
                                 self.set_launcher_key("CloseOnPlay", if close { "1" } else { "0" });
                             }
                         });
+                        if launch::VR_OFFERED {
+                            self.vr_switch(ui);
+                        }
+                        let vr = launch::VR_OFFERED && self.launcher_flag(VR_KEY, false);
                         let (title, sub, start) = match &self.newest {
                             _ if running && self.bench.is_some() => ("Benchmarking…".to_string(), "the benchmark window is open".to_string(), None),
                             _ if running => ("Running…".to_string(), "the game is open".to_string(), None),
@@ -2570,6 +2578,7 @@ impl App {
                             Some(s) => ("Continue".to_string(), format!("{} · {}", s.name, s.detail), Some(Start::Load(s.path.clone()))),
                             None => ("Play".to_string(), "new game from the main menu".to_string(), Some(Start::MainMenu)),
                         };
+                        let title = if vr && start.is_some() { format!("{title} in VR") } else { title };
                         if big_button(ui, &title, &sub, true, bar_h).clicked() {
                             if let Some(s) = start {
                                 self.start(ctx, s);
@@ -2603,6 +2612,28 @@ impl App {
         }));
     }
 }
+
+impl App {
+    /// The VR switch beside Play: every start of the game but the explorer goes to the
+    /// headset while it is on (`[Launcher] VR`, `launch::vr_arg`). The bar's row runs from
+    /// the right, so the switch comes first and its word stands to the left of it.
+    fn vr_switch(&mut self, ui: &mut egui::Ui) {
+        let mut on = self.launcher_flag(VR_KEY, false);
+        let switch = toggle(ui, &mut on);
+        let color = if on { theme::p().accent_text } else { theme::p().weak };
+        let word = ui.add(egui::Label::new(RichText::new("VR").size(14.0).strong().color(color)).selectable(false).sense(Sense::click()));
+        if word.clicked() {
+            on = !on;
+        }
+        if switch.on_hover_text(VR_ABOUT).changed() || word.on_hover_text(VR_ABOUT).clicked() {
+            self.set_launcher_key(VR_KEY, if on { "1" } else { "0" });
+        }
+    }
+}
+
+/// The VR switch's key in `[Launcher]`, off without it.
+const VR_KEY: &str = "VR";
+const VR_ABOUT: &str = "Play in a VR headset. Turn the headset and SteamVR on first. In VR the game takes its input from the headset's controllers only, not from the mouse and keyboard.";
 
 const REPO: &str = "https://github.com/LootJunkieAzza/NVForever";
 

@@ -69,6 +69,17 @@ impl Start {
     }
 }
 
+/// Whether this launcher offers the game's VR mode: the game has it on Windows alone
+/// (engine/nvforever `vr/`, through an OpenXR runtime such as SteamVR).
+pub const VR_OFFERED: bool = cfg!(windows);
+
+/// The argument that plays `start` in a headset, when the launcher's VR switch is `on`.
+/// The explorer is a look round with the PC's own controls, which VR mode takes no input
+/// from, so it stays on the screen [design].
+pub fn vr_arg(on: bool, start: &Start) -> Option<String> {
+    (on && VR_OFFERED && *start != Start::Explorer).then(|| "--vr".to_string())
+}
+
 /// The game program: `[Launcher] Exe` of the INI when it is a file outside the game folder
 /// (`game`), else the one beside the launcher (a release archive has both), else a build of
 /// this checkout (developers). A program inside the game folder is the original game's
@@ -290,6 +301,16 @@ mod tests {
         let a = Start::Load(PathBuf::from("s").join("q.nvfsave")).args();
         assert_eq!(&a[..2], ["--play", "--load"]);
         assert!(a[2].ends_with("q.nvfsave"));
+    }
+
+    /// The VR switch: every way into the game but the explorer, and only when it is on.
+    #[test]
+    fn the_vr_switch_adds_the_game_s_vr_argument() {
+        for start in [Start::MainMenu, Start::NewGame, Start::Load(PathBuf::from("q.nvfsave"))] {
+            assert_eq!(vr_arg(true, &start).as_deref(), VR_OFFERED.then_some("--vr"), "{start:?}");
+            assert_eq!(vr_arg(false, &start), None, "{start:?}");
+        }
+        assert_eq!(vr_arg(true, &Start::Explorer), None);
     }
 
     /// #2938: the Game folder box's first guess.
