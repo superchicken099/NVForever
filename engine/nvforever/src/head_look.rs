@@ -521,11 +521,16 @@ pub(crate) fn track(
     mut seen: Local<Vec<Seen>>,
     bridge: Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>,
     mut frame: Option<ResMut<nvf_play::codemod_p4a::MotionFrame>>,
+    hands: Option<Res<nvf_play::HandAim>>,
 ) {
     let t0 = std::time::Instant::now();
     let dt = time.delta_secs();
     let cam = camera.iter().next().map(|g| g.translation());
+    // VR: the headset's eyes, where the player's head really is (FNVVR Reborn's NPCs look
+    // at the headset, vr_npc_gaze.cpp).
+    let headset = hands.as_ref().and_then(|h| h.head).map(space::to_bevy);
     let player_eyes = match &player {
+        Some(_) if headset.is_some() => headset,
         Some(p) => Some(space::to_bevy(p.eye())),
         None => cam.filter(|_| settings.camera_is_player),
     };

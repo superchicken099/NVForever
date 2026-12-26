@@ -46,11 +46,11 @@ pub use nvf_settings_layout::*;
 use crate::settings::Setting;
 
 #[cfg(test)]
-pub const DESKTOP_TAB_ORDER: [&str; 10] = nvf_settings_layout::TAB_ORDER;
+pub const DESKTOP_TAB_ORDER: [&str; 11] = nvf_settings_layout::TAB_ORDER;
 #[cfg(target_os = "android")]
-pub const TAB_ORDER: [&str; 11] = MOBILE_TAB_ORDER;
+pub const TAB_ORDER: [&str; 12] = MOBILE_TAB_ORDER;
 #[cfg(not(target_os = "android"))]
-pub const TAB_ORDER: [&str; 10] = nvf_settings_layout::TAB_ORDER;
+pub const TAB_ORDER: [&str; 11] = nvf_settings_layout::TAB_ORDER;
 
 /// One line of a section: a registered row (its index in the registry) or a Controls row
 /// (its name after [`CONTROL_PREFIX`]).
@@ -138,8 +138,9 @@ pub fn resolve_layout(list: &[Setting]) -> ResolvedLayout {
     } else {
         resolve_layout_with(list, &TAB_ORDER, &[], &[])
     };
-    // Budget rows register only after package discovery. Keep other empty tabs.
-    layout.tabs.retain(|tab| tab.name != "Code Mods" || !tab.sections.is_empty());
+    // Budget rows register only after package discovery, and the VR tab's only in a VR run
+    // (engine/nvforever/src/vr/comfort.rs). Keep other empty tabs.
+    layout.tabs.retain(|tab| (tab.name != "Code Mods" && tab.name != VR_TAB) || !tab.sections.is_empty());
     layout
 }
 
@@ -665,6 +666,21 @@ mod shared_table_tests {
         ("flashlight-brightness", "Flashlight"),
         ("flashlight-beam-width", "Flashlight"),
         ("flashlight-beam-softness", "Flashlight"),
+        // The VR tab's rows, a VR run's only (engine/nvforever/src/vr/comfort.rs, the fork owner
+        // 2026-12-15: Reborn's VR options page).
+        ("vr-turning", "VR"),
+        ("vr-smooth-turn-speed", "VR"),
+        ("vr-snap-turn-angle", "VR"),
+        ("vr-interface-distance", "VR"),
+        ("vr-interface-size", "VR"),
+        ("vr-foveation", "VR"),
+        ("vr-sneak", "VR"),
+        ("vr-roomscale", "VR"),
+        ("vr-hand-hud", "VR"),
+        ("vr-reticle", "VR"),
+        ("vr-highlight", "VR"),
+        ("vr-manual-reload", "VR"),
+        ("vr-pipboy-size", "VR"),
     ];
 
     /// What every tweak's key starts with (#1892's `tweaks.rs`: `concat!("tweak-", $key)`).
@@ -1726,8 +1742,9 @@ mod android_profile_tests {
         } else {
             resolve_desktop_layout(&list)
         };
-        // The explicit profile includes the optional tab in its table.
-        expected.tabs.retain(|tab| tab.name != "Code Mods");
+        // The explicit profile includes the optional tabs in its table (Code Mods; VR, a VR
+        // run's only).
+        expected.tabs.retain(|tab| tab.name != "Code Mods" && tab.name != VR_TAB);
         assert_eq!(super::resolve_layout(&list), expected);
         let mobile = resolve_mobile_layout(&list);
         assert_eq!(keys(&list, &mobile, MOBILE_TAB), ["[Gyroscope]", "touch-gyro-v1"]);

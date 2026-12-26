@@ -209,7 +209,9 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Blackj
             }
             // The buttons, while the cards are down.
             if !s.busy(now) {
-                let column = Node { position_type: PositionType::Absolute, right: u(BUTTONS_RIGHT), top: u(BUTTONS_TOP), width: u(0.0), height: u(6.0 * BUTTON_H), ..default() };
+                let keys = s.buttons().iter().flatten().map(|(_, hint, _)| c.text_width(FontKind::Menu, hint)).fold(0.0, f32::max);
+                let right = crate::casino_hud::column_right(BUTTONS_RIGHT, HINT_GAP + keys);
+                let column = Node { position_type: PositionType::Absolute, right: u(right), top: u(BUTTONS_TOP), width: u(0.0), height: u(6.0 * BUTTON_H), ..default() };
                 m.spawn(column).with_children(|b| {
                     // Only the options offered, packed against the bottom of the column with
                     // no gaps, so the list closes up and grows as they come and go

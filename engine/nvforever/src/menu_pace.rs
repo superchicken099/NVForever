@@ -140,10 +140,13 @@ fn follow(
     mut rate: ResMut<PlayRate>,
     mut cap: ResMut<MenuCap>,
     mut counted: ResMut<MenuFrames>,
+    headset: Option<Res<nvf_play::player::HeadsetView>>,
 ) {
     let state = state.map(|s| *s.get());
     let menu = in_menu(state, paused.is_some_and(|p| p.0), main_menu.is_some_and(|m| m.open));
-    let now = if !menu || *OFF {
+    // Not in VR: the headset's runtime paces every frame, menus too, and a slower menu
+    // leaves the world around the panel late each frame (`nvf_play::player::HeadsetView`).
+    let now = if !menu || *OFF || headset.is_some() {
         if state == Some(PlayState::Playing) && !menu {
             rate.add(time.delta_secs_f64());
         }

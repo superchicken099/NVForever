@@ -74,6 +74,7 @@ use bevy::core_pipeline::{
 use bevy::prelude::*;
 use bevy::render::{
     camera::ExtractedCamera,
+    extract_component::ExtractComponent,
     render_resource::{
         Buffer, BufferDescriptor, BufferUsages, Extent3d, MapMode, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, SpecializedRenderPipelines, TexelCopyBufferInfo,
         TexelCopyBufferLayout, Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
@@ -417,6 +418,13 @@ struct Written {
 /// capture the pre-expansion `[0, 1]` tonemapped frame deterministically [design, #3808].
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SaveShotSystems;
+
+/// On the 3D camera a save's thumbnail is taken from while none draws to the window: a
+/// headset's left eye. Whoever puts it on a camera has it extracted
+/// (`ExtractComponentPlugin`); without one nothing changes [design].
+#[derive(Component, Clone, Copy, Default, ExtractComponent)]
+#[extract_app(RenderApp)]
+pub struct SaveShotView;
 
 /// The pre-UI world picture as captured for a save thumbnail.
 struct Shot {
@@ -1100,9 +1108,9 @@ struct RenderSaveShot {
 }
 
 /// Allocate the temporary pre-UI capture texture and staging buffer only on a frame a save
-/// thumbnail was requested (#3808). Selects only a `Camera3d` targeting the primary window
-/// so `capture_save_shot` (in `Core3d`) always matches it. Zero persistent VRAM cost
-/// between saves.
+/// thumbnail was requested (#3808). Selects only a `Camera3d` targeting the primary window,
+/// or the one marked [`SaveShotView`] when there is none, so `capture_save_shot` (in
+/// `Core3d`) always matches it. Zero persistent VRAM cost between saves.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn prepare_save_shot(
     bridge: Res<ShotBridge>,
@@ -1113,6 +1121,7 @@ fn prepare_save_shot(
     pipelines: Option<ResMut<SpecializedRenderPipelines<BlitPipeline>>>,
     primary_windows: Query<MainEntity, (With<ExtractedWindow>, With<PrimaryWindow>)>,
     views: Query<(Entity, &ViewTarget, &ExtractedCamera, Option<&ResolvedCompositingSpace>), With<Camera3d>>,
+    marked: Query<(Entity, &ViewTarget, &ExtractedCamera, Option<&ResolvedCompositingSpace>), (With<Camera3d>, With<SaveShotView>)>,
 ) {
     state.prepared = None;
     let req_id = bridge.requested.load(Ordering::Acquire);
@@ -1129,6 +1138,7 @@ fn prepare_save_shot(
         .iter()
         .filter(|(_, _, c, _)| matches!(c.target, Some(NormalizedRenderTarget::Window(w)) if w.entity() == primary) && !matches!(c.output_mode, CameraOutputMode::Skip))
         .min_by_key(|(_, _, c, _)| c.sorted_camera_index_for_target)
+        .or_else(|| marked.iter().next())
     else {
         return;
     };

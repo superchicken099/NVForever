@@ -53,7 +53,13 @@ pub struct Section {
 }
 
 /// The tabs, in the order the page lists them [design: #1953; the overhaul].
-pub const TAB_ORDER: [&str; 10] = ["Gameplay", "Display", "Audio", "Controls", "Graphics", COOP_TAB, NVF_FEATURES_TAB, TWEAKS_TAB, "Debug", "Code Mods"];
+/// VR after Controls, where FNVVR Reborn adds its VR entry to the Settings list [design:
+/// 2026-12-15; observed: the FNVVR Reborn source, vr_options_menu.cpp `appendControlsEntry`]; it
+/// lists rows only in a VR run, and the page leaves it off without them
+/// (nvf_play::settings_layout).
+pub const TAB_ORDER: [&str; 11] = ["Gameplay", "Display", "Audio", "Controls", VR_TAB, "Graphics", COOP_TAB, NVF_FEATURES_TAB, TWEAKS_TAB, "Debug", "Code Mods"];
+/// The VR tab: the headset's own rows (engine/nvforever/src/vr/comfort.rs), a VR run only.
+pub const VR_TAB: &str = "VR";
 /// Code-mod developer mode's rows of `codemods.ini`, section `[CodeMods]`, written by the
 /// launcher and read by the game (#8186). Their `_` keeps them apart from mod IDs, which
 /// are `[a-z0-9-]` [design].
@@ -80,7 +86,7 @@ pub const fn group_section(subgroup: &'static str, heading: &'static str, keys: 
 }
 
 pub const MOBILE_TAB: &str = "Mobile";
-pub const MOBILE_TAB_ORDER: [&str; 11] = ["Gameplay", "Display", "Audio", "Controls", MOBILE_TAB, "Graphics", COOP_TAB, NVF_FEATURES_TAB, TWEAKS_TAB, "Debug", "Code Mods"];
+pub const MOBILE_TAB_ORDER: [&str; 12] = ["Gameplay", "Display", "Audio", "Controls", VR_TAB, MOBILE_TAB, "Graphics", COOP_TAB, NVF_FEATURES_TAB, TWEAKS_TAB, "Debug", "Code Mods"];
 
 /// Additional controller rows registered by the port.
 pub const ANDROID_CONTROLLER_KEYS: [&str; 4] = [
@@ -1153,6 +1159,13 @@ pub const SECTIONS: &[Section] = &[
     // The developer rows, then those that only make the game look broken when off, and the
     // experimental Deferred present [design: owner 2026-12-23, #9746].
     section("Debug", None, &["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "phys-step-off-chain", "lip-sync", "head-tracking", "foot-ik", "sky-clock", "child-world-door-handoff", "deferred-present"]),
+    // VR (a VR run only): Reborn's turning rows first, as its page lists them, then the
+    // interface panel's.
+    section(VR_TAB, Some("Turning"), &["vr-turning", "vr-smooth-turn-speed", "vr-snap-turn-angle"]),
+    section(VR_TAB, Some("Interface"), &["vr-interface-distance", "vr-interface-size"]),
+    section(VR_TAB, Some("Picture"), &["vr-foveation"]),
+    section(VR_TAB, Some("Body"), &["vr-sneak", "vr-roomscale"]),
+    section(VR_TAB, Some("Hands"), &["vr-hand-hud", "vr-reticle", "vr-highlight", "vr-manual-reload", "vr-pipboy-size"]),
     section("Code Mods", Some("Asset budget"), &[
         "codemod-asset-budget",
         "codemod-legacy-gltf-import",

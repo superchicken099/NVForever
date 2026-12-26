@@ -66,6 +66,17 @@ impl WindowChoice {
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExclusiveStepDown(pub bool);
 
+/// The window's size while it is fixed (VR: the left eye's preview, vr/preview.rs), physical
+/// pixels: 720p [design, the fork owner 2026-12-21].
+pub const FIXED_SIZE: (u32, u32) = (1280, 720);
+
+/// While present, the window keeps the size and mode it was made with: the Display settings
+/// (resolution, full screen, monitor) are saved as chosen but not applied to it
+/// ([`apply_display`]). VR inserts it: the window is the headset's preview there, and the
+/// interface panel keeps the window's first size (vr/stereo.rs).
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct FixedWindow;
+
 /// Full screen's resolution: `None` the monitor's own (borderless), else that size
 /// (exclusive full screen).
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -670,8 +681,12 @@ fn apply_display(
     mut last: Local<Option<DisplayWant>>,
     mut state: Local<DisplayState>,
     scale_wanted: Option<ResMut<crate::upscaler::scale::RenderScaleWanted>>,
+    fixed: Option<Res<FixedWindow>>,
     _main_thread: NonSendMarker,
 ) {
+    if fixed.is_some() {
+        return;
+    }
     // macOS, Wayland, AMD on Windows, or no video mode of the size: full screen below the display's own size
     // is a render scale, not a video mode (`full_screen_render_scale`).
     if let Some(mut wanted) = scale_wanted {

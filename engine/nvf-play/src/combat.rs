@@ -2383,6 +2383,16 @@ impl Combat {
         (self.melee, self.swings.swing.as_ref().map(|s| s.power.is_some()))
     }
 
+    /// The form of the weapon equipped (VR's camera screen looks its model up).
+    pub fn weapon_form(&self) -> Option<FormId> {
+        self.weapon
+    }
+
+    /// The editor ID of the weapon in use (VR's binoculars, nvforever vr/binoculars.rs).
+    pub fn weapon_edid(&self) -> Option<String> {
+        self.weapon.and_then(|id| self.player_stats(id)).and_then(|w| w.edid)
+    }
+
     pub fn player_stats(&self, id: FormId) -> Option<WeaponStats> {
         let w = self.forms.weapons.get(&id)?;
         Some(if self.equipped.flatten() == Some(id) && self.mods != 0 { w.modded(self.mods) } else { w.clone() })
@@ -2426,6 +2436,11 @@ impl Combat {
             }
         }
         (speed > 0.0).then_some((speed, gravity))
+    }
+
+    /// VR (nvforever vr/hands.rs): a weapon is equipped, drawn or not, other than the Fists.
+    pub fn has_weapon(&self) -> bool {
+        self.weapon.is_some() && self.weapon != self.fists
     }
 
     /// The Fists (WEAP `Fists`), the unarmed weapon.
@@ -3403,7 +3418,7 @@ fn track_limbs(mut limbs: ResMut<PlayerLimbs>, mut script: Option<ResMut<ScriptS
 /// 9672-crippled-limbs-beyond-the-help; design: how]. The view is thrown off by up to
 /// `flinch_kick_deg`, a swing under way is broken off, and for `flinch_time` no attack
 /// starts (the trigger counts as released).
-fn player_flinch(mut c: ResMut<Combat>, mut feedback: ResMut<HitFeedback>, mut player: ResMut<Player>, mut control: ResMut<PlayerControl>, mut anim: ResMut<WeaponAnim>, tweaks: Option<Res<crate::tweaks::TweakSettings>>) {
+fn player_flinch(mut c: ResMut<Combat>, mut feedback: ResMut<HitFeedback>, mut player: ResMut<Player>, mut control: ResMut<PlayerControl>, mut anim: ResMut<WeaponAnim>, tweaks: Option<Res<crate::tweaks::TweakSettings>>, headset: Option<Res<crate::player::HeadsetView>>) {
     // The player's tweak: the player never staggers [design: docs/design/tweaks.md].
     let no_stagger = tweaks.is_some_and(|t| t.no_player_stagger);
     let c = &mut *c;
@@ -3414,8 +3429,11 @@ fn player_flinch(mut c: ResMut<Combat>, mut feedback: ResMut<HitFeedback>, mut p
             continue;
         }
         let (yaw, pitch) = ((c.flinch_rng.next_f32() * 2.0 - 1.0) * c.tuning.flinch_kick_deg, (c.flinch_rng.next_f32() * 2.0 - 1.0) * c.tuning.flinch_kick_deg * 0.5);
-        player.heading += yaw.to_radians();
-        player.pitch = (player.pitch + pitch.to_radians()).clamp(-MAX_PITCH, MAX_PITCH);
+        // Not a headset's view (`crate::player::HeadsetView`): the swing is still broken.
+        if headset.is_none() {
+            player.heading += yaw.to_radians();
+            player.pitch = (player.pitch + pitch.to_radians()).clamp(-MAX_PITCH, MAX_PITCH);
+        }
         c.flinch_until = now + c.tuning.flinch_time;
         c.flinch_end = Some(c.flinch_until);
         let broke = c.swings.swing.is_some();
@@ -3747,6 +3765,7 @@ fn arm_sway(
     vats: Option<Res<crate::vats_mode::VatsMode>>,
     mut player: ResMut<Player>,
     mut sway: Local<(f32, [f32; 2], bool)>,
+    headset: Option<Res<crate::player::HeadsetView>>,
 ) {
     let amp = match limbs.arms() {
         (true, true) => c.tuning.arms_sway_deg,
@@ -3754,7 +3773,8 @@ fn arm_sway(
         _ => c.tuning.arm_sway_deg,
     };
     let classic_vats = vats.as_deref().is_some_and(crate::vats_mode::VatsMode::classic_holds_aim);
-    let on = amp > 0.0 && control.aiming && anim.ready && !control.cinematic && !classic_vats;
+    // Not a headset's view (`crate::player::HeadsetView`), which the head alone turns.
+    let on = amp > 0.0 && control.aiming && anim.ready && !control.cinematic && !classic_vats && headset.is_none();
     let (t, last, was) = &mut *sway;
     if on != *was {
         info!("combat: the view {} (crippled arms)", if on { "sways while aiming" } else { "stops swaying" });
@@ -3915,7 +3935,7 @@ fn player_vats_cone(c: &mut Combat, mut script: Option<&mut ScriptState>, sim: &
     }
     let shooter = attacker(script.as_deref_mut(), sim, &c.rules, FormId::PLAYER_REF, w, false);
     let sp = spread_perks(&mut c.spread_perks_logged, script.as_deref_mut(), sim, id);
-    let stance = player_stance(control, phys, limbs, shooter.skill, shooter.strength, sp);
+    let stance = player_stance(control, false, phys, limbs, shooter.skill, shooter.strength, sp);
     let chain = c.forms.chain_with(id, w, c.ammo);
     let effects: Vec<&AmmoEffect> = chain.ammo_effects.iter().filter_map(|e| c.forms.ammo_effects.get(e)).collect();
     let vats_spread = spread::vats_actor_spread(&c.rules, &c.tuning, w, &stance);
@@ -3961,9 +3981,10 @@ impl Default for SpreadPerks {
 
 /// The player's stance for the spread: aiming, moving, running, sneaking, in the air,
 /// the weapon's skill and Strength, crippled arms, the spread perks.
-fn player_stance(control: &PlayerControl, phys: &PhysState, limbs: &PlayerLimbs, skill: f32, strength: f32, perks: SpreadPerks) -> Stance {
+/// `steady`: the VR hands hold the weapon with both ([`crate::HandAim::steady`]).
+fn player_stance(control: &PlayerControl, steady: bool, phys: &PhysState, limbs: &PlayerLimbs, skill: f32, strength: f32, perks: SpreadPerks) -> Stance {
     Stance {
-        aiming: control.aiming,
+        aiming: control.aiming || steady,
         moving: phys.player.as_ref().is_some_and(|ch| ch.velocity[0].hypot(ch.velocity[1]) > 1.0),
         running: control.always_run,
         sneaking: control.sneak,
@@ -4990,12 +5011,21 @@ pub(crate) fn fire(
     sfx: Option<Res<Sfx>>,
     mut sounds: MessageWriter<PlaySound>,
     mut casings: MessageWriter<CasingFx>,
-    mut loops: MessageWriter<LoopSound>,
-    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks, location, ws, kill_cam): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::Location>>, Option<Res<crate::world_sounds::WorldSounds>>, Option<Res<crate::kill_cam::KillCam>>),
+    (mut loops, mut hand_reload): (MessageWriter<LoopSound>, Option<ResMut<crate::HandReload>>),
+    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks, location, ws, kill_cam, hand_aim): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::Location>>, Option<Res<crate::world_sounds::WorldSounds>>, Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::HandAim>>),
 ) {
+    // VR: the weapon's line from the tracked hand, when the hand aims (crate::HandAim).
+    let hand_line = hand_aim.as_deref().and_then(|h| h.line);
+    let steady = hand_aim.as_deref().is_some_and(|h| h.steady);
+    // With the weapon in the hand, its muzzle where the hand holds it (`HandAim::muzzle`; none
+    // until the weapon is placed there: the shots leave from the hand).
+    let muzzle = if hand_line.is_some() { hand_aim.as_deref().and_then(|h| h.muzzle) } else { anim.muzzle };
     let keep_chosen = tweaks.as_deref().is_some_and(|t| t.keep_chosen_ammo);
     let dt = time.delta_secs();
     let c = &mut *c;
+    if let Some(h) = hand_reload.as_deref_mut() {
+        h.weapon = None;
+    }
     c.time += dt;
     // The view's kick of the last shots, with soft recoil, comes in over a moment.
     let soft = inertia.as_deref().is_some_and(|i| i.soft_recoil());
@@ -5008,7 +5038,10 @@ pub(crate) fn fire(
     ease_back(&mut player, &mut c.kick_back_goal, &mut c.kick_back, back_seconds, dt);
     // Where the gun points: the view, turned by a 3D scope's sway (the view itself sways
     // otherwise).
-    let gun_dir = lens_sway.as_deref().map_or_else(|| player.look_dir(), |s| s.look_dir(player.heading, player.pitch));
+    let gun_dir = match hand_line {
+        Some((_, dir)) => dir,
+        None => lens_sway.as_deref().map_or_else(|| player.look_dir(), |s| s.look_dir(player.heading, player.pitch)),
+    };
     // The attack clip passed its `Eject` key since the last frame (the casing is thrown
     // below, with the weapon's effects at hand).
     let eject_now = anim.ejects != c.ejects_seen;
@@ -5099,6 +5132,65 @@ pub(crate) fn fire(
     let god = god_mode();
     // Before the weapon's readiness: a holstered gun, the HUD and VATS mode see the same count.
     cycle.magazine = magazine_in_hand(cycle.magazine, player_count(&sim, c.ammo), cycle.no_ammo, cycle.regen.is_some(), god);
+    // VR: what the hands did to the weapon (`crate::HandReload`, FNVVR Reborn's manual reload).
+    let by_hand = hand_reload.as_deref().is_some_and(|h| h.by_hand == Some(id)) && !cycle.no_ammo && cycle.regen.is_none() && !c.self_ammo;
+    cycle.hand_reload = by_hand;
+    if let Some(h) = hand_reload.as_deref_mut() {
+        let name = w.edid.as_deref().unwrap_or("?");
+        h.jam_started = false;
+        h.refused = false;
+        h.clicked = false;
+        h.game_filled = false;
+        let (empty_to, fill, add_round, clear_jam, select) = (h.empty_to.take(), std::mem::take(&mut h.fill), std::mem::take(&mut h.add_round), std::mem::take(&mut h.clear_jam), h.select_ammo.take());
+        if by_hand {
+            if let Some(a) = select.filter(|a| Some(*a) != c.ammo && player_count(&sim, Some(*a)) > 0) {
+                c.ammo = Some(a);
+                if keep_chosen {
+                    c.chosen_ammo.insert(id, a);
+                }
+                info!("combat: the hand loads {}", c.forms.ammo.get(&a).and_then(|a| a.edid.clone()).unwrap_or_default());
+            }
+            if let Some(n) = empty_to {
+                let was = cycle.magazine;
+                cycle.magazine = cycle.magazine.min(n);
+                info!("combat: {name}'s magazine emptied by the hand ({was} -> {}), the rounds stay in the inventory", cycle.magazine);
+            }
+            let total = player_count(&sim, c.ammo);
+            if fill {
+                let was = cycle.magazine;
+                cycle.magazine = cycle.clip_size.min(total);
+                if cycle.magazine > was {
+                    stats.reloads += 1;
+                    c.fresh_reload = true;
+                } else {
+                    h.refused = true;
+                }
+                info!("combat: {name} filled by the hand: magazine {was} -> {}", cycle.magazine);
+            }
+            if add_round {
+                if cycle.magazine < cycle.clip_size && total > cycle.magazine {
+                    cycle.magazine += 1;
+                    c.fresh_reload = true;
+                    info!("combat: a round in by the hand, magazine {}", cycle.magazine);
+                } else {
+                    h.refused = true;
+                }
+            }
+            if clear_jam && cycle.jammed() {
+                cycle.phase = Phase::Ready;
+                info!("combat: {name}'s jam cleared by the hand");
+            }
+        }
+        h.weapon = Some(id);
+        h.looping = cycle.timing.rounds.is_some();
+        h.ammo = c.ammo;
+        h.clip_size = cycle.clip_size;
+        h.ammo_types.clear();
+        for a in c.forms.ammo_choices(&w) {
+            let label = c.forms.ammo.get(&a).and_then(|s| s.name.clone().or_else(|| s.edid.clone())).unwrap_or_default();
+            h.ammo_types.push((a, label, player_count(&sim, Some(a))));
+        }
+    }
     if !anim.ready {
         if vats_shot.is_some() {
             info!("combat: the VATS mode shot could not leave (the weapon is not out)");
@@ -5215,7 +5307,8 @@ pub(crate) fn fire(
     }
     // The player's tweak: no reload until the magazine is empty [design: docs/design/tweaks.md].
     let empty_only = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.reload_only_when_empty);
-    let reload = (reload && !(empty_only && cycle.magazine > 0)) || vats_reload;
+    // A weapon reloaded by the hands is not reloaded by the control (VATS mode's reload stays).
+    let reload = (reload && !by_hand && !(empty_only && cycle.magazine > 0)) || vats_reload;
     if c.self_ammo && control.trigger {
         if !c.grenade_held {
             (c.grenade_hold, c.grenade_held) = (0.0, true);
@@ -5252,10 +5345,44 @@ pub(crate) fn fire(
         vats_dismember = None;
     }
     let own_dt = held_left.map_or(own_dt, |left| (left - 1e-4).max(0.0));
-    let trigger = control.trigger && !broken_in_hand(&sim, id);
+    // VR: the hand let go of the trigger mid-throw (`HandAim::throw`): the weapon leaves now,
+    // without the clip's wind-up (FNVVR Reborn fires the throw on the release).
+    let hand_throw = hand_aim.as_deref().and_then(|h| h.throw).filter(|_| c.self_ammo && vats_shot.is_none() && c.vats_throw.is_none());
+    if hand_throw.is_some() && matches!(cycle.phase, fnv_combat::attack::Phase::Ready) && !broken_in_hand(&sim, id) {
+        cycle.phase = fnv_combat::attack::Phase::WindUp { left: 0.0 };
+        anim.wind_ups += 1;
+        info!("combat: {} thrown by the hand: it leaves now", w.edid.as_deref().unwrap_or("?"));
+    }
+    let mut trigger = control.trigger && !broken_in_hand(&sim, id);
+    // VR: a weapon whose action or lock is open, with nothing chambered, or jammed for the
+    // hands, does not fire: a pull clicks (FNVVR Reborn's manual reload).
+    let mut hand_click = false;
+    if let Some(h) = hand_reload.as_deref_mut() {
+        // V.A.T.S. fires as the game does: held back, its shot would wait for the hands.
+        let held = by_hand && vats_shot.is_none() && (h.hold_fire || (h.hold_jam && cycle.jammed()));
+        if held {
+            hand_click = trigger && !h.trigger_was;
+            h.trigger_was = trigger;
+            trigger = false;
+        } else {
+            h.trigger_was = trigger;
+        }
+    }
     let input = Input { trigger, reload: reload && !god, dt: own_dt, carried };
     let mut before_rt = vats.as_deref().filter(|v| v.real_time_active()).map(|_| cycle.clone());
-    let events = cycle.step(&c.tuning, input);
+    let mut events = cycle.step(&c.tuning, input);
+    if hand_click {
+        events.push(Event::DryFire);
+        if let Some(h) = hand_reload.as_deref_mut() {
+            h.clicked = true;
+        }
+    }
+    if let Some(h) = hand_reload.as_deref_mut() {
+        h.game_filled = events.iter().any(|e| matches!(e, Event::Reloaded { .. } | Event::RoundLoaded));
+        if h.game_filled && by_hand {
+            info!("combat: the game filled {}'s magazine itself (VATS mode, an ammo swap)", w.edid.as_deref().unwrap_or("?"));
+        }
+    }
     // VATS mode's throw that wound up leaves now, at its point; one that no longer winds
     // up (the weapon went) is forgotten. Either way the mode goes on.
     let fired_now = events.iter().any(|e| matches!(e, Event::Fired { .. }));
@@ -5298,7 +5425,7 @@ pub(crate) fn fire(
         let effects: Vec<&AmmoEffect> = owned.iter().collect();
         let shooter = attacker(script.as_deref_mut(), &mut sim, &c.rules, FormId::PLAYER_REF, &w, false);
         let sp = spread_perks(&mut c.spread_perks_logged, script.as_deref_mut(), &mut sim, id);
-        let stance = player_stance(&control, &phys, &limbs, shooter.skill, shooter.strength, sp);
+        let stance = player_stance(&control, steady, &phys, &limbs, shooter.skill, shooter.strength, sp);
         let actor_spread = spread::actor_spread(&c.rules, &c.tuning, &w, &stance) * wobble(script.as_deref(), FormId::PLAYER_REF);
         let (actor_spread, _) = player_weapon_perk(script.as_deref_mut(), &mut sim, fnv_game::perks::CALCULATE_GUN_SPREAD, id, actor_spread);
         let cone = spread::cone_deg(actor_spread.max(0.0), c.kick.bloom, &w, &effects);
@@ -5427,7 +5554,7 @@ pub(crate) fn fire(
                 let effects: Vec<&AmmoEffect> = owned.iter().collect();
                 let shooter = attacker(script.as_deref_mut(), &mut sim, &c.rules, FormId::PLAYER_REF, &w, false);
                 let sp = spread_perks(&mut c.spread_perks_logged, script.as_deref_mut(), &mut sim, id);
-                let stance = player_stance(&control, &phys, &limbs, shooter.skill, shooter.strength, sp);
+                let stance = player_stance(&control, steady, &phys, &limbs, shooter.skill, shooter.strength, sp);
                 // The Calculate Gun Spread perks change the actor spread, not the weapon's
                 // minimum (docs/spec-notes/perk-entry-points.md §2).
                 let formula = spread::actor_spread(&c.rules, &c.tuning, &w, &stance) * wobble(script.as_deref(), FormId::PLAYER_REF);
@@ -5444,7 +5571,7 @@ pub(crate) fn fire(
                 } else {
                     spread::cone_deg(actor_spread, c.kick.bloom, &w, &effects)
                 };
-                let eye = player.eye();
+                let eye = hand_line.map_or_else(|| player.eye(), |(origin, _)| origin);
                 let gravity = phys.world.params.gravity;
                 let (tracer_chance, force, range) =
                     projectile.map_or((0.0, 0.0, 0.0), |p| (p.tracer_chance, p.impact_force, p.range));
@@ -5464,8 +5591,12 @@ pub(crate) fn fire(
                 // A thrown grenade leaves faster the longer attack was held during its
                 // wind-up (`throw_hold_share`); not VATS mode's throws, which aim at a
                 // mark at the full speed.
-                let hold = (c.self_ammo && vats_shot.is_none() && is_grenade(&c.forms, id))
-                    .then(|| throw_hold_share(c.grenade_hold, cycle.timing.fire_delay, control.trigger));
+                // VR: a throw by the hand leaves at the share its speed gives (FNVVR Reborn's
+                // `vrComputeThrowShare`), any thrown weapon.
+                let hold = match hand_throw {
+                    Some(share) => Some(share),
+                    None => (c.self_ammo && vats_shot.is_none() && is_grenade(&c.forms, id)).then(|| throw_hold_share(c.grenade_hold, cycle.timing.fire_delay, control.trigger)),
+                };
                 let leaving = if let Some(point) = vats_shot.filter(|_| c.self_ammo) {
                     // VATS mode's throw: from the eye on the low arc that lands on the mark
                     // (vats-mode.md §16.3), at 45° when it is out of reach; at the speed the
@@ -5486,15 +5617,15 @@ pub(crate) fn fire(
                                 gun_dir
                             }
                         }
-                        Some(cross) => {
+                        Some(cross) if hand_line.is_none() => {
                             let (start, dir) = crate::control::Crosshair::ray(Some(cross), eye, gun_dir);
                             let end = vec::add(start, vec::scale(dir, reach));
                             let hit = world.ray(start, end, &[PLAYER]).map(|h| h.point);
                             crate::control::Crosshair::aim_from(eye, start, dir, reach, hit)
                         }
-                        None => gun_dir,
+                        _ => gun_dir,
                     };
-                    let leaving = shot::leaving(&world, eye, aim, anim.muzzle, reach, Some(PLAYER), control.third_person_view());
+                    let leaving = shot::leaving(&world, eye, aim, muzzle, reach, Some(PLAYER), control.third_person_view());
                     // An arcing explosive round (a grenade launcher's) leaves the muzzle,
                     // along the aim: the original's 40 mm round started 110 / 125 / 138
                     // units above the feet and 55 ahead at aim 0 / 15 / 30 degrees up,
@@ -5504,7 +5635,7 @@ pub(crate) fn fire(
                     let arcing = vats_shot.is_none()
                         && chain.explosion.is_some()
                         && projectile.is_some_and(|p| p.gravity > 0.0 && !p.has("Hitscan") && p.kind.as_deref() == Some("Missile"));
-                    match anim.muzzle {
+                    match muzzle {
                         Some(m) if arcing && !leaving.covered && world.ray(eye, m, &[PLAYER]).is_none() => shot::Leaving { origin: m, seen: Seen::ON_PATH, ..leaving },
                         _ => leaving,
                     }
@@ -5528,6 +5659,13 @@ pub(crate) fn fire(
                         c.grenade_hold,
                         cycle.timing.fire_delay
                     );
+                }
+                // VR: a mine placed by the hand leaves no faster than the hand moved.
+                if let Some(max) = hand_throw.and(hand_aim.as_deref().and_then(|h| h.throw_max)) {
+                    for p in shots.iter_mut().filter(|p| p.speed > max) {
+                        let m = (max / p.speed).max(1e-3);
+                        p.speed_up(m);
+                    }
                 }
                 if (throw_mult - 1.0).abs() > 1e-4 {
                     shots.iter_mut().for_each(|p| p.speed_up(throw_mult));
@@ -5563,7 +5701,7 @@ pub(crate) fn fire(
                         vats_spawned_id = Some(c.next_visual);
                     }
                     let first_vats_pellet = vats_shot.is_some() && vats_spawned_id == Some(c.next_visual);
-                    let from_muzzle = anim.muzzle.is_some() && leaving.seen.at(leaving.origin, 0.0) != eye;
+                    let from_muzzle = muzzle.is_some() && leaving.seen.at(leaving.origin, 0.0) != eye;
                     let by = By {
                         actor: FormId::PLAYER_REF,
                         weapon: id,
@@ -5586,7 +5724,7 @@ pub(crate) fn fire(
                 let seen_from = leaving.seen.at(leaving.origin, 0.0);
                 // The flash itself is the renderer's (`ShotFired`); the test aid marks
                 // the point shots are drawn from.
-                if let (Some(hold), true) = (c.tracer_hold, anim.muzzle.is_some()) {
+                if let (Some(hold), true) = (c.tracer_hold, muzzle.is_some()) {
                     c.marks.push(Mark::at(seen_from, hold, MarkKind::Flash));
                 }
                 stats.muzzle_shots += (seen_from != eye) as u32;
@@ -5597,7 +5735,7 @@ pub(crate) fn fire(
                     p3(eye),
                     p3(leaving.aim_point),
                     leaving.aim_distance,
-                    anim.muzzle.map_or("none (the eye)".to_string(), p3),
+                    muzzle.map_or("none (the eye)".to_string(), p3),
                     p3(seen_from),
                     if leaving.covered { "; cover in front of the barrel: it leaves the muzzle" } else { "" }
                 );
@@ -5609,11 +5747,19 @@ pub(crate) fn fire(
                     let kick = c.kick.shot(&c.tuning, &w, cycle.timing.interval, &mut || rng.next_f32());
                     // With soft recoil its first share shows this frame, the rest over the
                     // next ones; otherwise all at once, as the original.
-                    let left = c.kick_left;
-                    let (rest, turned) = ease_kick(&mut player, [kick.pitch_deg.to_radians(), kick.yaw_deg.to_radians()], kick_seconds, dt);
-                    c.kick_left = [rest[0] + left[0], rest[1] + left[1]];
-                    // A share of the turn the view then settles back down by (soft recoil).
-                    kick_back(&mut c.kick_back_goal, turned, soft);
+                    // VR, the gun in the tracked hand (`hand_line`): the kick turns no view.
+                    // The view is the player's head there; turning it turns the world around
+                    // them, which a headset's wearer feels as motion [design; observed: FNVVR
+                    // Reborn keeps the animated recoil relative to the hand (vr_weapon_aim.h),
+                    // and on the rig 2026-12-16 each pistol shot's 0.3-0.5 degrees sideways
+                    // turned the stage]. The bloom and the cone still grow.
+                    if hand_line.is_none() {
+                        let left = c.kick_left;
+                        let (rest, turned) = ease_kick(&mut player, [kick.pitch_deg.to_radians(), kick.yaw_deg.to_radians()], kick_seconds, dt);
+                        c.kick_left = [rest[0] + left[0], rest[1] + left[1]];
+                        // A share of the turn the view then settles back down by (soft recoil).
+                        kick_back(&mut c.kick_back_goal, turned, soft);
+                    }
                     info!(
                         "combat: kick: shot {} in a row, bloom {:.2}, crosshair cone now {:.2} deg, view up {:.2} deg, sideways {:.2} deg",
                         c.kick.burst,
@@ -5652,6 +5798,18 @@ pub(crate) fn fire(
                         }
                     }
                     if broke {
+                        break;
+                    }
+                    // VR: a weapon reloaded by the hands stays jammed until they rack it or
+                    // change its magazine; no jam clip plays (FNVVR Reborn's manual reload).
+                    let hold_jam = by_hand && hand_reload.as_deref().is_some_and(|h| h.hold_jam);
+                    if jams && hold_jam {
+                        cycle.jam(f32::INFINITY);
+                        stats.jams += 1;
+                        if let Some(h) = hand_reload.as_deref_mut() {
+                            h.jam_started = true;
+                        }
+                        info!("combat: {} jammed at {}% condition: held for the hands to clear", w.edid.as_deref().unwrap_or("?"), condition::percent(item_condition(&sim, FormId::PLAYER_REF, id)));
                         break;
                     }
                     if jams {
@@ -5700,6 +5858,12 @@ pub(crate) fn fire(
             Event::Regenerated => {}
             Event::Cleared => info!("combat: the jam is cleared"),
         }
+    }
+    // VR: what the weapon holds now, for the hands (`crate::HandReload`).
+    if let Some(h) = hand_reload.as_deref_mut() {
+        h.clip = cycle.magazine;
+        h.held = player_count(&sim, c.ammo);
+        h.jammed = cycle.jammed();
     }
     // Also apply ForceWeaponJamAnim / ForceJamAnim if a handler invoked during Event::Fired
     // (e.g. OnFire, SetOnFireWeaponEventHandler, ShowOff:OnFireWeapon) requested a jam.
@@ -7120,6 +7284,14 @@ fn apply_codemod_projectile_impacts(
     }
 }
 
+/// The action points a power attack by the VR hand costs for a weapon of `weight`: 25 and 10
+/// for each unit of weight, truncated, 150 at most [observed: Reborn's vr_power_attack.h
+/// `VrPowerAttackCost` 25, 150, 10, after lStewieAl's Tweaks' charged attacks five times
+/// over; vr_power_attack.cpp `vrComputePowerAttackCost`].
+pub fn hand_power_cost(weight: f32) -> i32 {
+    ((25.0 + weight.max(0.0) * 10.0) as i32).min(150)
+}
+
 /// Convert reach from the body to the player's actual swing distance.
 pub fn player_melee_reach(radius: f32, nominal: f32, multiplier: f32) -> f32 {
     nominal * multiplier + radius
@@ -7135,7 +7307,7 @@ fn aimed_blow<T>(real_time: bool, lands: bool, trace: impl FnOnce() -> Option<T>
 }
 
 /// Melee and unarmed attacks (see the module notes).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn melee(
     time: Res<Time>,
     mut c: ResMut<Combat>,
@@ -7152,7 +7324,12 @@ fn melee(
     (parts, limbs): (Res<ActorParts>, Res<PlayerLimbs>),
     (sfx, mut sounds, mut impacts, mut loops): (Option<Res<Sfx>>, MessageWriter<PlaySound>, MessageWriter<ImpactFx>, MessageWriter<LoopSound>),
     (mut vats, mut dm, mut knocks): (Option<ResMut<crate::vats_mode::VatsMode>>, ResMut<crate::dismember::Dismemberment>, MessageWriter<Knockback>),
-    (tweaks, mut p2b_hooks): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>),
+    (tweaks, mut p2b_hooks, mut hand, mut blade_hits): (
+        Option<Res<crate::tweaks::TweakSettings>>,
+        Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>,
+        Option<ResMut<crate::HandAim>>,
+        Local<crate::hand_melee::BladeHits>,
+    ),
 ) {
     sync_condition_penalty(&mut c, script.as_deref());
     let dt = time.delta_secs();
@@ -7160,22 +7337,79 @@ fn melee(
     // VATS mode's swing due now: one tap of Use (vats-mode.md §16.2).
     let vats_tap = vats.as_deref_mut().is_some_and(|v| v.take_swing());
     let was_held = std::mem::take(&mut anim.attack_held);
-    let Some(id) = c.weapon.filter(|_| c.melee) else {
+    // VR: a bare fist (the left one whatever the right holds, the right one with the weapon
+    // holstered) strikes as the unarmed attack, the Fists (FNVVR Reborn's `VrBareHand`):
+    // only its touches, no swing of the weapon in hand.
+    type Blades = Vec<(usize, crate::hand_melee::BladeSweep)>;
+    let listed = |s: &[Option<crate::hand_melee::BladeSweep>; 2]| -> Blades { s.iter().enumerate().filter_map(|(i, b)| b.map(|b| (i, b))).collect() };
+    let bare: Blades = hand.as_deref().map_or_else(Vec::new, |h| listed(&h.bare));
+    let armed = c.weapon.filter(|_| c.melee);
+    // Beside a melee weapon in the right hand the left fist strikes on the frames it is
+    // swung and the weapon is not [design: one weapon's blows a frame].
+    let swung = |b: &Blades| b.iter().any(|(_, b)| b.speed >= crate::hand_melee::HIT_SPEED);
+    let fist_beside = c.fists.is_some() && armed.is_some() && anim.ready && swung(&bare) && !hand.as_deref().is_some_and(|h| swung(&listed(&h.blades)));
+    let bare_only = armed.is_none() || !anim.ready || fist_beside;
+    let Some(id) = armed.filter(|_| anim.ready && !fist_beside).or_else(|| c.fists.filter(|_| !bare.is_empty())) else {
+        if armed.is_some() {
+            c.swings.reset();
+            anim.swing = None;
+        }
         melee_loop_sound(&mut c.melee_loop, None, &mut loops);
         return;
     };
-    if !anim.ready {
+    if bare_only && armed.is_some() && !fist_beside {
         c.swings.reset();
         anim.swing = None;
-        melee_loop_sound(&mut c.melee_loop, None, &mut loops);
-        return;
+    }
+    let Some(w) = c.player_stats(id) else { return };
+    // VR: the hands' blades (`hand_melee`): what they touch takes the blows. An automatic
+    // weapon keeps the trigger (nvforever vr/hands.rs reads `melee_auto`).
+    let blades: Blades = if bare_only { bare } else { hand.as_deref().map_or_else(Vec::new, |h| listed(&h.blades)) };
+    if let Some(h) = hand.as_deref_mut().filter(|h| h.melee_auto != w.automatic && !fist_beside) {
+        h.melee_auto = w.automatic;
+    }
+    // VR: whether the weapon in the hand may charge a power attack (nvforever vr/hands.rs
+    // holds the charge): not over-encumbered or swimming, and only with its action points
+    // ([`hand_power_cost`]), which the blow that lands spends. God mode pays nothing. Held
+    // without them, a word on the HUD and the sound of it, once a hold (FNVVR Reborn's
+    // `VrPowerAttackRules`, `VrPowerRefusal`).
+    let power_cost = hand_power_cost(w.weight);
+    if let Some(h) = hand.as_deref_mut().filter(|_| !bare_only && !blades.is_empty()) {
+        use crate::hand_melee::PowerRule;
+        let swims = phys.player.as_ref().is_some_and(|p| p.swimming);
+        let rule = if swims || crate::player::OVERENCUMBERED.load(std::sync::atomic::Ordering::Relaxed) {
+            PowerRule::Never
+        } else if god_mode() || crate::sprint::player_ap(script.as_deref_mut(), Some(&mut sim)).is_none_or(|a| a.now >= power_cost as f32) {
+            PowerRule::Allowed
+        } else {
+            PowerRule::LacksPoints
+        };
+        if h.power_rule != rule {
+            h.power_rule = rule;
+        }
+        if h.power_refused {
+            h.power_refused = false;
+            if let Some(m) = hud.as_deref_mut() {
+                m.show(format!("Not enough Action Points for a power attack ({power_cost} AP)"));
+            }
+            if let Some(sound) = sfx.as_deref().and_then(|s| s.sound_by_edid("UIVATSInsufficientAP")) {
+                sounds.write(PlaySound { sound, at: None });
+            }
+            info!("combat: the hand's charge is refused: a power attack costs {power_cost} AP");
+        }
     }
     let game_ref = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     let mut w = c.player_stats_session(id, game_ref).expect("weapon present");
     script_weapon_critical_damage(game_ref, id, &mut w);
     script_weapon_on_hit(game_ref, id, &mut w);
+    // Both legs crippled: no directional power attacks outside VATS mode (crippled-limbs.md
+    // §4): the swing takes the standing one.
+    let (forward, right) = if limbs.both_legs() { (0.0, 0.0) } else { (intent.forward, intent.right) };
     // The clip the body timed for the swing playing; a new swing runs on the weapon's
     // own timing until the body has read its clip (the next frame).
+    let mut strike = None;
+    // A bare fist's touches alone: the weapon in hand (a gun) keeps its own timing.
+    if !bare_only {
     // The Modify Attack Speed perks (Slayer, Melee Hacker …) speed the swing as the
     // weapon's own multipliers do; the body plays the swing clip at the same rate.
     let (atk, by) = player_weapon_perk(script.as_deref_mut(), &mut sim, fnv_game::perks::MODIFY_ATTACK_SPEED, id, 1.0);
@@ -7195,9 +7429,6 @@ fn melee(
     }
     let fallback = Timing::of(&w, &ClipTiming::default(), &c.tuning).interval;
     let first = fnv_actor::player_clips::attack_stem(anim.attack.as_deref());
-    // Both legs crippled: no directional power attacks outside VATS mode (crippled-limbs.md
-    // §4): the swing takes the standing one.
-    let (forward, right) = if limbs.both_legs() { (0.0, 0.0) } else { (intent.forward, intent.right) };
     // The weapon's power attack override plays for the standing power attack.
     // Holding Block suppresses starting a melee/unarmed swing unless Power Attack From a
     // Block is enabled (`instant_power`, docs/design/tweaks.md; #3753).
@@ -7205,7 +7436,6 @@ fn melee(
     let instant_power = blocking && tweaks.as_ref().is_some_and(|t| t.power_attack_if_blocking);
     let own_dt = dt * vats.as_deref().map_or(1.0, |v| v.player_rate());
     let input = MeleeInput { trigger: (control.trigger || vats_tap) && !broken_in_hand(&sim, id), dt: own_dt, forward, right, first: &first, rolls: [c.swing_rng.next_f32(), c.swing_rng.next_f32()], power_override: w.power_attack_override.as_deref(), blocking, instant_power, automatic: w.automatic.then(|| automatic_blow_interval(&w)) };
-    let mut strike = None;
     for e in c.swings.tick(input, &c.tuning, SwingTiming::of(None, None, None, speed, fallback)) {
         match e {
             MeleeEvent::Started { stem, power, chained } => {
@@ -7273,6 +7503,80 @@ fn melee(
             MeleeEvent::Ended => {}
         }
     }
+    }
+    // VR: the blade's touches are the blows (`hand_melee`, FNVVR Reborn's `VrMeleeSwing`):
+    // the game's own strike lands nowhere; a touch strikes at once, a power blow with the
+    // charge full. An automatic weapon's strikes land where its blade is then. VATS mode's
+    // marked blow keeps its own line.
+    #[allow(clippy::type_complexity)]
+    let mut blade_blow: Option<(Vec<(ActorId, WorldHit)>, Option<WorldHit>, Option<V3>)> = None;
+    // The speed of the hand's blade that struck something of the world, for its push.
+    let mut struck_at = 0.0f32;
+    if !blades.is_empty() && vats.as_deref().and_then(|v| v.melee_mark()).is_none() {
+        let game_strike = strike.take();
+        let now = c.time;
+        let world = view(&mut phys, script.as_deref(), Some(&sim)).for_melee();
+        let (mut actors, mut world_hit, mut motion) = (Vec::new(), None, None);
+        // The hands that touched someone, and something of the world.
+        let (mut struck_by, mut world_by) = (0u8, 0u8);
+        for (i, b) in &blades {
+            let (touched, on_world) = if w.automatic {
+                if game_strike.is_none() {
+                    continue;
+                }
+                (crate::hand_melee::blade_now(&world, b, &[PLAYER]), None)
+            } else if b.speed >= crate::hand_melee::HIT_SPEED {
+                crate::hand_melee::blade_touches(&world, b, &[PLAYER])
+            } else {
+                continue;
+            };
+            let met = touched.is_empty();
+            for (a, h) in touched {
+                if w.automatic || blade_hits.take(*i, a, b.swing, now) {
+                    struck_by |= 1 << i;
+                    if !actors.iter().any(|(b, _): &(ActorId, WorldHit)| *b == a) {
+                        actors.push((a, h));
+                        motion = motion.or(b.motion());
+                    }
+                }
+            }
+            // A swing that touches no one may still hit an object, once.
+            if met && world_hit.is_none() && on_world.is_some() && blade_hits.take(*i, crate::hand_melee::WORLD, b.swing, now) {
+                world_by |= 1 << i;
+                world_hit = on_world;
+                struck_at = b.speed;
+                motion = motion.or(b.motion());
+            }
+        }
+        if !actors.is_empty() || world_hit.is_some() {
+            // The hand's charge: the blow that lands on someone spends it with its points; an
+            // object takes the power without spending it. Never a bare fist's nor an automatic
+            // weapon's.
+            let charged = !bare_only && !w.automatic && hand.as_deref().is_some_and(|h| h.power_charged);
+            let power = game_strike.flatten().or_else(|| charged.then(|| fnv_combat::melee::PowerDir::of(forward, right)));
+            if let Some(h) = hand.as_deref_mut().filter(|_| charged && !actors.is_empty()) {
+                h.power_charged = false;
+                h.power_spent = true;
+                if !god_mode() {
+                    crate::sprint::spend_ap(script.as_deref_mut(), Some(&mut sim), power_cost as f32);
+                }
+                stats.power_attacks += 1;
+                info!("combat: the hand's charged swing is a power attack ({power_cost} AP)");
+            }
+            let bits = if actors.is_empty() { world_by } else { struck_by } | if power.is_some() { crate::hand_melee::BLOW_POWER } else { 0 };
+            crate::hand_melee::BLOWS.fetch_or(bits, std::sync::atomic::Ordering::Relaxed);
+            info!(
+                "combat: the hand's blade touched {} actor(s){} at {:.1} m/s{}",
+                actors.len(),
+                if world_hit.is_some() && actors.is_empty() { " and the world" } else { "" },
+                blades.iter().map(|b| b.1.speed).fold(0.0, f32::max),
+                if power.is_some() { ": a power blow" } else { "" }
+            );
+            strike = Some(power);
+            blade_blow = Some((actors, if world_hit.is_some() { world_hit } else { None }, motion));
+        }
+    }
+    let blow_dir = blade_blow.as_ref().and_then(|b| b.2).unwrap_or_else(|| player.look_dir());
     anim.attack_held = c.swings.holding();
     // An automatic melee weapon's Attack Loop sound (WEAP `NAM7`: the Ripper's
     // WPNRipperFireLPM, the Chainsaw's and the Lance's own) for as long as its swing
@@ -7310,7 +7614,10 @@ fn melee(
             info!("combat: vats special attack: the blow's damage times {:.2}{}", s.dam_mult, s.effect.map_or_else(String::new, |e| format!(", effect {e}")));
         }
         let power_mult = power_mult * vats_special.map_or(1.0, |s| s.dam_mult);
-        let hits = {
+        let hits = if let Some((actors, on_world, _)) = blade_blow.take() {
+            struck_world = on_world.filter(|_| actors.is_empty());
+            actors
+        } else {
             // A blow's rays (VATS mode's straight one, the fan, the reach across the ground
             // and the look ahead for an impact) stop on the Transparent layer (#2340).
             let mut world = view(&mut phys, script.as_deref(), Some(&sim)).for_melee();
@@ -7382,7 +7689,7 @@ fn melee(
         // The blow's impacts, as a shot's (the owner's playtest list 5 item 24): blood on
         // the actors struck, dust or sparks on the world, with their sounds.
         if let Some(s) = sfx.as_deref() {
-            let dir = player.look_dir();
+            let dir = blow_dir;
             let landed = hits.iter().map(|(a, h)| (Some(*a), h)).chain(struck_world.iter().map(|h| (None, h)));
             for (actor, h) in landed {
                 if h.part == Some(WEAPON_PART) {
@@ -7436,6 +7743,15 @@ fn melee(
                     d.dealt,
                 );
                 damage_destructible(c, &mut sim, script.as_deref_mut(), r, dealt, Some(Cause { actor: FormId::PLAYER_REF, weapon: id, vats: vats_mark.is_some() }));
+                // The hand's own blow knocks a loose object on, as the original's object hit
+                // does under FNVVR Reborn (vr_melee_object_hit.h).
+                let (impulse, most) = crate::hand_melee::blow_push(struck_at, power.is_some());
+                if most > 0.0 {
+                    let k = phys.world.params.units_per_metre;
+                    if let Some(v) = phys.world.push_ref(r.0, point, vec::scale(vec::normalize(blow_dir), impulse * k), most * k) {
+                        info!("combat: the blow knocks {r} on at {:.1} m/s", v / k);
+                    }
+                }
                 stats.object_scripts += ran as u32;
                 info!(
                     "combat: blow hits {} {r} at ({:.0}, {:.0}, {:.0}){}",
@@ -7506,11 +7822,11 @@ fn melee(
                 hit_pos: Some(hit.point),
                 // [design] Player melee hits record the player's unit look direction for
                 // `GetHit3DData 1` (unprobed for melee swings in the original; jip-hit-info.md §6).
-                hit_dir: fnv_game::combat::unit_hit_dir(player.look_dir()),
+                hit_dir: fnv_game::combat::unit_hit_dir(blow_dir),
                 limb,
                 ..HitInfo::default()
             };
-            pushes.write(ActorPush { form_id: target.0, point: hit.point, dv: melee_push(player.look_dir(), power.is_some()) });
+            pushes.write(ActorPush { form_id: target.0, point: hit.point, dv: melee_push(blow_dir, power.is_some()) });
             let mut items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, FormId::PLAYER_REF, Some(id), None);
             // A special move's effect goes on with the blow (Ranger Takedown's knockdown
             // spell, Khan Trick's head crippling: the DOBJ's).
@@ -7551,21 +7867,21 @@ fn melee(
             }
             // A living actor struck is pushed back by the knockback (module notes).
             if r.as_ref().is_some_and(|r| !r.died && !r.immune && !r.knocked_out) {
-                if let Some(k) = Knockback::of(target.0, player.look_dir(), push, c.rules.knockback_time) {
+                if let Some(k) = Knockback::of(target.0, blow_dir, push, c.rules.knockback_time) {
                     knocks.write(k.by(FormId::PLAYER_REF, c.next_blow(), power.is_some()));
                 }
             }
             if r.as_ref().is_some_and(|r| !r.died && !r.immune) {
                 // Legion Assault knocks back (no DOBJ spell); the Knockdown Chance perks
                 // (Super Slam, Elijah's Last Words) may knock the target down.
-                let away = player.look_dir();
+                let away = blow_dir;
                 if special.is_some_and(|m| m.knock_back) {
                     knock_down(script.as_deref_mut(), FormId::PLAYER_REF, target, away, "Legion Assault");
                 } else {
                     perk_knockdown(c, script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, id, target, away);
                 }
             }
-            if let Some(mut check) = r.as_ref().and_then(|r| dismember_check(target, hit.part, &w, r, Some(FormId::PLAYER_REF), hit.point, player.look_dir())) {
+            if let Some(mut check) = r.as_ref().and_then(|r| dismember_check(target, hit.part, &w, r, Some(FormId::PLAYER_REF), hit.point, blow_dir)) {
                 check.roll = vats.as_deref_mut().and_then(|v| v.take_melee_dismember_roll(target));
                 crit_gib(c, &parts, script.as_deref(), d.critical && !a.sneaking, &mut check);
                 dm.checks.push(check);
@@ -10168,6 +10484,15 @@ mod tests {
         app.world_mut().resource_mut::<crate::pause::Paused>().0=false;app.insert_state(PlayState::Menu);app.update();assert_eq!(app.world().resource::<AimPresentation>().0,AimRole::Aim);
         app.insert_state(PlayState::Playing);app.update();assert_eq!(app.world().resource::<AimPresentation>().0,AimRole::Block);
         app.world_mut().resource_mut::<WeaponAnim>().ready=false;app.update();assert_eq!(app.world().resource::<AimPresentation>().0,AimRole::Aim);
+    }
+
+    #[test]
+    fn the_hands_power_attack_costs_more_for_a_heavier_weapon_up_to_150() {
+        assert_eq!(hand_power_cost(0.0), 25);
+        assert_eq!(hand_power_cost(1.5), 40);
+        assert_eq!(hand_power_cost(3.99), 64, "truncated as Reborn's integer sum");
+        assert_eq!(hand_power_cost(20.0), 150);
+        assert_eq!(hand_power_cost(-2.0), 25);
     }
 
     /// #2743: god mode keeps the player's weapon and armour from wearing, nobody else's.

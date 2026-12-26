@@ -1048,10 +1048,12 @@ pub(crate) fn quantity_keys(
     input: QuantityInput,
     mut held: ResMut<PromptKeys>,
     mut out: MessageWriter<MenuInput>,
+    (time, mut side): (Option<Res<Time<Real>>>, Local<Option<QuantityHold>>),
 ) {
     use KeyCode::*;
     held.0 = !input.tutorial_owns_input() && active.0.as_ref().is_some_and(|m| m.quantity.is_some());
     if !held.0 || input.held_for_message() {
+        *side = None;
         return;
     }
     let keys = keys.snapshot();
@@ -1074,6 +1076,58 @@ pub(crate) fn quantity_keys(
             out.write(MenuInput(c));
         }
     }
+    // In a headset Left or Right held runs the amount on, faster the longer it is held [design:
+    // the fork owner 2026-12-22, a push of the controller's stick did one step, and buying many
+    // took as many pushes].
+    let now = time.map_or(0.0, |t| t.elapsed_secs());
+    let dir = if !crate::headset_texts::is_run() {
+        None
+    } else if keys.any_pressed(right.iter().copied()) {
+        Some(1)
+    } else if keys.any_pressed(left.iter().copied()) {
+        Some(-1)
+    } else {
+        None
+    };
+    let pressed = keys.any_just_pressed(right.iter().chain(left).copied());
+    if let Some(step) = quantity_hold(&mut side, dir, pressed, now) {
+        out.write(MenuInput(Command::AmountStep(step)));
+    }
+}
+
+/// A Left or Right held in the "How many?" prompt: which way, since when, the last step.
+#[derive(Clone, Copy)]
+pub(crate) struct QuantityHold {
+    dir: i32,
+    since: f32,
+    last: f32,
+}
+
+/// The step a held Left (-1) or Right (1) adds this frame, beyond its press: nothing for the
+/// first 0.4 s, then every 0.08 s by 1, by 5 after 1.5 s and by 25 after 3 s [design]. A
+/// press of its own this frame (the key's, or a keyboard's repeat) is the step already.
+fn quantity_hold(hold: &mut Option<QuantityHold>, dir: Option<i32>, pressed: bool, now: f32) -> Option<i32> {
+    let Some(dir) = dir else {
+        *hold = None;
+        return None;
+    };
+    let h = match hold {
+        Some(h) if h.dir == dir => h,
+        _ => {
+            *hold = Some(QuantityHold { dir, since: now, last: now });
+            return None;
+        }
+    };
+    if pressed {
+        h.last = now;
+        return None;
+    }
+    let held = now - h.since;
+    if held < 0.4 || now - h.last < 0.08 {
+        return None;
+    }
+    h.last = now;
+    Some(dir * if held >= 3.0 { 25 } else if held >= 1.5 { 5 } else { 1 })
 }
 
 // A receipt on the existing painted meter, not another input owner. Only the
@@ -2130,6 +2184,21 @@ mod wheel_hold_tests {
         assert_eq!(run_key(KeyCode::KeyD), vec![Command::Focus(Side::Container)]);
         assert_eq!(Command::wheel(Some(Side::Player), -1), Command::Category(Side::Player, 1));
         assert_eq!(Command::wheel(None, -1), Command::Scroll(1));
+    }
+
+    #[test]
+    fn a_held_side_runs_the_amount_on_and_faster() {
+        let mut h = None;
+        assert_eq!(super::quantity_hold(&mut h, Some(1), true, 0.0), None, "the press is the key's");
+        assert_eq!(super::quantity_hold(&mut h, Some(1), false, 0.3), None);
+        assert_eq!(super::quantity_hold(&mut h, Some(1), false, 0.45), Some(1));
+        assert_eq!(super::quantity_hold(&mut h, Some(1), false, 0.47), None, "not every frame");
+        assert_eq!(super::quantity_hold(&mut h, Some(1), false, 2.0), Some(5));
+        assert_eq!(super::quantity_hold(&mut h, Some(1), false, 3.5), Some(25));
+        assert_eq!(super::quantity_hold(&mut h, Some(-1), false, 3.6), None, "turned round: from the start");
+        assert_eq!(super::quantity_hold(&mut h, Some(-1), false, 4.1), Some(-1));
+        assert_eq!(super::quantity_hold(&mut h, None, false, 4.2), None);
+        assert!(h.is_none());
     }
 
     #[test]

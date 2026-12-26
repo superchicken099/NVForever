@@ -70,6 +70,33 @@ pub struct HotkeyHold {
     pub aid: Option<usize>,
     /// [design, #2312] The row RB opened the modal for; pointer/list changes cannot retarget it.
     pub controller: Option<Row>,
+    /// A headset's right grip and left stick (nvforever vr/pipboy.rs), none on a flat screen.
+    pub hand: Option<HandWheel>,
+    /// The stick was pushed towards the slot chosen now; let back, the item goes in it.
+    pub pushed: bool,
+}
+
+/// The headset's way with the panel, as in the original under FNVVR Reborn [observed: the
+/// user's FNVVR fork, texts_english.txt "hold the right grip and push the left stick towards a
+/// hotkey slot"; vr_controller_pad.cpp `hotKeyWheelButtons`, the diagonals between]: the slot
+/// lies the way the stick is pushed.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct HandWheel {
+    /// The right grip is held.
+    pub grip: bool,
+    /// The left stick, up and right positive.
+    pub stick: Vec2,
+}
+
+/// The slot the way `stick` is pushed, past 0.6; the boxes stand around the panel as
+/// [`box_at`] has them.
+fn slot_towards(stick: Vec2) -> Option<usize> {
+    if stick.length() < 0.6 {
+        return None;
+    }
+    // Eighths of a turn from the right, counted against the clock.
+    let eighth = (stick.y.atan2(stick.x) / std::f32::consts::FRAC_PI_4).round() as i32;
+    Some([4, 2, 1, 0, 3, 5, 6, 7][eighth.rem_euclid(8) as usize])
 }
 
 /// [design, #2312] Provisional order until observer check 211: right/down advance,
@@ -79,9 +106,35 @@ const PAD_SLOT_COUNT: usize = 8;
 impl HotkeyHold {
     pub fn open_controller(&mut self, row: &Row) {
         self.controller = Some(row.clone());
-        self.slot = Some(0);
         self.said = None;
+        self.pushed = false;
+        if self.hand.is_some() {
+            self.slot = None;
+            info!("pipboy hotkeys: opened by the grip");
+            return;
+        }
+        self.slot = Some(0);
         info!("pipboy hotkeys: controller opened, key 1 chosen");
+    }
+
+    /// With a headset: the stick chooses, let back (or the grip let go) it assigns, and the
+    /// panel stays while the grip is held.
+    fn step_hand(&mut self, hand: HandWheel, hotkeys: &mut Hotkeys, deselect: bool) {
+        if let Some(slot) = slot_towards(hand.stick) {
+            if self.slot != Some(slot) {
+                self.said = None;
+            }
+            (self.slot, self.pushed) = (Some(slot), true);
+        }
+        if self.pushed && (hand.stick.length() < 0.4 || !hand.grip) {
+            self.pushed = false;
+            if let (Some(row), Some(slot)) = (&self.controller, self.slot) {
+                self.said = Some(assign_row(hotkeys, slot, row, deselect));
+            }
+        }
+        if !hand.grip {
+            self.close_controller();
+        }
     }
 
     fn close_controller(&mut self) {
@@ -147,6 +200,10 @@ pub fn controller(
     taken.take();
     if pressed(GamepadButton::East) {
         hold.close_controller();
+        return;
+    }
+    if let Some(hand) = hold.hand {
+        hold.step_hand(hand, &mut hotkeys, tweaks.is_some_and(|t| t.deselect_hotkeys));
         return;
     }
     for (button, forward) in [(GamepadButton::DPadLeft, false), (GamepadButton::DPadUp, false), (GamepadButton::DPadRight, true), (GamepadButton::DPadDown, true)] {
@@ -405,6 +462,40 @@ mod tests {
             hold.step_controller(false);
             assert_eq!(hold.slot, Some(slot));
         }
+    }
+
+    #[test]
+    fn a_hand_holds_the_panel_and_the_stick_points_at_the_slot() {
+        // Each box lies the way the stick is pushed.
+        let middle = PANEL.size() / 2.0;
+        for (stick, slot) in [(Vec2::X, 4), (Vec2::ONE, 2), (Vec2::Y, 1), (Vec2::new(-1.0, 1.0), 0), (Vec2::NEG_X, 3), (Vec2::NEG_ONE, 5), (Vec2::NEG_Y, 6), (Vec2::new(1.0, -1.0), 7)] {
+            assert_eq!(slot_towards(stick), Some(slot));
+            let to = box_at(slot) + Vec2::splat(BOX / 2.0) - middle;
+            assert!(to.normalize().dot(Vec2::new(stick.x, -stick.y).normalize()) > 0.9, "{slot}: {to}");
+        }
+        assert_eq!(slot_towards(Vec2::new(0.3, 0.3)), None);
+
+        let (mut hold, mut keys) = (HotkeyHold { hand: Some(HandWheel::default()), ..default() }, Hotkeys::default());
+        let item = row(ItemKind::Weapon);
+        hold.open_controller(&item);
+        assert_eq!(hold.slot, None, "nothing chosen before a push");
+        let step = |hold: &mut HotkeyHold, keys: &mut Hotkeys, grip, stick| hold.step_hand(HandWheel { grip, stick }, keys, false);
+        step(&mut hold, &mut keys, true, Vec2::NEG_X);
+        assert_eq!((hold.slot, keys.0[3]), (Some(3), None), "chosen, not yet in it");
+        step(&mut hold, &mut keys, true, Vec2::ZERO);
+        assert_eq!(keys.0[3], Some(Slot::new(1, 3)));
+        assert!(hold.controller.is_some(), "the panel stays while the grip is held");
+        // Another push, and the grip let go with the stick still out.
+        step(&mut hold, &mut keys, true, Vec2::X);
+        step(&mut hold, &mut keys, false, Vec2::X);
+        assert_eq!((keys.0[3], keys.0[4]), (None, Some(Slot::new(1, 3))));
+        assert!(hold.controller.is_none());
+        // The grip let go without a push changes nothing.
+        let before = keys.clone();
+        hold.open_controller(&item);
+        step(&mut hold, &mut keys, false, Vec2::ZERO);
+        assert_eq!(keys, before);
+        assert!(hold.controller.is_none());
     }
 
     #[test]

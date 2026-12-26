@@ -80,6 +80,9 @@ struct Inner {
     cache_most: Option<u64>,
     /// Committed physical rigs: actor by (owner, token).
     rigs: BTreeMap<(OwnerScope, HandleToken), u32>,
+    /// Rigs the engine itself holds (VR's hands holding a living actor's limb, nvforever
+    /// vr/limb_hold.rs), with no mod's handle.
+    engine_rigs: std::collections::BTreeSet<u32>,
     /// Published by the engine's rig system for `physical-rig` reads.
     layouts: HashMap<u32, RigInfo>,
     body_states: HashMap<u32, Vec<RigBodyState>>,
@@ -188,10 +191,27 @@ impl Phase4aBridge {
 
     /// Actors with a physical rig, each once, ascending.
     pub fn rig_actors(&self) -> Vec<u32> {
-        let mut actors: Vec<u32> = self.lock().rigs.values().copied().collect();
+        let inner = self.lock();
+        let mut actors: Vec<u32> = inner.rigs.values().chain(inner.engine_rigs.iter()).copied().collect();
+        drop(inner);
         actors.sort_unstable();
         actors.dedup();
         actors
+    }
+
+    /// The engine holds a rig on `actor` (or lets it go), as a mod's `create-rig` would.
+    pub fn hold_engine_rig(&self, actor: u32, on: bool) {
+        let mut inner = self.lock();
+        if on {
+            inner.engine_rigs.insert(actor);
+        } else {
+            inner.engine_rigs.remove(&actor);
+        }
+    }
+
+    /// An actor's rig layout as the rig system published it.
+    pub fn rig_layout(&self, actor: u32) -> Option<RigInfo> {
+        self.lock().layouts.get(&actor).cloned()
     }
 
     /// Publish an actor's rig layout (`None`: the rig is gone).
@@ -473,6 +493,23 @@ pub struct RootMotionOverride {
     /// attack clip's travel does (`nvforever::residents` `Core::carry`); one
     /// stays listed while the motion carries it, its character the mod's.
     pub carried: HashMap<u32, [f32; 2]>,
+    /// Actors turned this frame (radians, clockwise from north), whatever their walk or
+    /// their AI turns them to: held by VR's hands (nvforever vr/manhandle.rs).
+    pub headings: HashMap<u32, f32>,
+    /// The player held back by an actor VR's hands drag: the speed (game units per second)
+    /// it is kept to on foot, and how much of that applies, 1 to 0.
+    pub player_brake: Option<[f32; 2]>,
+}
+
+/// The player's speed `[x, y]` under [`RootMotionOverride::player_brake`] (FNVVR Reborn's
+/// `vrNpcPlayerMoveFactor`).
+pub fn braked([x, y]: [f32; 2], brake: Option<[f32; 2]>) -> [f32; 2] {
+    let speed = x.hypot(y);
+    let k = match brake {
+        Some([limit, share]) if share > 0.0 && speed > limit && speed > 0.0 => 1.0 - (1.0 - limit / speed) * share,
+        _ => 1.0,
+    };
+    [x * k, y * k]
 }
 
 /// The least speed (units/s) of a mod's root motion that carries an NPC
@@ -1409,6 +1446,8 @@ pub fn motion_prepare(
     root.player_view = None;
     root.npcs.clear();
     root.carried.clear();
+    root.headings.clear();
+    root.player_brake = None;
     let hits: Vec<_> = hits.read().copied().collect();
     let pushes: Vec<_> = pushes.read().copied().collect();
     let mut hit_events = hit_events(&hits, &pushes, &frame.death_holds);

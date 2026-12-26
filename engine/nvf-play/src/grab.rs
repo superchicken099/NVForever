@@ -221,7 +221,9 @@ impl Plugin for GrabPlugin {
         let aid = std::env::var("NVF_PLAY_TEST_GRAB").map(|v| parse_aid(&v)).unwrap_or_default();
         app.insert_resource(GrabState { aid, ..default() })
             .add_systems(Update, holding_controls.in_set(crate::player::MoveStep::GrabHold))
-            .add_systems(Update, grab.in_set(PlaySet::Activation).after(crate::quick_loot::follow).before(crate::activate::activate));
+            .add_systems(Update, grab.in_set(PlaySet::Activation).after(crate::quick_loot::follow).before(crate::activate::activate))
+            .add_systems(Update, hand_pushers.after(grab))
+            .add_plugins(crate::hand_grab::HandGrabPlugin);
     }
 }
 
@@ -246,7 +248,7 @@ fn holding_controls(state: Res<GrabState>, mut control: ResMut<PlayerControl>, m
 }
 
 /// The grab settings: (walking, running) weight limits.
-fn weights(sim: &SimState) -> (f32, f32) {
+pub(crate) fn weights(sim: &SimState) -> (f32, f32) {
     let f = |n: &str, d: f32| sim.world.setting_f32(n).filter(|v| *v > 0.0).unwrap_or(d);
     (f("fGrabMaxWeightWalking", MAX_WEIGHT_WALKING), f("fGrabMaxWeightRunning", MAX_WEIGHT_RUNNING))
 }
@@ -279,8 +281,24 @@ fn find_candidate(phys: &mut PhysState, sim: &SimState, eye: [f32; 3], dir: [f32
     Ok(Candidate { on, at: hit.point, distance: hit.distance })
 }
 
+/// The player's tweak: grabbing someone else's thing is stealing it (when its stack value
+/// meets fMinValue) [design: docs/design/tweaks.md].
+pub(crate) fn steal_if_owned(on: GripOn, name: &str, sim: &mut SimState, script: Option<&mut crate::script::ScriptState>) {
+    let id = on.form_id();
+    let (GripOn::Ref(_), Some(rt)) = (on, script.and_then(|s| s.rt.as_mut())) else { return };
+    if !(rt.game.tweaks.grabbing_is_theft && crate::activate::owned_by_other(Some(&rt.game), sim, id, &crate::activate::outcome::Action::Take { count: 1 })) {
+        return;
+    }
+    let Some(base) = sim.base_of(id) else { return };
+    let count = sim.world.peek(FormId(id)).map(|s| s.count).or_else(|| sim.refs.get(FormId(id)).and_then(|r| r.count)).unwrap_or(1).max(1) as u32;
+    let stolen = crate::script::with_world(rt, sim, |rt| rt.game.grab_triggers_theft(base, count).then(|| rt.game.player_stole(Some(FormId(id)), None, base, count as i32)));
+    if let Some(seen) = stolen {
+        info!("grab: {name} is someone else's: stolen (tweak){}", if seen { ", seen" } else { "" });
+    }
+}
+
 /// A reference's name for the log.
-fn name_of(sim: &SimState, script: Option<&crate::script::ScriptState>, form_id: u32) -> String {
+pub(crate) fn name_of(sim: &SimState, script: Option<&crate::script::ScriptState>, form_id: u32) -> String {
     let game = script.and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     format!("{} ({form_id:08X})", sim.ref_name(game, form_id).as_deref().unwrap_or("unnamed"))
 }
@@ -294,7 +312,7 @@ fn fmt3(p: [f32; 3]) -> String {
 }
 
 /// Tell the scripts what is held; log the blocks that ran.
-fn tell_scripts(script: Option<&mut crate::script::ScriptState>, sim: &mut SimState, now: Option<u32>) {
+pub(crate) fn tell_scripts(script: Option<&mut crate::script::ScriptState>, sim: &mut SimState, now: Option<u32>) {
     let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return };
     let (released, grabbed) = crate::script::with_world(rt, sim, |rt| rt.game.set_player_grab(now.map(FormId)));
     if released {
@@ -311,7 +329,7 @@ type Around<'w> = (Res<'w, PlayerControl>, Res<'w, Target>, Option<Res<'w, crate
 
 /// Find what could be held, pick it up, carry it, let it go (see the module notes).
 #[allow(clippy::too_many_arguments)]
-fn grab(
+pub(crate) fn grab(
     input: ControlInput,
     time: Res<Time>,
     clocks: (Option<Res<crate::pause::PlayClock>>, Option<Res<crate::pause::WorldAidClock>>),
@@ -322,6 +340,8 @@ fn grab(
     mut sim: ResMut<SimState>,
     mut script: Option<ResMut<crate::script::ScriptState>>,
     (control, target, seat, vats): Around,
+    hand: Option<Res<crate::HandAim>>,
+    mut next: Option<ResMut<crate::activate::ActivateNext>>,
 ) {
     let g = &mut *grab;
     let Some(mut phys) = phys else {
@@ -397,10 +417,16 @@ fn grab(
         }
     }
 
-    let (eye, dir) = Crosshair::ray(control.crosshair.as_ref(), player.eye(), player.look_dir());
+    // VR: the right hand's ray picks and holds, not the view's (`crate::HandAim::reach`).
+    let (eye, dir) = match hand.as_deref().and_then(|h| h.reach) {
+        Some((o, d)) => (o, d),
+        None => Crosshair::ray(control.crosshair.as_ref(), player.eye(), player.look_dir()),
+    };
 
     // What could be held now.
-    let found = if playing && g.held.is_none() { find_candidate(&mut phys, &sim, eye, dir) } else { Err("holding or not playing".into()) };
+    // VR with the hands' own grab (`crate::hand_grab`): the hands hold, not this pick.
+    let hands_grab = hand.as_deref().is_some_and(|h| h.hands.iter().any(Option::is_some));
+    let found = if playing && g.held.is_none() && !hands_grab { find_candidate(&mut phys, &sim, eye, dir) } else { Err("holding, the hands grab or not playing".into()) };
     // The player's tweak: someone else's things stay where they are [design: docs/design/tweaks.md].
     let found = match found {
         Ok(c) if script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.no_grab_owned && crate::activate::owned_by_other(Some(&rt.game), &sim, c.on.form_id(), &crate::activate::outcome::Action::Take { count: 1 })) => Err("owned by someone else (tweak)".into()),
@@ -452,26 +478,7 @@ fn grab(
     if let Some((c, by)) = start {
         let id = c.on.form_id();
         let name = name_of(&sim, script.as_deref(), id);
-        // The player's tweak: grabbing someone else's thing is stealing it (when its stack value meets fMinValue) [design: docs/design/tweaks.md].
-        if let (GripOn::Ref(_), Some(rt)) = (c.on, script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
-            if rt.game.tweaks.grabbing_is_theft && crate::activate::owned_by_other(Some(&rt.game), &sim, id, &crate::activate::outcome::Action::Take { count: 1 }) {
-                if let Some(base) = sim.base_of(id) {
-                    let count = sim
-                        .world
-                        .peek(FormId(id))
-                        .map(|s| s.count)
-                        .or_else(|| sim.refs.get(FormId(id)).and_then(|r| r.count))
-                        .unwrap_or(1)
-                        .max(1) as u32;
-                    let stolen = crate::script::with_world(rt, &mut sim, |rt| {
-                        rt.game.grab_triggers_theft(base, count).then(|| rt.game.player_stole(Some(FormId(id)), None, base, count as i32))
-                    });
-                    if let Some(seen) = stolen {
-                        info!("grab: {name} is someone else's: stolen (tweak){}", if seen { ", seen" } else { "" });
-                    }
-                }
-            }
-        }
+        steal_if_owned(c.on, &name, &mut sim, script.as_deref_mut());
         let mass = phys.world.grip_mass(c.on, c.at).unwrap_or(0.0);
         if mass > max_walk {
             info!("grab: {name} is too heavy to pick up ({mass:.1} kg, the limit {max_walk:.0})");
@@ -548,8 +555,45 @@ fn grab(
         dist(at, h.from),
         velocity.map_or(String::new(), |_| format!(", at {:.0} units/s", throw_speed(h.mass)))
     );
+    // VR: an item let go of at the chest goes into the inventory, by the player's own
+    // activation of it (picked up as from the world) [observed: Reborn's README "put items
+    // away at the chest"; vr_physics_grab.h, "through the game's own activation by the
+    // player, as if it had been picked up from the world"].
+    if let (false, "let go", true, GripOn::Ref(r)) = (throw, why, hand.as_deref().is_some_and(|a| a.at_chest), h.on) {
+        if is_item(&sim, r) {
+            if let Some(n) = next.as_deref_mut() {
+                n.0 = Some(r);
+                info!("grab: {} let go of at the chest: picked up", h.name);
+            }
+        }
+    }
     g.falling = Some(Falling { on: h.on, name: h.name, from: h.body_from, seconds: 0.0 });
     tell_scripts(script.as_deref_mut(), &mut sim, None);
+}
+
+/// Whether a reference is a thing the player carries (a weapon, armour, ammunition, a misc
+/// item, aid, a book, a key, a note, a mod, a chip, caps, a card).
+pub(crate) fn is_item(sim: &SimState, form_id: u32) -> bool {
+    sim.base_of(form_id).and_then(|b| sim.forms.sig(b)).is_some_and(|s| matches!(&s, b"WEAP" | b"ARMO" | b"AMMO" | b"MISC" | b"ALCH" | b"BOOK" | b"KEYM" | b"NOTE" | b"IMOD" | b"CHIP" | b"CMNY" | b"CCRD"))
+}
+
+/// The VR hands' pushers (`crate::HandAim::pushers`, `fnv_phys::hands`): a free hand pushes
+/// loose objects while playing; the right one not while it holds something.
+fn hand_pushers(hand: Option<Res<crate::HandAim>>, grab: Res<GrabState>, phys: Option<ResMut<PhysState>>, state: Res<State<PlayState>>, mut had: Local<[bool; 2]>) {
+    let want = hand.as_deref().map_or([None; 2], |h| h.pushers);
+    let playing = *state.get() == PlayState::Playing;
+    let want = [want[0].filter(|_| playing), want[1].filter(|_| playing && grab.held.is_none())];
+    if want.iter().all(Option::is_none) && !had.iter().any(|h| *h) {
+        return;
+    }
+    let Some(mut phys) = phys else { return };
+    for (i, at) in want.into_iter().enumerate() {
+        phys.world.set_hand_pusher(i, at);
+        if at.is_some() != had[i] {
+            info!("grab: the {} hand {} loose objects", if i == 0 { "left" } else { "right" }, if at.is_some() { "pushes" } else { "no longer pushes" });
+        }
+        had[i] = at.is_some();
+    }
 }
 
 /// Where a held thing's body is: a loose object's body, a corpse's trunk.

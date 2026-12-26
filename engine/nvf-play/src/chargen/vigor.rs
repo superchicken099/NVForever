@@ -86,6 +86,7 @@ impl Plugin for VigorPlugin {
             Err(_) => Vec::new(),
         };
         app.init_resource::<VigorMenu>()
+            .init_resource::<VigorRoom>()
             .init_resource::<VigorStats>()
             .insert_resource(VigorAid(aid))
             .add_systems(
@@ -152,6 +153,7 @@ impl VigorMenu {
                 keyed_row: step >= 4,
                 fov_before: None,
                 aid_from: Some(step as f32),
+                room: None,
             }),
             clips: None,
             ready: None,
@@ -163,6 +165,17 @@ impl VigorMenu {
         self.open.is_some()
     }
 
+    /// The menu is open on the machine in the room ([`VigorRoom`]).
+    pub fn in_room(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.room.is_some())
+    }
+
+    /// The page's buttons: their names and shapes.
+    pub fn live_buttons(&self) -> Vec<(String, Entity)> {
+        let Some(o) = self.open.as_ref() else { return Vec::new() };
+        model::live_buttons(o.vigor.page).into_iter().filter_map(|n| o.nodes.get(&n).copied().map(|e| (n, e))).collect()
+    }
+
     /// [design, #6085] The menu is open in the game and the machine could not be drawn:
     /// `crate::chargen` draws its attributes page as a list in its place, so the menu can
     /// still be answered and the opening's script goes on instead of waiting on a menu
@@ -172,7 +185,19 @@ impl VigorMenu {
     }
 }
 
+/// The headset's vigor tester (nvforever vr/vigor_room.rs, vr/minigame_seat.rs): the
+/// machine of the room the player is in (its reference, and its place in Bevy's space), which
+/// the menu's stands in for at its own size, lit by the room; and the button a laser points
+/// at. None elsewhere, nor flat: the machine is then drawn before the camera.
+#[derive(Resource, Default)]
+pub struct VigorRoom {
+    pub on: Option<(u32, Transform)>,
+    pub over: Option<String>,
+}
+
 struct OpenMenu {
+    /// Where it stands in the room ([`VigorRoom`]).
+    room: Option<Transform>,
     vigor: Vigor,
     /// The two models' roots (children of the camera).
     roots: [Entity; 2],
@@ -217,6 +242,7 @@ fn open_close(
     mut camera: Query<(Entity, &mut Projection), With<PlayerCamera>>,
     mut stats: ResMut<VigorStats>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    room: Res<VigorRoom>,
 ) {
     let code = crate::chargen::open_code(&script);
     if code != Some(menus::LOVE_TESTER) {
@@ -252,8 +278,11 @@ fn open_close(
     if warmed {
         info!("vigor tester: the machine made ready behind the loading screen is used");
     }
-    for r in [ra, rc] {
-        ctx.commands.entity(cam).add_child(r);
+    let room = room.on.map(|(_, at)| at);
+    if room.is_none() {
+        for r in [ra, rc] {
+            ctx.commands.entity(cam).add_child(r);
+        }
     }
     let mut vigor = Vigor::new(sheet);
     // The Attract page: the stored pose, as the end of the turn back to it holds it.
@@ -277,7 +306,7 @@ fn open_close(
         nodes.len()
     );
     stats.opened += 1;
-    menu.open = Some(OpenMenu { vigor, roots: [ra, rc], nodes, flip, materials: HashMap::new(), shown: HashMap::new(), keyed_row: false, fov_before: None, aid_from: None });
+    menu.open = Some(OpenMenu { room, vigor, roots: [ra, rc], nodes, flip, materials: HashMap::new(), shown: HashMap::new(), keyed_row: false, fov_before: None, aid_from: None });
 }
 
 /// [design] Whether both Vigor Tester NIFs exist in the mounted VFS.
@@ -410,7 +439,7 @@ fn input(
     mut sim: ResMut<SimState>,
     mut stats: ResMut<VigorStats>,
     mut sounds: MessageWriter<UiSound>,
-    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (tweaks, room): (Option<Res<crate::tweaks::TweakSettings>>, Res<VigorRoom>),
 ) {
     let keys = keys.snapshot();
     let mouse = mouse.snapshot();
@@ -460,7 +489,16 @@ fn input(
         }
         best.map(|(_, a)| a)
     };
-    let hovered = windows.single().ok().and_then(|w| w.cursor_position()).and_then(|at| pick(at, o));
+    // The headset's: the button itself, seen or not.
+    let named = |name: &str, o: &OpenMenu| -> Option<Action> {
+        let seen = o.nodes.get(name).and_then(|e| shapes.get(*e).ok()).is_some_and(|(_, _, v)| v.get());
+        model::live_buttons(o.vigor.page).iter().any(|n| n == name).then(|| model::button_action(name, o.vigor.page)).flatten().filter(|_| seen)
+    };
+    let hovered = if o.room.is_some() {
+        room.over.as_deref().and_then(|n| named(n, o))
+    } else {
+        windows.single().ok().and_then(|w| w.cursor_position()).and_then(|at| pick(at, o))
+    };
     if mouse.just_pressed(MouseButton::Left) {
         if let Some(a) = hovered {
             acts.push((a, "click"));
@@ -490,6 +528,14 @@ fn input(
                     acts.push((a, "test aid"));
                 }
             }
+            AidOp::Click(name) if o.room.is_some() => match named(&name, o) {
+                Some(a) => {
+                    info!("vigor tester: click on {name} of the machine in the room");
+                    acts.push((a, "click"));
+                    stats.clicks += 1;
+                }
+                None => info!("vigor tester: click on {name}: nothing there to press"),
+            },
             AidOp::Click(name) => {
                 let at = cam.and_then(|(c, ct)| o.nodes.get(&name).and_then(|&e| screen_rect(e, c, ct, &shapes))).map(|r| r.center());
                 match at.and_then(|at| pick(at, o).map(|a| (at, a))) {
@@ -579,8 +625,8 @@ fn draw(
     // The same place in front of the camera every frame.
     // The original's field of view while the menu is open (the world behind is only a
     // background), given back when it closes.
-    let vfov = match camera.single_mut().as_deref_mut() {
-        Ok(Projection::Perspective(p)) => {
+    let vfov = match camera.single_mut().as_deref_mut().ok().filter(|_| o.room.is_none()) {
+        Some(Projection::Perspective(p)) => {
             let fit = view::FIT_VFOV_DEG.to_radians();
             if o.fov_before.is_none() {
                 // Not a conversation's zoom: what lies under it (`crate::dialogue_zoom`).
@@ -593,7 +639,7 @@ fn draw(
         }
         _ => view::FIT_VFOV_DEG.to_radians(),
     };
-    let place = view::model_in_camera(vfov);
+    let place = o.room.unwrap_or_else(|| view::model_in_camera(vfov));
     for r in o.roots {
         if let Ok(mut t) = transforms.get_mut(r) {
             t.set_if_neq(place);
@@ -613,7 +659,11 @@ fn draw(
                 mat.base.base_color = Color::srgba(c.red * r, c.green * g, c.blue * b, c.alpha);
                 mat.base.fog_enabled = false;
                 let h = ctx.materials.add(mat);
-                ctx.commands.entity(e).insert((MeshMaterial3d(h.clone()), NotShadowCaster, RenderLayers::layer(VIGOR_LAYER)));
+                ctx.commands.entity(e).insert((MeshMaterial3d(h.clone()), NotShadowCaster));
+                // In the room it is seen with the room.
+                if o.room.is_none() {
+                    ctx.commands.entity(e).insert(RenderLayers::layer(VIGOR_LAYER));
+                }
                 o.materials.insert(e, h);
             }
         }
@@ -863,6 +913,7 @@ mod tests {
             .init_resource::<Assets<SkinnedMeshInverseBindposes>>()
             .init_resource::<TextureCache>()
             .init_resource::<VigorMenu>()
+            .init_resource::<VigorRoom>()
             .init_resource::<VigorStats>()
             .add_systems(Update, (warm, open_close).chain().in_set(PlaySet::Scripts));
         if with_new_game_loading {

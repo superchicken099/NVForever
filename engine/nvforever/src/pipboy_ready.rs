@@ -85,10 +85,13 @@ fn extract(
     pip: Extract<Res<PipBoy>>,
     shapes: Extract<Query<(Entity, &ViewVisibility), With<PipBoyShape>>>,
     camera: Extract<Query<Entity, With<nvf_play::PlayerCamera>>>,
+    eyes: Extract<Query<(Entity, &crate::vr::stereo::VrEye)>>,
 ) {
     input.visible = !pip.pose_hidden && pip.warming.is_none() && pip.on_arm() && matches!(pip.phase, Phase::Raising | Phase::Up);
     input.entities.clear();
-    input.camera = camera.single().ok().map(MainEntity::from);
+    // In a headset the eyes draw the rig, the main view's camera nothing.
+    let eye = eyes.iter().find(|(_, eye)| eye.0 == 0).map(|(e, _)| e);
+    input.camera = eye.or(camera.single().ok()).map(MainEntity::from);
     if pip.on_arm() && (pip.warming.is_some() || pip.phase == Phase::Raising || input.diagnostic) {
         input.entities.extend(shapes.iter().filter(|(_, v)| v.get()).map(|(e, _)| MainEntity::from(e)));
     }

@@ -133,6 +133,8 @@ pub struct CreatorMenu {
     written: Option<fnv_actor::Look>,
     /// Opened by the gene projector: drawn in a studio (`Game::race_menu_studio`).
     studio: bool,
+    /// A page asked for from outside the panel (the Reflectron's buttons in VR).
+    asked: Option<Tab>,
     /// Optional test override for the `EngineHome` root (avoids touching user `NVFOREVER_HOME`).
     home_root_override: Option<std::path::PathBuf>,
 }
@@ -152,11 +154,30 @@ impl CreatorMenu {
         self.model.as_ref().is_some_and(|m| m.name_focused)
     }
 
+    /// Go to a page, if this menu has it.
+    pub fn ask_tab(&mut self, tab: Tab) {
+        self.asked = Some(tab);
+    }
+
+    /// The panel's place in a window of `view_px` (logical pixels), once drawn.
+    pub fn panel_rect(&self, view_px: Vec2) -> Option<Rect> {
+        let l = self.drawn_layout.filter(|_| self.is_open())?;
+        Some(l.unit_rect_to_window_px([l.panel_x, l.panel_y, view::PANEL_W, l.panel_h], view_px))
+    }
+
     /// Open and drawn in a studio instead of the room (docs/spec-notes/
     /// character-creator.md §5, "The studio").
     pub fn in_studio(&self) -> bool {
         self.is_open() && self.studio
     }
+}
+
+/// The creator is on the Reflectron's glass in the room (nvforever vr/reflectron_room.rs): its
+/// pointer is a controller's laser, which moves the cursor and no mouse.
+static IN_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_in_room(on: bool) {
+    IN_ROOM.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[derive(Component)]
@@ -469,6 +490,9 @@ fn input(
     let shift = keys.any_pressed([ShiftLeft, ShiftRight]);
     let st_ref = &mut *st;
     let m = st_ref.model.as_mut().expect("open");
+    if let Some(tab) = st_ref.asked.take().filter(|t| m.tabs().contains(t)) {
+        ops.push((Op::Tab(tab), "the projector's button"));
+    }
     if m.name_focused {
         let row_i = m.row();
         for k in typed.iter().filter(|k| k.state.is_pressed()) {
@@ -600,8 +624,12 @@ fn input(
             if !mouse.pressed(b) {
                 st_ref.camera_drag = None;
                 st_ref.camera_button = None;
-            } else if motion.delta != Vec2::ZERO {
-                let d = motion.delta;
+            } else if let Some(d) = Some(match st_ref.last_pointer.filter(|_| IN_ROOM.load(std::sync::atomic::Ordering::Relaxed)) {
+                Some(before) => p - before,
+                None => motion.delta,
+            })
+            .filter(|d| *d != Vec2::ZERO)
+            {
                 match kind {
                     // Across the whole picture's height: about half a turn [design].
                     CameraDrag::Orbit => m.view.orbit(-d.x / window_h * 3.0, d.y / window_h * 1.5),

@@ -2761,7 +2761,8 @@ fn toggle_device(tweaks: Res<TweakSettings>, mouse: Res<ButtonInput<MouseButton>
     use crate::bindings::InputDevice;
     let Some(mut b) = bindings else { return };
     // Not while the Controls tab waits for a new key or button: that is a binding.
-    if !tweaks.toggle_device || listening.is_some_and(|l| l.0.is_some()) {
+    // Nor in a headset, whose controllers work the controls (`Bindings::flat_device`).
+    if !tweaks.toggle_device || b.flat_device.is_some() || listening.is_some_and(|l| l.0.is_some()) {
         return;
     }
     let want = match b.device {

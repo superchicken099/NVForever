@@ -440,16 +440,21 @@ fn blur(a: &mut [f32], w: usize, h: usize, sigma: f32, reach: usize) {
     }
 }
 
-/// [design] Font 5 with soft edges: its texture's top level read here, the glyphs softened
-/// ([`soften`]) and bent ([`display_blend`]) for the ink over the glass, and again for the
-/// dark text over a lit cell; the two share one layout.
-fn soft_faces(path: &str, data: &GameData, images: &mut Assets<Image>) -> Option<(Face, Face)> {
+/// A font's letters as they are in its file: the font, its picture's size and coverage (0 to 1).
+fn font_alpha(path: &str, data: &GameData) -> Option<(Font, u32, u32, Vec<f32>)> {
     let paged = fnv_font::Paged::parse(&data.read(&crate::interface::font_file(path))?).ok()?;
     // The `.tex` before the `.dds`, as every font is drawn; a font of more pages stacked
     // (interface::font_picture).
     let (font, picture) = crate::interface::font_picture(&paged, data)?;
-    let (w, h, rgba) = (picture.width, picture.height, picture.rgba);
-    let alpha: Vec<f32> = rgba.iter().skip(3).step_by(4).map(|&a| a as f32 / 255.0).collect();
+    let alpha = picture.rgba.iter().skip(3).step_by(4).map(|&a| a as f32 / 255.0).collect();
+    Some((font, picture.width, picture.height, alpha))
+}
+
+/// [design] Font 5 with soft edges: its texture's top level read here, the glyphs softened
+/// ([`soften`]) and bent ([`display_blend`]) for the ink over the glass, and again for the
+/// dark text over a lit cell; the two share one layout.
+fn soft_faces(path: &str, data: &GameData, images: &mut Assets<Image>) -> Option<(Face, Face)> {
+    let (font, w, h, alpha) = font_alpha(path, data)?;
     let mut bent = |ink: Color, under: Color| {
         let (ink, under) = (ink.to_srgba().green, under.to_srgba().green);
         let soft = soften(&font, &alpha, w as usize, h as usize, SOFT_SIGMA, |a| display_blend(a, ink, under))?;
@@ -671,6 +676,21 @@ fn text(p: &mut ChildSpawnerCommands, face: &Face, s: &str, x: f32, top: f32, co
     let Some(line) = face.font.lines(s, None).into_iter().next() else { return 0.0 };
     typed_set_line(p, face, &line, x, top + BASE, color);
     line.width
+}
+
+/// One line of text from its top, drawn at once (the console's page, `super::console_page`).
+pub fn text_at(p: &mut ChildSpawnerCommands, face: &Face, s: &str, x: f32, top: f32, color: Color) {
+    if let Some(line) = face.font.lines(s, None).into_iter().next() {
+        set_line(p, face, &line, x, top + BASE, color);
+    }
+}
+
+/// The font's glyphs as they are in its file, for a picture made on the CPU (the names on
+/// the VR console's keys, nvforever vr/console_keyboard.rs): the font, its texture's size
+/// and coverage (0 to 1).
+pub fn glyph_coverage(data: &GameData) -> Option<(Font, UVec2, Vec<f32>)> {
+    let (font, w, h, alpha) = font_alpha(FONT, data)?;
+    Some((font, UVec2::new(w, h), alpha))
 }
 
 /// A line of text whose characters have colours of their own, by the column each stands

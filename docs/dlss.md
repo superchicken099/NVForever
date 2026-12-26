@@ -245,6 +245,10 @@ are withdrawn and the rest fall back to the default. On the command line: `--dls
 earlier spelling `dlss-model=Preset K` still loads); a value that is not one of the five loads
 as Default.
 
+In a VR headset (`--vr`) Default is E, an older and cheaper NVIDIA model that is not in the list:
+NVIDIA's own picks took 6.5 to 7.1 ms of GPU time a frame for both eyes at 3024x3024 in Ultra
+Performance on an RTX 4070 SUPER, E 3.6 ms. A model chosen by its letter is used as it is.
+
 While DLSS is on:
 
 - the anti-aliasing row reads "Off (upscaling active)": DLSS does the anti-aliasing, and the

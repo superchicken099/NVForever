@@ -844,6 +844,11 @@ fn start_loading(d: PlayData, refs: &'static RefTable) -> Receiver<Loaded> {
                 data.ini_texts = ini_texts();
                 // The co-op perks (fnv_game::coop_perks): NVForever's own records.
                 fnv_game::coop_perks::add(&mut data);
+                // In VR the help messages teach the VR controls (crate::headset_texts).
+                let vr = crate::headset_texts::apply(&mut data);
+                if vr > 0 {
+                    info!("script build: {vr} help messages describe the VR controls");
+                }
                 data
             }));
             info!("script build: the whole thread: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);

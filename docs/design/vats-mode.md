@@ -1487,3 +1487,13 @@ marking targets [design: the fork owner 2026-12-10]. `nvf_play::vats_mode::realt
 - Log: `vats realtime: on (<weapon>, <n> AP a round|blow (<n> an attack), <n> AP)`,
   `vats realtime: shot|blow at <name> <part>: <c>% to hit: hit|missed (rolled <r>)[, <n>
   rounds], <n> AP`, `vats realtime: off (<why>)`.
+
+## 23. In a headset (2026-12-21)
+
+In a headset, Mark and Fire's marks and its preview of a target's body
+parts are picked along the weapon's line from the tracked hand (`HandAim::line`,
+`VatsMode::aim_ray`), not the view's centre, which is the head's [design, the fork owner 2026-12-21:
+"make Mark and Fire in VR mark where the gun points"]. The right stick's click that opens
+V.A.T.S. is not the pad's Grab while targets are chosen (nvforever `vr/input.rs`): held over
+into the menus' layout it read as a new Grab and closed Mark and Fire at once [observed: rig
+2026-12-21].

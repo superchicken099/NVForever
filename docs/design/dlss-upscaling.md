@@ -232,8 +232,8 @@ detail in the module notes of the file named.
   word "Preset" is not repeated before each letter. The INI's earlier spellings `Preset J` …
   `Preset M` (any case) still load. Only these four presets are offered:
   the header marks A to D removed, E and F deprecated, and G, H, I, N and O as reverting to the
-  default (spec notes, "DLSS presets"). Default sends `eDefault`, NVIDIA's pick per mode, and is
-  the default and the recommendation. The row's note gives each choice in NVForever's words
+  default (spec notes, "DLSS presets"). Default sends `eDefault`, NVIDIA's pick per mode (in a
+  headset `ePresetE`, vr.md, "Upscalers"), and is the default and the recommendation. The row's note gives each choice in NVForever's words
   (the settings page has no note per choice). It is dimmed with "DLSS only" while DLSS is not
   the effective upscaler and keeps its model meanwhile; the INI's `dlss-model=` loads into it
   all the same, and a stored value that is not one of the five loads as Default (with a

@@ -82,7 +82,7 @@ const FAINT_LINE: f32 = 0.75;
 /// 165 and "Shaggy Sideburns" 184].
 const MARGIN: f32 = 32.0;
 const PANEL_Y: f32 = 32.0;
-const PANEL_W: f32 = 480.0;
+pub const PANEL_W: f32 = 480.0;
 const PANEL_H: f32 = 896.0;
 const LEFT: f32 = 32.0;
 const RIGHT: f32 = PANEL_W - 24.0;

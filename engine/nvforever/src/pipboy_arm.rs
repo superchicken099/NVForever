@@ -300,7 +300,10 @@ fn warm_up(params: WarmUp) {
     );
     // [design: #1803] Teardown removes the hidden rig from retained phases. Verify
     // the first real submission too, even when its pipelines were warmed at start.
-    let cold = !state.raise_released && root.is_some() && pip.phase == Phase::Raising && pip.frame == Frame::Device && (!pip.warmed || !state.first_open_done);
+    // Not in a headset (`instant`): the check watches the main view's camera, which draws
+    // nothing there, so every raise held the whole cap, the arm at the raise clip's first
+    // frame [observed: rig 2026-12-21, 3 s with nothing to warm].
+    let cold = !state.raise_released && !pip.instant && root.is_some() && pip.phase == Phase::Raising && pip.frame == Frame::Device && (!pip.warmed || !state.first_open_done);
     if state.teardown || screen.is_none() || (!covered && !cold) {
         return;
     }
@@ -833,6 +836,24 @@ pub struct Posed {
 }
 
 impl Posed {
+    /// A flat one: `size` across x and y about the origin, its picture upright on it.
+    pub fn rectangle(size: Vec2) -> Posed {
+        let h = size / 2.0;
+        Posed {
+            points: vec![Vec3::new(-h.x, h.y, 0.0), Vec3::new(h.x, h.y, 0.0), Vec3::new(h.x, -h.y, 0.0), Vec3::new(-h.x, -h.y, 0.0)],
+            uvs: vec![Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y],
+            triangles: vec![[0, 2, 1], [0, 3, 2]],
+        }
+    }
+
+    /// A box about `centre`, `half` its half size, with no picture on it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn block(centre: Vec3, half: Vec3) -> Posed {
+        let points: Vec<Vec3> = (0..8).map(|k| centre + half * Vec3::new(if k & 1 == 0 { -1.0 } else { 1.0 }, if k & 2 == 0 { -1.0 } else { 1.0 }, if k & 4 == 0 { -1.0 } else { 1.0 })).collect();
+        let sides = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]];
+        Posed { uvs: vec![Vec2::ZERO; points.len()], triangles: sides.iter().flat_map(|[a, b, c, d]| [[*a, *b, *c], [*a, *c, *d]]).collect(), points }
+    }
+
     /// Pose `mesh`: skinned by `joints` (each joint's world matrix times its inverse bind
     /// pose, as Bevy's skinning does), else placed by `world`.
     pub fn new(mesh: &Mesh, joints: Option<&[Mat4]>, world: Mat4) -> Option<Posed> {
@@ -1145,7 +1166,7 @@ fn follow_pointer(
     parts: PointerParts<'_, '_>,
     (globals, visibility): PointerPoseInputs<'_, '_>,
     binds: Res<Assets<SkinnedMeshInverseBindposes>>,
-    mouse: nvf_play::pad::ActionButtons<MouseButton>,
+    (mouse, mut hand): (nvf_play::pad::ActionButtons<MouseButton>, Option<ResMut<nvf_play::HandPointer>>),
     mut aid: ResMut<PipBoyAid>,
     mut aid_over: Local<Option<Page>>,
     claim: Option<Res<ModelScreenClaim>>,
@@ -1279,9 +1300,17 @@ fn follow_pointer(
     let sleeping = nvf_play::pad::pointer::asleep(pad_pointer.as_deref());
     let cursor = if overlay.as_ref().is_some_and(|o| o.pointer_suppressed()) { None }
         else if aid.target.is_some() { target } else { window.cursor_position().filter(|_| !sleeping) };
-    if let Some(ray) = cursor.and_then(|c| cam.viewport_to_world(at, c).ok()) {
-    let (origin, dir) = (ray.origin, Vec3::from(ray.direction));
+    // A VR controller's laser (nvf_play `HandPointer`) before the window's pointer.
+    let hand_ray = hand.as_deref().and_then(|h| h.ray).filter(|_| aid.target.is_none());
+    let ray = hand_ray.or_else(|| cursor.and_then(|c| cam.viewport_to_world(at, c).ok()).map(|r| (r.origin, Vec3::from(r.direction))));
+    let mut hand_hit = None;
+    let mut hand_at = None;
+    if let Some((origin, dir)) = ray {
     let hit = posed.iter().filter(|(_, _, visible)| *visible).filter_map(|(p, s, _)| s.hit(origin, dir).map(|(t, uv)| (t, *p, uv))).min_by(|a, b| a.0.total_cmp(&b.0));
+    if hand_ray.is_some() {
+        hand_hit = hit.map(|h| h.0);
+        hand_at = hit.and_then(|h| (h.1 == PipBoyPart::Screen).then(|| canvas_point(h.2)).flatten());
+    }
     let clicked = !changed.as_ref().is_some_and(|changed| changed.0)
         && (mouse.just_pressed(MouseButton::Left) || (aid.click == 3 && matches!(aid.target, Some(AidTarget::Button(_)))));
     match hit {
@@ -1304,6 +1333,18 @@ fn follow_pointer(
         }
         _ => {}
     }
+    }
+    if let Some(h) = hand.as_deref_mut() {
+        if h.hit != hand_hit {
+            h.hit = hand_hit;
+        }
+        if h.at != hand_at {
+            h.at = hand_at;
+        }
+        let map = pip.page == Page::Data && pip.tab() <= 1;
+        if h.map != map {
+            h.map = map;
+        }
     }
     #[cfg(any(target_os="android",test))]
     if let Some(map)=map.as_deref_mut() {

@@ -206,7 +206,9 @@ impl Plugin for FsrPlugin {
                     .in_set(Core3dSystems::EarlyPostProcess)
                     .before(bevy::post_process::bloom::bloom)
                     .before(crate::post::bright_pass_hdr),
-            );
+            )
+            // A late view's (prep.rs `LateUpscale`): after every post pass.
+            .add_systems(Core3d, fsr_pass_late.after(Core3dSystems::PostProcess).before(bevy::core_pipeline::upscaling::upscaling));
     }
 
     fn finish(&self, app: &mut App) {
@@ -428,11 +430,11 @@ pub(crate) fn prepare(
         let offset = -jitter.offset;
         let (render_size, output_size) = (prepared.render_size, prepared.output_size);
         match old {
-            Some(old) if old.render_size == render_size && old.output_size == output_size && old.through_api() == crate::ffx_api::library().is_some() && old.asked_metalfx == metalfx_asked(settings.metalfx) => {
+            Some(old) if old.render_size == render_size && old.output_size == output_size && old.opaque.width() == prepared.attachment_size.x && old.through_api() == crate::ffx_api::library().is_some() && old.asked_metalfx == metalfx_asked(settings.metalfx) => {
                 queue.write_buffer(&old.mask_jitter, 0, &mask_jitter_bytes(offset));
             }
             _ => {
-                let fsr = PreparedFsr::new(&mut renderer.port, &device, &queue, render_size, output_size, offset, metalfx_asked(settings.metalfx));
+                let fsr = PreparedFsr::new(&mut renderer.port, &device, &queue, render_size, output_size, prepared.attachment_size, offset, metalfx_asked(settings.metalfx));
                 let through = if fsr.through_api() { "FSR through the FidelityFX API" } else if fsr.through_metalfx() { "MetalFX" } else { "FSR 3.1.4" };
                 info!("{through}: {:?}, {}x{} -> {}x{}, frame generation {}", settings.quality, render_size.x, render_size.y, output_size.x, output_size.y, on_off(frame_generation.as_ref().is_some_and(|f| f.on())));
                 commands.entity(entity).insert(fsr);
@@ -459,13 +461,22 @@ fn on_off(on: bool) -> &'static str {
 /// reconstructed depth.
 /// The dilation targets and the reconstructed depth are the port's alone: through a
 /// FidelityFX API library they are not made, and [`api_depth_texture`] is.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn fsr_textures(render_size: UVec2, output_size: UVec2) -> [Allocation; 10] {
+    fsr_textures_at(render_size, output_size, output_size)
+}
+
+/// [`fsr_textures`] with the textures drawn with the view's depth attachment (the opaque copy,
+/// the particle layer) at `attachment_size`: the render size for a late view (prep.rs
+/// `LateUpscale`), whose attachments are render-sized.
+pub(crate) fn fsr_textures_at(render_size: UVec2, output_size: UVec2, attachment_size: UVec2) -> [Allocation; 10] {
+    let _ = output_size;
     let sampled = wgpu::TextureUsages::TEXTURE_BINDING;
     let storage = sampled | wgpu::TextureUsages::STORAGE_BINDING;
     let attachment = sampled | wgpu::TextureUsages::RENDER_ATTACHMENT;
     let texture = |label, size, format, usage| Allocation { label, size, format, usage };
     [
-        texture("fsr_opaque", output_size, wgpu::TextureFormat::Rgba16Float, attachment | wgpu::TextureUsages::COPY_DST),
+        texture("fsr_opaque", attachment_size, wgpu::TextureFormat::Rgba16Float, attachment | wgpu::TextureUsages::COPY_DST),
         texture("fsr_reactive", render_size, wgpu::TextureFormat::R8Unorm, attachment),
         texture("fsr_transparency_and_composition", render_size, wgpu::TextureFormat::R8Unorm, attachment),
         texture("fsr_transparency_presence", render_size, wgpu::TextureFormat::Rg8Unorm, attachment | wgpu::TextureUsages::COPY_DST),
@@ -474,7 +485,7 @@ pub(crate) fn fsr_textures(render_size: UVec2, output_size: UVec2) -> [Allocatio
         texture("fsr_history_luma", render_size, wgpu::TextureFormat::R16Float, attachment | wgpu::TextureUsages::COPY_DST),
         texture("fsr_dilated_depth", render_size, wgpu::TextureFormat::R32Float, storage),
         texture("fsr_dilated_motion", render_size, wgpu::TextureFormat::Rg16Float, storage),
-        texture("fsr_particle_layer", output_size, wgpu::TextureFormat::Rgba16Float, attachment),
+        texture("fsr_particle_layer", attachment_size, wgpu::TextureFormat::Rgba16Float, attachment),
     ]
 }
 
@@ -518,9 +529,9 @@ impl PreparedFsr {
 
     /// `port` is the port's context, made here when this is the first view to use it.
     #[allow(clippy::too_many_arguments)]
-    fn new(port: &mut Option<FsrContext>, device: &RenderDevice, queue: &RenderQueue, render_size: UVec2, output_size: UVec2, jitter: Vec2, asked_metalfx: bool) -> Self {
+    fn new(port: &mut Option<FsrContext>, device: &RenderDevice, queue: &RenderQueue, render_size: UVec2, output_size: UVec2, attachment_size: UVec2, jitter: Vec2, asked_metalfx: bool) -> Self {
         let device = device.wgpu_device();
-        let [opaque, reactive, composition, presence_0, presence_1, light_change, history_luma, dilated_depth, dilated_motion, particle_layer] = fsr_textures(render_size, output_size);
+        let [opaque, reactive, composition, presence_0, presence_1, light_change, history_luma, dilated_depth, dilated_motion, particle_layer] = fsr_textures_at(render_size, output_size, attachment_size);
         let [opaque, reactive, composition, presence_0, presence_1, light_change, history_luma, particle_layer] =
             [opaque, reactive, composition, presence_0, presence_1, light_change, history_luma, particle_layer].map(|a| a.create(device));
         // A FidelityFX API library in the game's folder upscales when it gives a context;
@@ -781,14 +792,43 @@ static DEBUG_VIEW: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn fsr_pass(
     view: ViewQuery<(&ViewTarget, &PreparedUpscale, &PreparedFsr, Option<&ViewPrepassTextures>, &TemporalJitter)>,
+    renderer: Res<FsrRenderer>, upscale: Res<UpscaleRenderer>, device: Res<RenderDevice>, adapter: Option<Res<RenderAdapter>>, frame_generation: Option<Res<crate::frame_gen::FrameGenRequest>>, ctx: RenderContext,
+) {
+    fsr_body(false, view, renderer, upscale, device, adapter, frame_generation, ctx);
+}
+
+/// [`fsr_pass`] for a late view (prep.rs `LateUpscale`), after the post passes: the finished
+/// render-size picture into the view's own output.
+pub(crate) fn fsr_pass_late(
+    view: ViewQuery<(&ViewTarget, &PreparedUpscale, &PreparedFsr, Option<&ViewPrepassTextures>, &TemporalJitter)>,
+    renderer: Res<FsrRenderer>, upscale: Res<UpscaleRenderer>, device: Res<RenderDevice>, adapter: Option<Res<RenderAdapter>>, frame_generation: Option<Res<crate::frame_gen::FrameGenRequest>>, ctx: RenderContext,
+) {
+    fsr_body(true, view, renderer, upscale, device, adapter, frame_generation, ctx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fsr_body(
+    late: bool,
+    view: ViewQuery<(&ViewTarget, &PreparedUpscale, &PreparedFsr, Option<&ViewPrepassTextures>, &TemporalJitter)>,
     renderer: Res<FsrRenderer>, upscale: Res<UpscaleRenderer>, device: Res<RenderDevice>, adapter: Option<Res<RenderAdapter>>, frame_generation: Option<Res<crate::frame_gen::FrameGenRequest>>, mut ctx: RenderContext,
 ) {
     let (target, prepared, fsr, prepass, jitter) = view.into_inner();
+    // A late view: its inputs (the corrected depth, the masks, which compare the opaque copy
+    // with the frame before the post passes) in the usual place, its reconstruction after
+    // the post passes.
+    let view_late = prepared.late.is_some();
+    if late && !view_late {
+        return;
+    }
+    let inputs_only = view_late && !late;
     let (Some(auxiliary), Some(common)) = (&renderer.auxiliary, &upscale.0) else { return };
     let UpscaleSettings::Fsr(settings) = prepared.camera.settings else { return };
     let recording = crate::frame_pace::recording();
     let inputs = prepass.and_then(|prepass| prepass.depth.as_ref().zip(prepass.motion_vectors.as_ref()));
     let Some((depth, motion)) = inputs else {
+        if inputs_only {
+            return;
+        }
         prepared.history_valid.store(false, Ordering::Relaxed);
         common.fallback(device.wgpu_device(), ctx.command_encoder(), prepared, target);
         if let Some(depth) = prepass.and_then(|prepass| prepass.depth.as_ref()) {
@@ -804,16 +844,25 @@ pub(crate) fn fsr_pass(
     let reset = prepared.reset || !prepared.history_valid.load(Ordering::Relaxed);
     // Sub-spans (`nvf_fsr_3_1/...`, logged with `--log-frame-times`): NVForever's own passes
     // around AMD's, to tell their cost apart.
-    let inputs_span = diagnostics.time_span(encoder, "inputs");
-    common.corrected_depth(device, encoder, prepared, &depth.texture.texture);
-    // FSR's reactive and composition masks (and the opaque copy they read) feed FSR only:
-    // MetalFX is given no masks, so they are not made for it.
-    if !fsr.through_metalfx() {
-        auxiliary.prepare_inputs(device, encoder, common, fsr, target.main_texture(), &motion.texture.texture, reset);
+    if !late {
+        let inputs_span = diagnostics.time_span(encoder, "inputs");
+        common.corrected_depth(device, encoder, prepared, &depth.texture.texture);
+        // FSR's reactive and composition masks (and the opaque copy they read) feed FSR only:
+        // MetalFX is given no masks, so they are not made for it.
+        if !fsr.through_metalfx() {
+            auxiliary.prepare_inputs(device, encoder, common, fsr, target.main_texture(), &motion.texture.texture, reset);
+        }
+        inputs_span.end(encoder);
+        if inputs_only {
+            span.end(encoder);
+            return;
+        }
     }
-    inputs_span.end(encoder);
     let source = target.main_texture().deref().clone();
-    let destination = target.main_texture_other().deref().clone();
+    let destination = match &prepared.late {
+        Some(output) => output.texture.clone(),
+        None => target.main_texture_other().deref().clone(),
+    };
     let jitter_offset = (-jitter.offset).to_array();
     let motion_vector_scale = (-prepared.render_size.as_vec2()).to_array();
     let sharpness = settings.sharpness.clamp(0.0, 1.0);
@@ -902,13 +951,16 @@ pub(crate) fn fsr_pass(
             if prepared.camera.screen_mark || api || metalfx {
                 common.restore_alpha(device, encoder, prepared, target);
             }
-            target.post_process_write();
+            if !late {
+                target.post_process_write();
+            }
             if *DEBUG_VIEW {
                 // The output is AMD's grid, not what FSR's history shows: a cleared history
                 // makes the next frame's light term skip (`DEBUG_VIEW`).
                 encoder.clear_texture(&fsr.history_luma, &wgpu::ImageSubresourceRange::default());
             } else if !metalfx {
-                auxiliary.keep_history_luma(device, encoder, common, prepared, fsr, target);
+                let output = prepared.late.as_ref().map_or(target.main_texture_view().deref(), |l| &l.view);
+                auxiliary.keep_history_luma(device, encoder, common, prepared, fsr, output);
             }
             after_span.end(encoder);
             prepared.history_valid.store(true, Ordering::Relaxed);
@@ -1020,8 +1072,8 @@ impl AuxiliaryPipelines {
 
     /// The luminance of FSR's output (the main texture, after the flip), for the next
     /// frame's masks (`fsr_reactive.wgsl` `light_change`).
-    fn keep_history_luma(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, common: &prep::Pipelines, prepared: &PreparedUpscale, fsr: &PreparedFsr, target: &ViewTarget) {
-        let group = common.fallback_group(device, "fsr_history_luma_group", prepared, target.main_texture_view());
+    fn keep_history_luma(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, common: &prep::Pipelines, prepared: &PreparedUpscale, fsr: &PreparedFsr, output: &wgpu::TextureView) {
+        let group = common.fallback_group(device, "fsr_history_luma_group", prepared, output);
         let history = fsr.history_luma.create_view(&default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fsr_history_luma"), color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &history, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
@@ -1051,7 +1103,7 @@ mod tests {
 
     #[test]
     fn history_survives_motion_and_zoom_but_resets_on_cuts_and_lens_jumps() {
-        let before = FsrCamera { settings: default(), translation: Vec3::ZERO, rotation: Quat::IDENTITY, near: 5.0, fov: 1.0, frame: 10, delta_ms: 16.0, loading_generation: 0, swap_generation: 0, play_state: None, screen_mark: false };
+        let before = FsrCamera { settings: default(), translation: Vec3::ZERO, rotation: Quat::IDENTITY, near: 5.0, fov: 1.0, frame: 10, delta_ms: 16.0, loading_generation: 0, swap_generation: 0, play_state: None, screen_mark: false, dlss_viewport: 0 };
         let after = FsrCamera { frame: 11, translation: Vec3::X * 20.0, ..before };
         assert!(!after.cut_from(&before));
         assert!(FsrCamera { translation: Vec3::X * 401.0, ..after }.cut_from(&before));
@@ -1069,7 +1121,7 @@ mod tests {
     #[test]
     fn the_pip_boy_and_menus_keep_the_history_and_dialogue_and_loading_reset_it() {
         use nvf_play::PlayState::{Dialogue, Loading, Menu, Playing};
-        let playing = FsrCamera { settings: default(), translation: Vec3::ZERO, rotation: Quat::IDENTITY, near: 5.0, fov: 1.0, frame: 10, delta_ms: 16.0, loading_generation: 0, swap_generation: 0, play_state: Some(Playing), screen_mark: false };
+        let playing = FsrCamera { settings: default(), translation: Vec3::ZERO, rotation: Quat::IDENTITY, near: 5.0, fov: 1.0, frame: 10, delta_ms: 16.0, loading_generation: 0, swap_generation: 0, play_state: Some(Playing), screen_mark: false, dlss_viewport: 0 };
         let next = |state| FsrCamera { frame: 11, play_state: Some(state), ..playing };
         assert!(!next(Menu).cut_from(&playing), "the Pip-Boy opens");
         assert!(!FsrCamera { play_state: Some(Playing), ..next(Menu) }.cut_from(&FsrCamera { play_state: Some(Menu), ..playing }), "and closes");
@@ -1100,7 +1152,7 @@ mod tests {
         use nvf_play::aim_zoom::{zoomed_fov, ZOOM_SECONDS};
         use nvf_play::free_cam::vertical_fov;
         let base = vertical_fov(75.0);
-        let start = FsrCamera { settings: default(), translation: Vec3::ZERO, rotation: Quat::IDENTITY, near: 5.0, fov: base, frame: 0, delta_ms: 16.0, loading_generation: 0, swap_generation: 0, play_state: None, screen_mark: false };
+        let start = FsrCamera { settings: default(), translation: Vec3::ZERO, rotation: Quat::IDENTITY, near: 5.0, fov: base, frame: 0, delta_ms: 16.0, loading_generation: 0, swap_generation: 0, play_state: None, screen_mark: false, dlss_viewport: 0 };
         // The 9mm pistol's iron sights (65°), a closer sight and a 20° scope, zoomed in and
         // out again a frame at a time as `aim_zoom::zoom` steps it.
         for sight_deg in [65.0, 55.0, 20.0] {

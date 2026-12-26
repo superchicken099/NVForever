@@ -88,6 +88,8 @@ const _: () = assert!(GUIDE_TOP >= PLAYER_DECK.1 + HAND_CARD.y + 8.0 && GUIDE_TO
 const _: () = assert!(THINK_TOP + 34.0 <= PLAY_BUTTONS[0], "the thinking line is clear of the first button");
 const BET_BUTTONS: [f32; 4] = [705.0, 756.0, 808.0, 858.0];
 const HINT_GAP: f32 = 16.0;
+/// What the keys' names keep off the frame's right edge.
+const EDGE: f32 = 12.0;
 /// The betting box: rows, titles' left, values' right, its bracket.
 const BET_ROWS: [f32; 3] = [778.0, 824.0, 868.0];
 const BET_X: (f32, f32) = (67.0, 533.0);
@@ -137,7 +139,7 @@ pub struct CaravanButton(pub CaravanInput);
 #[derive(Component, Clone, Copy)]
 pub struct DrawnAlpha(f32);
 
-fn view_key(s: &Session, view_w: f32, table: bool) -> String {
+fn view_key(s: &Session, view_w: f32, table: bool, room: bool) -> String {
     let g = s.game.as_ref().map(|g| {
         let side = |i: usize| g.sides[i].caravans.iter().map(|c| c.cards.iter().map(|p| format!("{}{}", p.card.short(), p.faces.len())).collect::<String>()).collect::<Vec<_>>().join("|");
         format!("{}:{}:{}:{}:{}:{:?}", side(0), side(1), g.sides[0].hand.len(), g.sides[1].hand.len(), g.sides[0].deck.len() * 100 + g.sides[1].deck.len(), g.turn)
@@ -162,6 +164,16 @@ fn view_key(s: &Session, view_w: f32, table: bool) -> String {
         crate::pad::labels(),
     ) + &s.guide()
         + if table { ":3d" } else { "" }
+        + if room { ":room" } else { "" }
+}
+
+/// What the menu draws behind and under its words: the flat planks and cards, the 3D table's
+/// picture, or nothing, the game lying on a table in the room (VR).
+#[derive(Clone, PartialEq)]
+enum Behind {
+    Flat,
+    Picture(Handle<Image>),
+    Room,
 }
 
 pub fn view_width(window: Option<&Window>) -> f32 {
@@ -184,9 +196,14 @@ pub fn draw(
 ) {
     let view_w = view_width(window.single().ok());
     let table = view.as_ref().map(|v| v.image.clone()).filter(|_| screen.0.as_ref().is_some_and(|s| s.stage == Stage::Play));
+    let behind = match table {
+        _ if super::in_room() => Behind::Room,
+        Some(image) => Behind::Picture(image),
+        None => Behind::Flat,
+    };
     // The view's pixels too: the help box's whole-pixel lines and Sharp drawings are made
     // for them (`crate::lockpick::help`).
-    let key = screen.0.as_ref().map(|s| format!("{}:{:?}", view_key(s, view_w, table.is_some()), crate::interface::view_px()));
+    let key = screen.0.as_ref().map(|s| format!("{}:{:?}", view_key(s, view_w, matches!(behind, Behind::Picture(_)), behind == Behind::Room), crate::interface::view_px()));
     if key == *shown {
         return;
     }
@@ -207,7 +224,7 @@ pub fn draw(
     }
     let kit = kit.get_or_make(|| Kit::load(data.as_deref(), &mut images, bc));
     let mut c = Ctx { kit, data: data.as_deref(), images: &mut images, bc, glyphs: &glyphs };
-    spawn(&mut commands, &mut c, s, view_w, table);
+    spawn(&mut commands, &mut c, s, view_w, behind);
 }
 
 fn texture(s: &Session, f: FormId, face: bool) -> String {
@@ -215,16 +232,17 @@ fn texture(s: &Session, f: FormId, face: bool) -> String {
     (if face { front } else { back }).unwrap_or_default()
 }
 
-fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view_w: f32, table: Option<Handle<Image>>) {
+fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view_w: f32, behind: Behind) {
     let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
     let dim = if s.help.is_some() { 0.47 } else { 1.0 };
-    let flat = table.is_none();
-    commands.spawn((CaravanRoot, full.clone(), GlobalZIndex(106), BackgroundColor(Color::BLACK))).with_children(|r| {
-        match table {
-            Some(image) => {
-                r.spawn((full.clone(), ImageNode { color: Color::srgb(dim, dim, dim), ..ImageNode::new(image) }));
+    let ground = if behind == Behind::Room { Color::NONE } else { Color::BLACK };
+    commands.spawn((CaravanRoot, full.clone(), GlobalZIndex(106), BackgroundColor(ground))).with_children(|r| {
+        match &behind {
+            Behind::Picture(image) => {
+                r.spawn((full.clone(), ImageNode { color: Color::srgb(dim, dim, dim), ..ImageNode::new(image.clone()) }));
             }
-            None => c.image(r, PLANKS, full.clone(), Color::srgb(0.78 * dim, 0.74 * dim, 0.68 * dim)),
+            Behind::Flat => c.image(r, PLANKS, full.clone(), Color::srgb(0.78 * dim, 0.74 * dim, 0.68 * dim)),
+            Behind::Room => {}
         }
         // The table at the UI scale, in the middle of the view (`crate::interface::menu_frame`,
         // #1631); the planks (or the 3D table) fill the view.
@@ -246,10 +264,10 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view_w: f32, table: 
             r.spawn((frame, fit)).with_children(|f| {
                 let _units = crate::vector_menu::on().then(|| crate::interface::units_at(crate::interface::unit_scale() * k));
                 match s.stage {
-                    Stage::Bet => bet(f, c, s, dim),
-                    Stage::Deck => deck(f, c, s, dim),
-                    Stage::Play => play(f, c, s, dim, flat),
-                    Stage::Results => results(f, c, s, dim),
+                    Stage::Bet => bet(f, c, s, dim, &behind),
+                    Stage::Deck => deck(f, c, s, dim, &behind),
+                    Stage::Play => play(f, c, s, dim, &behind),
+                    Stage::Results => results(f, c, s, dim, &behind),
                 }
             });
         if let Some(h) = &s.help {
@@ -271,7 +289,9 @@ fn help_clear(c: &mut Ctx, s: &Session, view_w: f32) -> crate::lockpick::help::C
     let k = (view_w / FRAME_W).min(1.0);
     let x = |fx: f32| view_w / 2.0 + (fx - FRAME_W / 2.0) * k;
     let y = |fy: f32| 480.0 + (fy - 480.0) * k;
-    let labels = s.buttons().iter().map(|(label, ..)| BUTTONS_RIGHT - HINT_GAP - 34.0 - c.text_width(FontKind::Menu, label)).fold(BUTTONS_RIGHT, f32::min);
+    let all = s.buttons();
+    let right = buttons_right(keys_width(c, all.iter().map(|b| b.1.as_str())));
+    let labels = all.iter().map(|(label, ..)| right - HINT_GAP - 34.0 - c.text_width(FontKind::Menu, label)).fold(right, f32::min);
     let clear = crate::lockpick::help::Clear { bottom: y(BET_BRACKET.1 - HELP_GAP), right: x(labels - HELP_GAP) };
     let (bottom, right) = crate::lockpick::help::frame_lines(crate::lockpick::help::box_rect(view_w, clear));
     info!(
@@ -288,6 +308,18 @@ fn lit(on: bool) -> Color {
 
 /// A button: its label right-aligned at `right`, its key after it; clickable when lit.
 #[allow(clippy::too_many_arguments)]
+/// Where a column of buttons ends, for the widest of its keys' names (`widest`): at the game's
+/// place, or as much further left as the name needs to be read whole. A headset's controls have
+/// long ones ("Right Trigger)"), which the frame's edge cut off [observed: rig 2026-12-23].
+fn buttons_right(widest: f32) -> f32 {
+    BUTTONS_RIGHT.min(FRAME_W - EDGE - widest + 34.0)
+}
+
+fn keys_width<'a>(c: &mut Ctx, keys: impl Iterator<Item = &'a str>) -> f32 {
+    keys.map(|k| c.text_width(FontKind::Menu, k)).fold(0.0, f32::max)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn button(p: &mut ChildSpawnerCommands, c: &mut Ctx, label: &str, key: &str, right: f32, top: f32, cmd: CaravanInput, on: bool) {
     let w = c.text_in(p, FontKind::Menu, label, right - HINT_GAP - 34.0, top, true, lit(on));
     c.text_in(p, FontKind::Menu, key, right - 34.0, top, false, lit(on));
@@ -302,8 +334,9 @@ fn buttons_backdrop(p: &mut ChildSpawnerCommands, c: &mut Ctx, rows: &[(&str, &s
     let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return };
     let lw = rows.iter().map(|r| c.text_width(FontKind::Menu, r.0)).fold(0.0, f32::max);
     let kw = rows.iter().map(|r| c.text_width(FontKind::Menu, r.1)).fold(0.0, f32::max);
-    let left = BUTTONS_RIGHT - HINT_GAP - 34.0 - lw;
-    crate::casino_hud::glass(p, left, first.2, BUTTONS_RIGHT - 34.0 + kw - left, last.2 - first.2 + 34.0);
+    let right = buttons_right(kw);
+    let left = right - HINT_GAP - 34.0 - lw;
+    crate::casino_hud::glass(p, left, first.2, right - 34.0 + kw - left, last.2 - first.2 + 34.0);
 }
 
 fn status(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, top: f32) {
@@ -327,8 +360,10 @@ fn bracket(p: &mut ChildSpawnerCommands, c: &mut Ctx, left: f32, top: f32, w: f3
     c.image(p, "interface\\shared\\line\\fade_to_right.dds", at(left + w - 32.0, top + h - THICK, 30.0, THICK), b);
 }
 
-fn bet(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, dim: f32) {
-    sign(p, c, dim);
+fn bet(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, dim: f32, behind: &Behind) {
+    if *behind != Behind::Room {
+        sign(p, c, dim);
+    }
     let b = amber(255.0);
     let (x, y, w, h) = BET_BRACKET;
     // Sharp: lockpicking's bracket in vector over the boxes' backing, which takes the glass's
@@ -352,8 +387,9 @@ fn bet(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, dim: f32) {
     let all = s.buttons();
     let rows: Vec<(&str, &str, f32)> = all.iter().zip(BET_BUTTONS).map(|((l, k, _, _), t)| (*l, k.as_str(), t)).collect();
     buttons_backdrop(p, c, &rows);
+    let right = buttons_right(keys_width(c, rows.iter().map(|r| r.1)));
     for ((label, key, cmd, on), top) in all.into_iter().zip(BET_BUTTONS) {
-        button(p, c, label, &key, BUTTONS_RIGHT, top, cmd, on);
+        button(p, c, label, &key, right, top, cmd, on);
     }
     status(p, c, s, 10.0);
 }
@@ -363,25 +399,32 @@ fn card(p: &mut ChildSpawnerCommands, c: &mut Ctx, path: &str, x: f32, y: f32, s
     c.image(p, path, at(x, y, size.x, size.y), Color::srgb(light, light, light));
 }
 
-fn deck(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, dim: f32) {
+/// The builder's cards of a row (into `owned`), as far as `shown` either side of the middle
+/// one: outside in, the middle one last, on top.
+pub fn builder_row(s: &Session, shown: usize) -> Vec<usize> {
+    let n = s.owned.len();
+    let mut order: Vec<usize> = Vec::new();
+    for d in (1..=shown).rev() {
+        if s.cursor >= d {
+            order.push(s.cursor - d);
+        }
+        if s.cursor + d < n {
+            order.push(s.cursor + d);
+        }
+    }
+    if s.cursor < n {
+        order.push(s.cursor);
+    }
+    order
+}
+
+fn deck(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, dim: f32, behind: &Behind) {
     let b = amber(255.0);
     let mid = FRAME_W / 2.0;
-    for (row, (top, middle_top)) in [(ROW_TOPS.0, MIDDLE_TOPS.0), (ROW_TOPS.1, MIDDLE_TOPS.1)].into_iter().enumerate() {
-        // The cards outside in first, the middle one last, on top.
-        let n = s.owned.len();
-        let mut order: Vec<usize> = Vec::new();
-        for d in (1..=ROW_SHOWN).rev() {
-            if s.cursor >= d {
-                order.push(s.cursor - d);
-            }
-            if s.cursor + d < n {
-                order.push(s.cursor + d);
-            }
-        }
-        if s.cursor < n {
-            order.push(s.cursor);
-        }
-        for i in order {
+    // (In the room the rows lie on the table.)
+    let shown = if *behind == Behind::Room { 0 } else { ROW_SHOWN };
+    for (row, (top, middle_top)) in [(ROW_TOPS.0, MIDDLE_TOPS.0), (ROW_TOPS.1, MIDDLE_TOPS.1)].into_iter().enumerate().filter(|_| shown > 0) {
+        for i in builder_row(s, shown) {
             let f = s.owned[i];
             // The top row shows the deck's cards face up, the bottom row the others.
             let face = (row == 0) == s.in_deck(f);
@@ -421,7 +464,9 @@ fn deck(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, dim: f32) {
     let here = s.owned.get(s.cursor).copied();
     button(p, c, tr("Add"), &s.hint(&[KeyCode::KeyW]), 600.0, 862.0, CaravanInput::Add, here.is_some_and(|f| !s.in_deck(f)));
     button(p, c, tr("Remove"), &s.hint(&[KeyCode::KeyA]), 1330.0, 862.0, CaravanInput::Remove, here.is_some_and(|f| s.in_deck(f)));
-    button(p, c, tr("Play Caravan"), &s.hint(&[KeyCode::KeyF]), BUTTONS_RIGHT, 862.0, CaravanInput::PlayDeck, s.deck.len() >= fnv_game::caravan::MIN_DECK);
+    let play = s.hint(&[KeyCode::KeyF]);
+    let right = buttons_right(c.text_width(FontKind::Menu, &play));
+    button(p, c, tr("Play Caravan"), &play, right, 862.0, CaravanInput::PlayDeck, s.deck.len() >= fnv_game::caravan::MIN_DECK);
     if let Some(desc) = active_face_description(s) {
         c.text_in(p, FontKind::Menu, desc, 40.0, 915.0, false, b);
     }
@@ -493,7 +538,7 @@ pub fn text_zones(pad: f32) -> Vec<(Vec2, Vec2)> {
 }
 
 /// Where a caravan's card `i` lies (its top left).
-fn place(side: usize, track: usize, i: usize) -> Vec2 {
+pub fn place(side: usize, track: usize, i: usize) -> Vec2 {
     if side == OPPONENT {
         Vec2::new(OPPONENT_X[track] - CARD.x / 2.0, OPPONENT_TOP + OPPONENT_STEP * i as f32)
     } else {
@@ -560,28 +605,39 @@ fn sharp_mark(size: Vec2) -> crate::vector_menu::Drawing {
     crate::vector_menu::Drawing::new(w, h).frame(0.0, 0.0, w, h)
 }
 
-fn marks(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, g: &Game) {
+/// Where the chosen card can go, or the caravans that can be thrown away, as
+/// [`CaravanInput::Place`] counts them: each one's top left and size in the frame, and how
+/// many cards lie under it there.
+pub fn places(s: &Session) -> Vec<(Vec2, Vec2, usize)> {
+    let Some(g) = s.game.as_ref() else { return Vec::new() };
     match &s.pick {
-        Pick::Place { moves, at: shown } => {
-            for (n, m) in moves.iter().enumerate() {
-                let Move::Play { side, track, on, .. } = *m else { continue };
+        Pick::Place { moves, .. } => moves
+            .iter()
+            .map(|m| {
+                // (Only plays are listed.)
+                let Move::Play { side, track, on, .. } = *m else { return (Vec2::ZERO, Vec2::ZERO, 0) };
                 let k = &g.sides[side].caravans[track];
-                let spot = match on {
-                    None => place(side, track, k.cards.len()),
-                    Some(i) => place(side, track, i) + FACE_STEP * (k.cards[i].faces.len() + 1) as f32,
-                };
-                mark(p, c, spot, CARD, n == *shown, CaravanInput::Place(n));
-            }
-        }
-        Pick::Track { tracks, at: shown } => {
-            for (n, &t) in tracks.iter().enumerate() {
-                let len = g.sides[PLAYER].caravans[t].cards.len().max(1);
-                let top = place(PLAYER, t, 0);
-                let h = CARD.y + PLAYER_STEP * (len - 1) as f32;
-                mark(p, c, top, Vec2::new(CARD.x, h), n == *shown, CaravanInput::Place(n));
-            }
-        }
-        Pick::Hand => {}
+                match on {
+                    None => (place(side, track, k.cards.len()), CARD, k.cards.len()),
+                    Some(i) => (place(side, track, i) + FACE_STEP * (k.cards[i].faces.len() + 1) as f32, CARD, k.cards.len()),
+                }
+            })
+            .collect(),
+        Pick::Track { tracks, .. } => tracks
+            .iter()
+            .map(|&t| {
+                let len = g.sides[PLAYER].caravans[t].cards.len();
+                (place(PLAYER, t, 0), Vec2::new(CARD.x, CARD.y + PLAYER_STEP * (len.max(1) - 1) as f32), len)
+            })
+            .collect(),
+        Pick::Hand => Vec::new(),
+    }
+}
+
+fn marks(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session) {
+    let (Pick::Place { at: shown, .. } | Pick::Track { at: shown, .. }) = &s.pick else { return };
+    for (n, (spot, size, _)) in places(s).into_iter().enumerate().filter(|(_, (_, size, _))| size.x > 0.0) {
+        mark(p, c, spot, size, n == *shown, CaravanInput::Place(n));
     }
 }
 
@@ -659,7 +715,7 @@ fn chosen_card(s: &Session) -> Option<usize> {
 
 /// Previewed caravan values and winners for the currently highlighted move when
 /// `BetterCaravanConfig::preview_move_result` is enabled [design].
-pub(crate) fn active_preview(s: &Session) -> Option<MovePreview> {
+pub fn active_preview(s: &Session) -> Option<MovePreview> {
     if !s.better.preview_move_result || !s.players_turn() {
         return None;
     }
@@ -676,7 +732,7 @@ pub(crate) fn active_preview(s: &Session) -> Option<MovePreview> {
 /// `preview` (`bPreviewMoveResult`) and `highlight_winning` (`bHighlightWinningCaravans`).
 /// When both are off/absent, returns the original's text and colour ([`value_colour`]:
 /// white in the sold range, `OVER` red past it, else amber).
-pub(crate) fn value_display(g: &Game, side: usize, track: usize, preview: Option<&MovePreview>, highlight_winning: bool) -> (String, Color) {
+pub fn value_display(g: &Game, side: usize, track: usize, preview: Option<&MovePreview>, highlight_winning: bool) -> (String, Color) {
     let current = g.sides[side].caravans[track].value();
     let b = amber(255.0);
     if let Some(p) = preview {
@@ -734,8 +790,9 @@ pub fn card_texture(s: &Session, f: FormId, face: bool) -> String {
     texture(s, f, face)
 }
 
-fn play(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, dim: f32, flat: bool) {
-    let Some(g) = s.game.as_ref() else { return };
+/// The table as the menu draws it: the carved names, the caravans' values, the hands and the
+/// decks (their cards too without the 3D picture) and the places a card can go.
+fn board(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, g: &Game, dim: f32, flat: bool) {
     let b = amber(255.0);
     let preview = active_preview(s);
     // The carved names and the caravans' values.
@@ -787,8 +844,17 @@ fn play(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, dim: f32, flat: 
     }
     c.text_in(p, FontKind::Menu, &g.sides[PLAYER].deck.len().to_string(), PLAYER_DECK.0 + HAND_CARD.x + 25.0, PLAYER_DECK.1 + HAND_CARD.y - 40.0, true, b);
     if mine {
-        marks(p, c, s, g);
+        marks(p, c, s);
     }
+}
+
+fn play(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, dim: f32, behind: &Behind) {
+    let Some(g) = s.game.as_ref() else { return };
+    let b = amber(255.0);
+    if *behind != Behind::Room {
+        board(p, c, s, g, dim, *behind == Behind::Flat);
+    }
+    let mine = s.players_turn();
     // The top right rows.
     let rows = [(tr("Ante Pot:"), s.bet.pot().to_string()), (tr("Net Total:"), s.record.net().to_string()), (tr("Win/Loss:"), format!("{}/{}", s.record.won, s.record.lost))];
     crate::casino_hud::glass(p, INFO_X.0, INFO_Y[0] + 2.0, INFO_X.1 - INFO_X.0, INFO_Y[2] - INFO_Y[0] + 32.0);
@@ -802,9 +868,10 @@ fn play(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, dim: f32, flat: 
     let all = s.buttons();
     let rows: Vec<(&str, &str, f32)> = all.iter().zip(PLAY_BUTTONS).map(|((l, k, _, _), t)| (*l, k.as_str(), t)).collect();
     buttons_backdrop(p, c, &rows);
-    let labels = rows.iter().map(|r| c.text_width(FontKind::Menu, r.0)).fold(0.0, f32::max);
+    let right = buttons_right(keys_width(c, rows.iter().map(|r| r.1)));
+    let labels = rows.iter().map(|r| c.text_width(FontKind::Menu, r.0)).fold(0.0, f32::max) + BUTTONS_RIGHT - right;
     for ((label, key, cmd, on), top) in all.into_iter().zip(PLAY_BUTTONS) {
-        button(p, c, label, &key, BUTTONS_RIGHT, top, cmd, on);
+        button(p, c, label, &key, right, top, cmd, on);
     }
     if let Some(desc) = active_face_description(s) {
         c.text_in(p, FontKind::Menu, desc, 40.0, 16.0, false, b);
@@ -886,8 +953,10 @@ fn guide_lines(p: &mut ChildSpawnerCommands, c: &mut Ctx, set: &GuideSet) {
     }
 }
 
-fn results(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, dim: f32) {
-    sign(p, c, dim);
+fn results(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, dim: f32, behind: &Behind) {
+    if *behind != Behind::Room {
+        sign(p, c, dim);
+    }
     let b = amber(255.0);
     crate::casino_hud::glass(p, 235.0, 235.0, 570.0, 333.0 + 45.0 * 3.0 - 235.0 + 32.0);
     c.text_in(p, FontKind::Menu, tr("Press Any Button to Continue"), 436.0, 233.0, false, b);
@@ -996,6 +1065,13 @@ mod value_colour_tests {
         assert_eq!(value_colour(26, b), SOLD);
         assert_eq!(value_colour(27, b), OVER);
         assert_eq!(value_colour(0, b), b);
+    }
+
+    #[test]
+    fn a_long_name_of_a_key_moves_its_column_in_from_the_edge() {
+        assert_eq!(buttons_right(39.0), BUTTONS_RIGHT, "[E] stands where the game has it");
+        let long = 190.0;
+        assert_eq!(buttons_right(long) - 34.0 + long, FRAME_W - EDGE, "Right Trigger) is read whole");
     }
 
     /// The tie note ran into the opponent's "thinking" line; the

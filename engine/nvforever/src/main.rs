@@ -173,6 +173,11 @@ mod hdr;
 mod hdr_calibrate;
 mod aerial;
 mod fly;
+#[cfg(windows)]
+mod vr;
+#[cfg(not(windows))]
+#[path = "vr/absent.rs"]
+mod vr;
 mod foot_ik;
 mod npc_diagonal;
 mod upright;
@@ -1134,6 +1139,13 @@ struct Args {
     /// pixels (a new run taking over a load keeps the old window's place, handoff.rs).
     #[arg(long, value_parser = |s: &str| handoff::parse_at(s).ok_or("expected X,Y"))]
     window_at: Option<IVec2>,
+    /// Play in a VR headset through the active OpenXR runtime (SteamVR): both eyes drawn
+    /// into the headset, head tracking, the controllers as a gamepad (vr/mod.rs). Without it
+    /// the game is the flat game on the monitor, with none of VR's systems added. Also taken
+    /// with one dash, `-vr` (`with_vr_spelling`). Without a runtime or headset the game runs
+    /// on the monitor and says why in the log.
+    #[arg(long)]
+    vr: bool,
     /// With --play: host a network Co-op lobby on this UDP port.
     #[arg(long, requires = "play", conflicts_with_all = ["join", "split", "split_p2"], value_parser = clap::value_parser!(u16).range(1..))]
     host: Option<u16>,
@@ -1541,6 +1553,18 @@ const MODE_ARGS: [&str; 26] = [
     "--benchmark-sweep",
 ];
 
+/// `-vr` (one dash, any case), as games take their switches, is `--vr` [design, the fork owner
+/// 2026-12-21: "it takes the -vr arg to boot in VR"]. Clap would read one dash as the short
+/// switches `-v -r`. Arguments after a bare `--` are left as they are.
+fn with_vr_spelling(mut args: Vec<String>) -> Vec<String> {
+    for a in args.iter_mut().skip(1).take_while(|a| a.as_str() != "--") {
+        if a.eq_ignore_ascii_case("-vr") {
+            *a = "--vr".to_string();
+        }
+    }
+    args
+}
+
 /// The command line (program name first) with `--play --menu` added when none of its
 /// arguments chooses a world or a mode (`MODE_ARGS`, as `--flag value` or `--flag=value`).
 fn with_default_mode(mut args: Vec<String>) -> Vec<String> {
@@ -1738,7 +1762,7 @@ fn door_prewarm_enabled(apple_metal: bool, value: Option<&str>) -> bool {
 
 fn run_with_args(line: Vec<String>) -> AppExit {
     let launched = std::time::Instant::now();
-    let mut line = with_default_mode(line);
+    let mut line = with_default_mode(with_vr_spelling(line));
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) {
         // The function catalogue is built into the program (fnv_script::table::FUNCTIONS_JSON):
         // a `schemas/script/functions.json` beside it is not taken, as it may be another
@@ -2609,6 +2633,21 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     }
     // Asks for VK_AMD_anti_lag or VK_NV_low_latency2 when Bevy creates the device: before
     // DefaultPlugins (anti_lag.rs, nv_low_latency.rs).
+    // VR (--vr): the OpenXR instance and the Vulkan extensions it needs, before the renderer.
+    #[cfg(windows)]
+    let vr_on = args.vr && vr::init_before_renderer(&mut app);
+    #[cfg(not(windows))]
+    let vr_on = false;
+    #[cfg(not(windows))]
+    if args.vr {
+        error!("VR: not started: it is built for Windows only so far");
+    }
+    // VR: the window is the left eye's preview, fixed at 720p (vr/preview.rs, window_mode.rs
+    // `FixedWindow`); the Display settings stay as chosen for the flat game.
+    let (w, h) = if vr_on { window_mode::FIXED_SIZE } else { (w, h) };
+    if vr_on {
+        app.insert_resource(window_mode::FixedWindow);
+    }
     app.add_plugins(anti_lag::AntiLagInitPlugin);
     // The upscaler this run starts with, before the renderer exists: Streamline must be loaded
     // and initialised before the Vulkan instance is made (dlss/, #2198), so the settings' INI is
@@ -2837,6 +2876,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
                 title: "NVForever".into(),
                 mode: if cfg!(uikit) {
                     bevy::window::WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Primary)
+                } else if vr_on {
+                    bevy::window::WindowMode::Windowed
                 } else {
                     args.window.mode()
                 },
@@ -2857,9 +2898,12 @@ fn run_with_args(line: Vec<String>) -> AppExit {
                 skip_taskbar: args.split_p2.is_some(),
                 // Taking over a load: shown once its loading screen is up (handoff.rs).
                 visible: args.handoff.is_none(),
-                resizable: !benchmarking,
+                resizable: !benchmarking && !vr_on,
+                // VR: no maximise button either (the window's size is fixed, above).
+                enabled_buttons: bevy::window::EnabledButtons { maximize: !vr_on, ..default() },
                 // Measuring frame times: not held to the display's refresh.
-                present_mode: if args.log_frame_times.is_some() || benchmarking { bevy::window::PresentMode::AutoNoVsync } else { default() },
+                // VR: the headset paces the frame (xrWaitFrame), never the monitor.
+                present_mode: if args.log_frame_times.is_some() || benchmarking || vr_on { bevy::window::PresentMode::AutoNoVsync } else { default() },
                 // `NVF_SWAPCHAIN_LATENCY=<n>`: frames the swapchain may queue (images: n + 1;
                 // Bevy's 2 otherwise), for measuring frame generation's pacing.
                 desired_maximum_frame_latency: std::env::var("NVF_SWAPCHAIN_LATENCY").ok().and_then(|v| v.trim().parse::<u32>().ok()).and_then(std::num::NonZeroU32::new),
@@ -2882,6 +2926,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // The log plugin takes over from here (crash::early_log).
     drop(early_log);
     app.add_plugins(default_plugins)
+    .add_plugins(VrPluginIf(
+        #[cfg(windows)]
+        vr_on,
+    ))
     .insert_resource(pre_window)
     .add_plugins((window_icon::WindowIconPlugin, window_mode::WindowModePlugin, keep_awake::KeepAwakePlugin, hdr::HdrPlugin, photo_lights::PhotoLightsPlugin))
     .add_plugins(nvf_play::audio_out::AudioOutPlugin)
@@ -3231,6 +3279,14 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.insert_resource(nvf_play::BenchmarkRun);
         } else {
             install_code_mods(&mut app, &args, &dev_cfg, fnv_install::EngineHome::user);
+        }
+        // VR's hands hold living actors' limbs on the powered rigs the code mods' physical
+        // rig uses (vr/limb_hold.rs): with no code mod installed, the rig system alone.
+        #[cfg(windows)]
+        if app.world().contains_resource::<vr::xr::XrBoot>() && !app.is_plugin_added::<codemod_rig::CodemodRigPlugin>() {
+            app.init_resource::<nvf_play::codemod_p4a::Phase4aBridge>()
+                .init_resource::<nvf_play::codemod_p4a::MotionFrame>()
+                .add_plugins(codemod_rig::CodemodRigPlugin);
         }
         app.add_plugins(nvf_play::PlayPlugin(data))
             .init_resource::<world::ZeroEspClimateBackup>()
@@ -4198,6 +4254,18 @@ fn graphics_preset(args: &Args) -> graphics::Preset {
     args.graphics.unwrap_or(if test_run { graphics::Preset::Vanilla } else { graphics::PLAY_DEFAULT })
 }
 
+/// VR mode's plugin when `--vr` started a runtime (vr/mod.rs).
+struct VrPluginIf(#[cfg(windows)] bool);
+
+impl Plugin for VrPluginIf {
+    fn build(&self, _app: &mut App) {
+        #[cfg(windows)]
+        if self.0 {
+            _app.add_plugins(vr::VrPlugin);
+        }
+    }
+}
+
 #[derive(Resource)]
 struct StartPose {
     position: Vec3,
@@ -4696,7 +4764,7 @@ mod codemod_args_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{quality_governor, restart_args, start_days, vertical_fov, with_default_mode, with_schemas_beside, Args};
+    use super::{quality_governor, restart_args, start_days, vertical_fov, with_default_mode, with_schemas_beside, with_vr_spelling, Args};
     use clap::Parser;
 
     #[test]
@@ -4712,6 +4780,23 @@ mod tests {
     fn parse(a: &[&str]) -> Args {
         let line: Vec<String> = std::iter::once("nvforever").chain(a.iter().copied()).map(String::from).collect();
         Args::try_parse_from(with_default_mode(line)).unwrap()
+    }
+
+    /// The flat game unless VR is asked for, by `--vr` or `-vr` (the fork owner 2026-12-21).
+    #[test]
+    fn vr_is_asked_for_by_vr_with_one_or_two_dashes_and_the_flat_game_is_the_default() {
+        let vr = |a: &[&str]| {
+            let line: Vec<String> = std::iter::once("nvforever").chain(a.iter().copied()).map(String::from).collect();
+            Args::try_parse_from(with_default_mode(with_vr_spelling(line))).unwrap().vr
+        };
+        assert!(!vr(&[]), "no switch: the flat game");
+        assert!(!vr(&["--play", "--menu"]));
+        assert!(vr(&["--vr"]));
+        assert!(vr(&["-vr"]), "one dash");
+        assert!(vr(&["-VR"]), "any case");
+        assert!(vr(&["--play", "--menu", "-vr"]));
+        let line = ["nvforever", "--", "-vr"].map(String::from).to_vec();
+        assert_eq!(with_vr_spelling(line.clone()), line, "after a bare --, left as it is");
     }
 
     /// #5092: the text overlay starts with the build's tag while the version row is on.

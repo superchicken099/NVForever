@@ -9,7 +9,7 @@
 
 use bevy::prelude::*;
 
-use crate::{space, PlayerCamera};
+use crate::space;
 
 /// Half the box's side, game units [design: "tiny"].
 pub const HALF: f32 = 8.0;
@@ -113,15 +113,14 @@ fn labels(markers: Res<LocationMarkers>, mut commands: Commands, old: Query<Enti
 fn draw(
     markers: Res<LocationMarkers>,
     loc: Option<Res<crate::Location>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<PlayerCamera>>,
+    sight: crate::panel_sight::Sight,
     mut texts: Query<(&MarkerLabel, &mut Node, &mut Visibility)>,
     mut gizmos: Gizmos<MarkerGizmos>,
 ) {
-    let camera = cameras.single().ok();
     for (l, mut node, mut vis) in &mut texts {
         let Some(m) = markers.0.get(l.0) else { continue };
         let above = [m.pos[0], m.pos[1], m.pos[2] + HALF * 2.5];
-        let at = camera.filter(|_| m.here(loc.as_deref())).and_then(|(cam, t)| cam.world_to_viewport(t, space::to_bevy(above)).ok());
+        let at = m.here(loc.as_deref()).then(|| sight.at(space::to_bevy(above))).flatten();
         let want = if at.is_some() { Visibility::Inherited } else { Visibility::Hidden };
         if *vis != want {
             *vis = want;

@@ -73,7 +73,8 @@ pub struct RouletteViewPlugin;
 impl Plugin for RouletteViewPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TableCamera>()
-            .add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync))
+            .init_resource::<CasinoTable>()
+            .add_systems(Update, show.in_set(TablesDrawn).after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync))
             .add_systems(PostUpdate, world_camera.before(bevy::transform::TransformSystems::Propagate));
     }
 }
@@ -84,13 +85,24 @@ impl Plugin for RouletteViewPlugin {
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq)]
 pub struct TableCamera(pub Option<(Transform, f32)>);
 
+/// The open casino table's menu model in the world (its model space to the world's, game
+/// space); none while it is drawn alone. For the headset's hands and lasers
+/// (vr/table_signals.rs).
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq)]
+pub struct CasinoTable(pub Option<Affine3A>);
+
+/// The casino tables' views, for what looks at [`TableCamera`] and [`CasinoTable`] after them.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TablesDrawn;
+
 /// The game's camera at the table's while [`TableCamera`] says so (after the player's
 /// camera has been placed this frame, as the darts' throw line is); its field of view
 /// put back after.
 fn world_camera(want: Res<TableCamera>, mut cams: Query<(&mut Transform, &mut Projection), With<nvf_play::PlayerCamera>>, mut saved: Local<Option<f32>>) {
     let Ok((mut t, mut proj)) = cams.single_mut() else { return };
     let Projection::Perspective(p) = &mut *proj else { return };
-    match want.0 {
+    // In VR the head has the view (vr/minigame_seat.rs).
+    match want.0.filter(|_| !nvf_play::headset_texts::is_run()) {
         Some((at, fov_deg)) if at.translation.is_finite() && at.rotation.is_finite() => {
             *t = at;
             if saved.is_none() {
@@ -211,6 +223,8 @@ struct Drawn {
     /// The world's own drawing of that table, hidden while the menu's stands in for it:
     /// each entity and its visibility before.
     hidden: Vec<(Entity, Visibility)>,
+    /// The world's table stays under the menu's (vr/minigame_seat.rs `table_fit`).
+    keeps_world: bool,
 }
 
 impl Drawn {
@@ -281,6 +295,11 @@ pub const FURNITURE_MAX: f32 = 120.0;
 /// What would stand in the menu camera's way at a world table (`nvf_play::roulette::
 /// table_staff`): its actors, and the small models about it.
 pub fn in_the_way(sim: &nvf_play::sim::SimState, play: &nvf_play::PlayWorld, models: &mut ModelCtx, table: fnv_sim::FormId) -> Vec<fnv_sim::FormId> {
+    // The headset's player sits at the table: only who is in the seat's way is not drawn
+    // (vr/minigame_seat.rs).
+    if nvf_play::headset_texts::is_run() {
+        return Vec::new();
+    }
     nvf_play::roulette::table_staff(sim, table)
         .into_iter()
         .filter(|r| {
@@ -328,6 +347,9 @@ pub fn unhide(hidden: &mut Vec<(Entity, Visibility)>, visibility: &mut Query<&mu
     }
 }
 
+/// The felt reaches this far past the outermost bet points, for the lasers (its units).
+const FELT_MARGIN: f32 = 5.0;
+
 /// Spawn a model's shapes (no sequences) under `parent` at `at` (game space); each entity
 /// with its shape's name and the names of the nodes above it.
 fn spawn_shapes(commands: &mut Commands, m: &PreparedModel, parent: Entity, layer: &RenderLayers) -> Vec<(Entity, Vec<String>)> {
@@ -355,9 +377,14 @@ fn show(
     mut visibility: Query<&mut Visibility>,
     mut drawn: Local<Drawn>,
     (sim, play, world_root, refs, mut table_camera): (Option<Res<nvf_play::sim::SimState>>, Option<Res<nvf_play::PlayWorld>>, Query<Entity, With<crate::world::WorldRoot>>, Query<(Entity, &nvf_play::RefVisual)>, ResMut<TableCamera>),
+    (mut casino, mut room): (ResMut<CasinoTable>, Option<ResMut<crate::vr::room_menu::RoomMenu>>),
 ) {
     let Some(s) = screen.0.as_ref() else {
         if !drawn.entities.is_empty() || view.is_some() {
+            casino.set_if_neq(CasinoTable(None));
+            if let Some(room) = room.as_deref_mut() {
+                room.remove(|t| t == crate::vr::room_menu::Thing::Felt);
+            }
             for e in drawn.entities.drain(..) {
                 commands.entity(e).despawn();
             }
@@ -396,17 +423,19 @@ fn show(
         // world's hidden meanwhile), under the world root, drawn and lit with the world and
         // seen by the game's own camera; else alone, far off, by a camera of its own.
         let root = world_root.single().ok();
-        drawn.world = s.table_ref.zip(sim.as_deref()).zip(play.as_deref()).filter(|_| root.is_some()).and_then(|((t, sim), play)| {
+        let stands = s.table_ref.zip(sim.as_deref()).zip(play.as_deref()).filter(|_| root.is_some()).and_then(|((t, sim), play)| {
             let place = ref_place(sim, t)?;
             let base = sim.world.peek(t).map(|r| r.base).or_else(|| sim.base_of(t.0))?;
             let world_path = nvf_play::dropped::model_path(&play.0, base, 0)?;
             let world_model = models.model(&format!("meshes\\{}", world_path.trim_start_matches("meshes\\").trim_start_matches("Meshes\\")))?;
             let eye = crate::lockpick_view::model_space(&rig, None, 0.0).get(camera_node).map(|a| Vec3::from(a.translation))?;
             let player = sim.world.peek(fnv_sim::FormId::PLAYER_REF).map(|p| Vec3::from(p.pos))?;
-            let f = fit(table.bounds?, world_model.bounds?, eye, place.inverse().transform_point3(player));
+            let known = crate::vr::minigame_seat::table_fit(crate::vr::minigame_seat::Game::Roulette, &world_path);
+            let f = known.or_else(|| Some(fit(table.bounds?, world_model.bounds?, eye, place.inverse().transform_point3(player))))?;
             info!("roulette view: the menu's table fitted onto {world_path} ({t}): scale {:.3}, turned {:.0}°", f.matrix3.x_axis.length(), f.matrix3.x_axis.y.atan2(f.matrix3.x_axis.x).to_degrees());
-            Some(place * f)
+            Some((place * f, known.is_some()))
         });
+        (drawn.world, drawn.keeps_world) = (stands.map(|s| s.0), stands.is_some_and(|s| s.1));
         let layer = drawn.layer();
         let (holder, to_bevy) = match (drawn.world, root) {
             (Some(at), Some(root)) => {
@@ -470,7 +499,9 @@ fn show(
         } else if let (Some(t), Some(a)) = (s.table_ref, drawn.world) {
             let staff = sim.as_deref().zip(play.as_deref()).map(|(sim, play)| in_the_way(sim, play, &mut models, t)).unwrap_or_default();
             info!("roulette view: {} things at the table hidden: {staff:?}", staff.len());
-            for r in sim.as_deref().map_or_else(|| vec![t], |sim| nvf_play::roulette::table_twins(sim, play.as_deref(), t, "roulette")).into_iter().chain(staff) {
+            let twins = sim.as_deref().map_or_else(|| vec![t], |sim| nvf_play::roulette::table_twins(sim, play.as_deref(), t, "roulette"));
+            let keeps = drawn.keeps_world;
+            for r in twins.into_iter().filter(|_| !keeps).chain(staff) {
                 let more = hide_ref(r.0, &refs, &mut visibility);
                 drawn.hidden.extend(more);
             }
@@ -498,6 +529,14 @@ fn show(
             chip.bounds,
             t.ball_end.iter().map(|a| a.map_or("none".to_string(), |a| format!("{a:.1}° (pocket {})", rules::pocket_name(pocket_at(a))))).collect::<Vec<_>>().join(", ")
         );
+        // The felt, for the headset's lasers.
+        casino.set_if_neq(CasinoTable(drawn.world));
+        if let (Some(room), Some(a)) = (room.as_deref_mut(), drawn.world) {
+            use crate::vr::room_menu::{RoomThing, Stands, Thing};
+            let (middle, size) = felt(&points);
+            let at = Affine3A::from_rotation_x(-std::f32::consts::FRAC_PI_2) * a * Affine3A::from_translation(middle);
+            room.things.push(RoomThing::new(Thing::Felt, Arc::new(crate::pipboy_arm::Posed::rectangle(size)), Stands::World(at), Quat::IDENTITY));
+        }
         drawn.entities = vec![holder];
         drawn.entities.extend(lamp.into_iter().flatten());
         drawn.table = Some(t);
@@ -579,7 +618,20 @@ fn show(
             }
         }
     }
-    // The pointer over the felt.
+    // The pointer over the felt: a laser on it ...
+    if let Some(room) = room.as_deref().filter(|_| drawn.world.is_some()) {
+        let at = room.at.filter(|(t, _)| *t == crate::vr::room_menu::Thing::Felt && betting && s.help.is_none());
+        let found = at.and_then(|(_, uv)| {
+            let (middle, size) = felt(&drawn.points);
+            nearest(middle.truncate() + Vec2::new(uv.x - 0.5, 0.5 - uv.y) * size, &drawn.points)
+        });
+        if found != pointer.point {
+            pointer.point = found;
+            pointer.moves += 1;
+        }
+        return;
+    }
+    // ... or the window's.
     let Ok(w) = window.single() else { return };
     let cursor = w.cursor_position();
     if cursor == drawn.cursor || !betting || s.help.is_some() {
@@ -615,10 +667,23 @@ fn pick((eye, aim): (Vec3, Vec3), c: Vec2, size: Vec2, felt_z: f32, points: &Has
     if k <= 0.0 {
         return None;
     }
-    let hit = eye + dir * k;
+    nearest((eye + dir * k).truncate(), points)
+}
+
+/// The felt about the bet points: its middle (a hair over it) and its size.
+fn felt(points: &HashMap<String, Vec3>) -> (Vec3, Vec2) {
+    let (lo, hi) = points.values().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+    if points.is_empty() {
+        return (Vec3::ZERO, Vec2::ZERO);
+    }
+    (((lo + hi) * 0.5).with_z(hi.z + 0.1), (hi - lo).truncate() + Vec2::splat(2.0 * FELT_MARGIN))
+}
+
+/// The bet point within reach of a place on the felt, the nearest.
+fn nearest(hit: Vec2, points: &HashMap<String, Vec3>) -> Option<String> {
     points
         .iter()
-        .map(|(n, p)| (n, Vec2::new(p.x - hit.x, p.y - hit.y).length()))
+        .map(|(n, p)| (n, p.truncate().distance(hit)))
         .filter(|(n, d)| *d <= if n.starts_with('S') { REACH_OUTSIDE } else { REACH_GRID })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(n, _)| n.clone())

@@ -467,7 +467,7 @@ pub fn run(
         }
         Err(_) => {
             let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
-            commands.spawn((Black, full, BackgroundColor(color), z));
+            commands.spawn((Black, crate::fade::ViewFade, full, BackgroundColor(color), z));
         }
     }
 }

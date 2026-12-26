@@ -334,6 +334,10 @@ The rules:
   nothing over 0.2 s and the bind pose showed through. NPCs are not rebuilt when their
   outfit changes: the parts are swapped on their posed skeleton (`outfits.rs`).
 
+In a headset the creator, the barber and the surgeon stand in the room as the Reflectron: the
+face is on its left glass, seen by the camera above with a picture of its own, the lists on its
+right glass (`engine/nvforever/src/vr/reflectron_room.rs`, docs/design/vr.md).
+
 ## 6. Keys, pointer, controller, flow [design]
 
 - **Keyboard**: Q / E, Tab (Shift+Tab), Page Up / Down: tabs. Up / Down, W / S: rows,

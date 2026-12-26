@@ -107,9 +107,21 @@ pub struct SlotsViewPlugin;
 
 impl Plugin for SlotsViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (drums, camera).chain().after(crate::advance_animations).after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync))
+        app.init_resource::<SlotLever>().add_systems(Update, (drums, camera).chain().after(crate::advance_animations).after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync))
             .add_systems(Last, report);
     }
+}
+
+/// The lever (the arm) of the player's machine, for VR's hand on it (vr/slot_lever.rs, as
+/// FNVVR Reborn's `VrSlotLever`): its node and its place at rest; while `vr_angle` is set the
+/// hand's angle turns it (about its X, towards the machine's front) instead of the pull's
+/// animation.
+#[derive(Resource, Default)]
+pub struct SlotLever {
+    pub arm: Option<(Entity, Transform)>,
+    pub vr_angle: Option<f32>,
+    /// The angle the game's own pull has it at now.
+    pub game_angle: f32,
 }
 
 /// A machine's drums as drawn.
@@ -513,6 +525,7 @@ fn drums(
     sim: Option<Res<nvf_play::sim::SimState>>,
     play: Option<Res<nvf_play::PlayWorld>>,
     mut reels3d: ResMut<SlotsReels3d>,
+    mut lever: ResMut<SlotLever>,
 ) {
     let now = time.elapsed_secs();
     // Take away the drums of machines no longer in use.
@@ -593,7 +606,9 @@ fn drums(
         }
         if let (Some((e, stored)), Some(t0)) = (d.arm, d.pulled_at) {
             let t = now - t0;
-            if let Ok(mut tr) = transforms.get_mut(e) {
+            // VR's hand on the player's machine's has it instead.
+            let by_hand = lever.vr_angle.is_some() && lever.arm.is_some_and(|(a, _)| a == e);
+            if let Some(mut tr) = transforms.get_mut(e).ok().filter(|_| !by_hand) {
                 *tr = Transform { rotation: stored.rotation * Quat::from_rotation_x(arm_angle(t)), ..stored };
             }
             if t > PULL[PULL.len() - 1].0 + PULL_BACK {
@@ -603,6 +618,16 @@ fn drums(
     }
     let mine = screen.0.as_ref().and_then(|s| s.machine).is_some_and(|m| views.drawn.contains_key(&m));
     reels3d.set_if_neq(SlotsReels3d(mine));
+    // VR's hand on the lever of the player's machine.
+    let drawn = screen.0.as_ref().and_then(|s| s.machine).and_then(|m| views.drawn.get(&m));
+    lever.arm = drawn.and_then(|d| d.arm);
+    lever.game_angle = drawn.and_then(|d| d.pulled_at).map_or(0.0, |t0| arm_angle(now - t0));
+    if let (true, Some((e, stored))) = (nvf_play::headset_texts::is_run(), lever.arm) {
+        // At its rest too, where the hand's angle ends between two frames.
+        if let Ok(mut tr) = transforms.get_mut(e) {
+            tr.set_if_neq(Transform { rotation: stored.rotation * Quat::from_rotation_x(lever.vr_angle.unwrap_or(lever.game_angle)), ..stored });
+        }
+    }
 }
 
 /// The camera's shots.
@@ -661,6 +686,10 @@ fn camera(
             SpinPhase::Result { celebrate, .. } if celebrate > 0.0 => cam.won = Some((now, celebrate)),
             _ => {}
         }
+    }
+    // In VR the head is at the machine itself (vr/minigame_seat.rs), its hands drawn.
+    if nvf_play::headset_texts::is_run() {
+        return;
     }
     let machine = screen.0.as_ref().and_then(|s| s.machine).filter(|_| reels3d.0);
     let place = machine.zip(sim.as_deref()).and_then(|(m, sim)| crate::roulette_view::ref_place(sim, m));

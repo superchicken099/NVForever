@@ -2441,7 +2441,7 @@ fn hold_from_peers(coop: Res<Coop>, state: Option<Res<State<PlayState>>>, doing:
     } else {
         Vec::new()
     };
-    let now = nvf_play::coop_hold::CoopHold::of(&others, local_in_menu(&doing, state.as_deref().map(|s| *s.get())));
+    let now = nvf_play::coop_hold::CoopHold { menu_live: hold.menu_live, ..nvf_play::coop_hold::CoopHold::of(&others, local_in_menu(&doing, state.as_deref().map(|s| *s.get()))) };
     if now != *hold {
         *hold = now;
     }

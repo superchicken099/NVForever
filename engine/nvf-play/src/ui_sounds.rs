@@ -629,11 +629,16 @@ fn consume_sounds(lo: &LoadOrder) -> (u32, HashMap<FormId, FormId>) {
 }
 
 impl UiSounds {
+    /// The sound `item` makes when used (its ALCH consume sound).
+    pub fn consume_sound(&self, item: u32) -> Option<FormId> {
+        self.consume.get(&FormId(item)).copied()
+    }
+
     /// The Editor ID of the sound `item` makes when used (its ALCH consume sound), if it
     /// names one that exists: what tells eating from drinking and injecting (the stand-ins'
     /// use animations, `puppet_use.rs` in the game).
     pub fn consume_sound_edid(&self, sfx: &Sfx, item: u32) -> Option<String> {
-        let sound = self.consume.get(&FormId(item))?;
+        let sound = &self.consume_sound(item)?;
         sfx.forms.sounds.get(sound)?.edid.clone()
     }
 }

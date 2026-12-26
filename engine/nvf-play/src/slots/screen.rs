@@ -183,7 +183,9 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, now: f32, view_w: f3
                 (tr("Bet Max"), h(KeyCode::KeyS), SlotsInput::Max, betting && s.bet < top),
                 (tr("Exit"), h(KeyCode::KeyR), SlotsInput::Exit, (betting || matches!(s.phase, super::Phase::Paid { .. }))),
             ];
-            let column = Node { position_type: PositionType::Absolute, right: u(BUTTONS_RIGHT), top: u(BUTTONS_TOP), width: u(0.0), height: u(6.0 * BUTTON_H), ..default() };
+            let keys = buttons.iter().map(|(_, hint, ..)| c.text_width(FontKind::Menu, hint)).fold(0.0, f32::max);
+            let right = crate::casino_hud::column_right(BUTTONS_RIGHT, HINT_GAP + keys);
+            let column = Node { position_type: PositionType::Absolute, right: u(right), top: u(BUTTONS_TOP), width: u(0.0), height: u(6.0 * BUTTON_H), ..default() };
             m.spawn(column).with_children(|b| {
                 let (lw, hw) = buttons.iter().fold((0.0f32, 0.0f32), |(l, h), (label, hint, _, _)| (l.max(c.text_width(FontKind::Menu, label)), h.max(c.text_width(FontKind::Menu, hint))));
                 if !buttons.is_empty() {

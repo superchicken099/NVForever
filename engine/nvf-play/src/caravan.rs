@@ -95,6 +95,30 @@ pub struct CaravanView {
     pub image: Handle<Image>,
 }
 
+/// VR: the game lies on a table in the room (nvforever `vr/caravan_table.rs`), so the menu
+/// draws only its words and buttons, on nothing: no planks, no cards, no names or values.
+static IN_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn in_room() -> bool {
+    IN_ROOM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_in_room(on: bool) {
+    IN_ROOM.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What does `key`'s part at the table in the room: the lasers' trigger takes and lays cards,
+/// B discards, B held throws a caravan away, Y cancels (FNVVR Reborn's Caravan controls).
+fn room_control(stage: Stage, key: KeyCode) -> Option<&'static str> {
+    match (stage, key) {
+        (Stage::Play, KeyCode::KeyW) => Some("Right Trigger"),
+        (Stage::Play, KeyCode::KeyQ) => Some("B"),
+        (Stage::Play, KeyCode::KeyE) => Some("Hold B"),
+        (Stage::Play, KeyCode::KeyR) => Some("Y"),
+        _ => None,
+    }
+}
+
 /// A game against another player, between this menu and `crate::coop_social`.
 #[derive(Resource, Default, Debug)]
 pub struct PvpWire {
@@ -379,6 +403,9 @@ impl Session {
 
     /// The hint for the keys `keys` on this screen ("W)", with a controller "A)").
     pub fn hint(&self, keys: &[KeyCode]) -> String {
+        if let Some(control) = keys.first().filter(|_| in_room()).and_then(|k| room_control(self.stage, *k)) {
+            return format!("{control})");
+        }
         crate::pad::hint(keys, self.stage_at())
     }
 
@@ -2190,6 +2217,18 @@ pub fn report_progress_fixture(step: usize) -> CaravanScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn at_the_table_in_the_room_the_hints_name_the_hands_controls() {
+        use KeyCode::*;
+        let at = |stage| [KeyW, KeyQ, KeyE, KeyR].map(|k| room_control(stage, k));
+        assert_eq!(at(Stage::Play), [Some("Right Trigger"), Some("B"), Some("Hold B"), Some("Y")]);
+        // The bets and the deck are made on the panel, as in the flat game.
+        for stage in [Stage::Bet, Stage::Deck, Stage::Results] {
+            assert_eq!(at(stage), [None; 4]);
+        }
+        assert_eq!(room_control(Stage::Play, KeyF), None);
+    }
 
     /// A deck of 40 cards of every kind, forms from `base`.
     fn pvp_deck(base: u32) -> Vec<Card> {

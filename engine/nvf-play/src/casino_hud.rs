@@ -429,6 +429,14 @@ fn make_soft(mut images: ResMut<Assets<Image>>) {
     let _ = images.insert(SOFT.id(), soft_image());
 }
 
+/// How far from the frame's right edge a column of buttons ends, its keys' names reaching
+/// `keys` past it: the game's place (`right`), or further in for names too long for that. A
+/// headset's controls have such ("Right Trigger)"), which the edge cut off [observed: rig
+/// 2026-12-23].
+pub fn column_right(right: f32, keys: f32) -> f32 {
+    right.max(keys + 12.0)
+}
+
 /// A soft dark backdrop under text `w` by `h` at (x, y) from the parent's corner: no box
 /// and no lines, it fades out past the text's edges, so a table's words read on a busy
 /// picture [design: backdrops have soft edges].
@@ -518,6 +526,12 @@ impl MenuRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_names_of_keys_move_the_buttons_in_from_the_edge() {
+        assert_eq!(column_right(50.0, 16.0 + 20.0), 50.0, "a letter's: the game's place");
+        assert_eq!(column_right(50.0, 16.0 + 190.0), 218.0, "all of a trigger's name is in the frame");
+    }
 
     #[test]
     fn the_winner_leads_then_the_lowest_left() {

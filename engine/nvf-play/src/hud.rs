@@ -745,7 +745,8 @@ impl Plugin for HudPlugin {
             // compass's, the experience and radiation meters'.
             .add_systems(PostUpdate, (crate::vector_hud::follow_decor, crate::vector_hud::follow_sharp_fills).before(bevy::ui::UiSystems::Layout))
             .add_systems(PostUpdate, crate::vector_hud::follow_sharp_parts.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate))
-            .add_systems(PostUpdate, hide_parts.before(crate::tiles::vanilla::hide_hand_built).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
+            .add_systems(PostUpdate, hide_parts.before(crate::tiles::vanilla::hide_hand_built).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate))
+            .add_systems(PostUpdate, measure_places.after(bevy::ui::UiSystems::Layout).after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
     }
 }
 
@@ -913,6 +914,132 @@ fn place_name(
 /// The action points, condition and ammo piece, bottom right.
 #[derive(Component)]
 struct ApPiece;
+
+/// VR (nvforever `vr/hand_hud.rs`, as FNVVR Reborn splits its HUD): where the HUD's groups
+/// were drawn last frame, in the interface image's pixels (top left origin), for the hand to
+/// show them. Measured only while the resource exists.
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq)]
+pub struct HudPlaces {
+    /// The health bar and compass, bottom left.
+    pub health: Option<Rect>,
+    /// The action points, weapon condition and ammunition, bottom right.
+    pub action: Option<Rect>,
+    /// The prompt under the crosshair: what its texts cover; or Quick Loot's list, which
+    /// stands for it.
+    pub prompt: Option<Rect>,
+    /// The weapon wheel's square while it is open (`weapon_wheel::draw`): VR shows it at the
+    /// right hand (FNVVR Reborn's quick wheel).
+    pub wheel: Option<Rect>,
+    /// The label of the ammunition in the left hand, drawn and set by VR (nvforever
+    /// `vr/ammo_label.rs`).
+    pub label: Option<Rect>,
+    /// The messages, quest notices and objectives in the top left corner.
+    pub corner: Option<Rect>,
+    /// The radiation meter, top right, and the experience meter, bottom right, while shown.
+    pub radiation: Option<Rect>,
+    pub xp: Option<Rect>,
+    /// The sneak word or the breath meter, top middle.
+    pub sneak: Option<Rect>,
+    pub subtitles: Option<Rect>,
+}
+
+/// The hand-built pieces the head panel moves or keeps clear of ([`HudPlaces`]), by their
+/// roots.
+type HeadPieces<'w, 's> = (
+    Query<'w, 's, Entity, Or<(With<crate::tiles::vanilla::MessagesArea>, With<crate::tiles::vanilla::QuestArea>)>>,
+    Query<'w, 's, Entity, With<crate::radiation::MeterRoot>>,
+    Query<'w, 's, Entity, With<crate::tiles::vanilla::MeterRoot>>,
+    Query<'w, 's, Entity, Or<(With<SneakText>, With<crate::tiles::vanilla::BreathRoot>)>>,
+    Query<'w, 's, Entity, With<crate::tiles::vanilla::SubtitlesArea>>,
+);
+
+fn node_rect(node: &bevy::ui::ComputedNode, at: &bevy::ui::UiGlobalTransform) -> Option<Rect> {
+    let size = node.size();
+    (size.x > 0.0 && size.y > 0.0).then(|| Rect::from_center_size(at.translation, size))
+}
+
+fn unite(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Fills [`HudPlaces`] (after the layout).
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn measure_places(
+    places: Option<ResMut<HudPlaces>>,
+    hp: Query<(&bevy::ui::ComputedNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility), With<HpPiece>>,
+    ap: Query<(&bevy::ui::ComputedNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility), With<ApPiece>>,
+    prompt: Query<Entity, Or<(With<crate::tiles::vanilla::PromptTexts>, With<crate::quick_loot::Root>)>>,
+    head: HeadPieces,
+    wheel: Query<(&bevy::ui::ComputedNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility), With<crate::weapon_wheel::draw::WheelRoot>>,
+    children: Query<&Children>,
+    nodes: Query<(&bevy::ui::ComputedNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>,
+    tiles: Query<(Entity, &crate::tiles::vanilla::TileGroup, &InheritedVisibility)>,
+) {
+    use crate::tiles::vanilla::TileGroup;
+    let Some(mut places) = places else { return };
+    // With the HUD drawn from its tiles (a mod's HUD file) the hand-built pieces are hidden:
+    // the tiles' own, each slot's children (a clip's own box, not what it cuts).
+    let mut drawn = [None; TileGroup::COUNT];
+    for (slot, group, v) in &tiles {
+        if !v.get() {
+            continue;
+        }
+        let r = &mut drawn[*group as usize];
+        for child in children.get(slot).into_iter().flatten() {
+            let Ok((n, t, v)) = nodes.get(*child) else { continue };
+            if !v.get() {
+                continue;
+            }
+            match node_rect(n, t) {
+                Some(own) => *r = unite(*r, Some(own)),
+                None => {
+                    for e in children.iter_descendants(*child) {
+                        *r = unite(*r, nodes.get(e).ok().filter(|(_, _, v)| v.get()).and_then(|(n, t, _)| node_rect(n, t)));
+                    }
+                }
+            }
+        }
+    }
+    let health = hp.iter().filter(|(_, _, v)| v.get()).fold(None, |r, (n, t, _)| unite(r, node_rect(n, t)));
+    let action = ap.iter().filter(|(_, _, v)| v.get()).fold(None, |r, (n, t, _)| unite(r, node_rect(n, t)));
+    // What the visible nodes under a piece's root cover.
+    let covered = |root: Entity| {
+        let shown = |e: Entity| nodes.get(e).ok().filter(|(_, _, v)| v.get()).and_then(|(n, t, _)| node_rect(n, t));
+        children.iter_descendants(root).fold(None, |r, e| unite(r, shown(e)))
+    };
+    let text = prompt.iter().fold(None, |r, e| unite(r, covered(e)));
+    let corner = head.0.iter().fold(None, |r, e| unite(r, covered(e)));
+    let radiation = head.1.iter().fold(None, |r, e| unite(r, covered(e)));
+    let xp = head.2.iter().fold(None, |r, e| unite(r, covered(e)));
+    let sneak = head.3.iter().fold(None, |r, e| unite(r, covered(e)));
+    let subtitles = head.4.iter().fold(None, |r, e| unite(r, covered(e)));
+    // The wheel's square in its full-view root: [`crate::weapon_wheel::draw::SIZE`] interface
+    // units (of 960 high), raised above the middle.
+    let wheel = wheel.iter().filter(|(_, _, v)| v.get()).find_map(|(n, t, _)| {
+        let size = n.size();
+        let unit = size.y / 960.0;
+        (unit > 0.0).then(|| Rect::from_center_size(t.translation - Vec2::new(0.0, crate::weapon_wheel::draw::RAISE * unit), Vec2::splat(crate::weapon_wheel::draw::SIZE * unit)))
+    });
+    let or_tile = |own: Option<Rect>, group: TileGroup| own.or(drawn[group as usize]);
+    let next = HudPlaces {
+        health: or_tile(health, TileGroup::Health),
+        action: or_tile(action, TileGroup::Action),
+        prompt: or_tile(text, TileGroup::Prompt),
+        wheel,
+        label: places.label,
+        corner: or_tile(corner, TileGroup::Corner),
+        radiation: or_tile(radiation, TileGroup::Radiation),
+        xp: or_tile(xp, TileGroup::Xp),
+        sneak: or_tile(sneak, TileGroup::Sneak),
+        subtitles: or_tile(subtitles, TileGroup::Subtitles),
+    };
+    if *places != next {
+        *places = next;
+    }
+}
 
 #[derive(Component)]
 struct ApMeter;

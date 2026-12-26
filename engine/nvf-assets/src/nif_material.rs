@@ -309,6 +309,12 @@ fn first_person_depth(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshP
 /// float depth buffer near 1 [engineering choice].
 pub const FIRST_PERSON_DEPTH_SHARE: f32 = 1.0 / 64.0;
 
+/// Draw first-person shapes at their true depth (VR, set before [`NifMaterialPlugin`] is
+/// built): they get the pipelines of any other shape ([`NifSurfaceKey`]), and the passes that
+/// read depth, and what stands over the world ([`NifSurface::over_world`]),
+/// first_person_depth_vr.wesl in place of first_person_depth.wesl.
+pub static TRUE_FIRST_PERSON_DEPTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The depth a first-person fragment at depth `z` writes (first_person_depth.wesl
 /// `squeeze`).
 pub fn first_person_squeeze(z: f32) -> f32 {
@@ -985,6 +991,10 @@ pub struct NifSurface {
     /// drawn with its depth squeezed in front of the world (module notes, "First-person
     /// depth").
     pub first_person: bool,
+    /// A first-person shape that stands over the world in VR too, where the hands are drawn at
+    /// their true depth ([`TRUE_FIRST_PERSON_DEPTH`]): what a menu puts in the room (the lock,
+    /// a terminal). Flat it changes nothing.
+    pub over_world: bool,
     /// An additive shape that adds its colour in linear light, not by [`add_display`]: the
     /// Pip-Boy's glare over the menus (nvforever `pipboy_arm.rs`), which has to stay on the
     /// arms' squeezed depth, so Bevy's own unlit additive material cannot draw it [design].
@@ -1313,6 +1323,7 @@ impl Default for NifSurface {
             shade_light: false,
             depth_write: false,
             first_person: false,
+            over_world: false,
             add_linear: false,
             pipboy_screen: false,
             pipboy_a: Vec4::ZERO,
@@ -1358,6 +1369,8 @@ pub struct NifSurfaceKey {
     pub facegen: bool,
     pub depth_write: bool,
     pub first_person: bool,
+    /// [`NifSurface::over_world`], of a first-person shape.
+    pub over_world: bool,
     pub add_linear: bool,
     pub pipboy_screen: bool,
     /// A landscape material with anti-tiling on and a repeat to place it with.
@@ -1405,7 +1418,12 @@ impl NifSurfaceKey {
             shade_light: surface.shade_light,
             facegen: surface.facegen_offset.is_some(),
             depth_write: surface.depth_write,
-            first_person: surface.first_person,
+            // At their true depth the hands are drawn as any other shape: one that writes the
+            // depth it has by itself anyway was held to it for the whole pixel in one pass and for
+            // each sample in the other, and lost part of its samples to the fog's colour with 4x
+            // anti-aliasing [observed on the rig, NVIDIA].
+            first_person: surface.first_person && (surface.over_world || !TRUE_FIRST_PERSON_DEPTH.load(std::sync::atomic::Ordering::Relaxed)),
+            over_world: surface.first_person && surface.over_world,
             add_linear: surface.add_linear,
             pipboy_screen: surface.pipboy_screen,
             anti_tiling: surface.anti_tiling && crate::terrain_sampling::repeat_valid(surface.terrain_repeat),
@@ -1465,6 +1483,11 @@ impl MaterialExtension for NifSurface {
         }
         if key.bind_group_data.first_person {
             first_person_depth(descriptor, key.mesh_key);
+            if key.bind_group_data.over_world {
+                if let Some(fragment) = descriptor.fragment.as_mut() {
+                    fragment.shader_defs.push("OVER_THE_WORLD".into());
+                }
+            }
         }
         if !key.bind_group_data.hard_edges {
             // A first-person shape writes its own depth in both passes (below), a
@@ -1983,7 +2006,11 @@ impl Plugin for NifMaterialPlugin {
         load_internal_asset!(app, NIF_SURFACE_BINDINGS_SHADER, "nif_surface_bindings.wesl", |s, _| Shader::from_wesl(s, "embedded://nvf_assets/nif_surface_bindings.wesl"));
         load_internal_asset!(app, NIF_PREPASS_SHADER, "nif_prepass.wesl", |s, _| Shader::from_wesl(s, "embedded://nvf_assets/nif_prepass.wesl"));
         load_internal_asset!(app, COVERAGE_SHADER, "coverage.wesl", |s, _| Shader::from_wesl(s, "embedded://nvf_assets/coverage.wesl"));
-        load_internal_asset!(app, FIRST_PERSON_DEPTH_SHADER, "first_person_depth.wesl", |s, _| Shader::from_wesl(s, "embedded://nvf_assets/first_person_depth.wesl"));
+        if TRUE_FIRST_PERSON_DEPTH.load(std::sync::atomic::Ordering::Relaxed) {
+            load_internal_asset!(app, FIRST_PERSON_DEPTH_SHADER, "first_person_depth_vr.wesl", |s, _| Shader::from_wesl(s, "embedded://nvf_assets/first_person_depth.wesl"));
+        } else {
+            load_internal_asset!(app, FIRST_PERSON_DEPTH_SHADER, "first_person_depth.wesl", |s, _| Shader::from_wesl(s, "embedded://nvf_assets/first_person_depth.wesl"));
+        }
         load_internal_asset!(app, TONE_INPUT_SHADER, "tone_input.wesl", |s, _| Shader::from_wesl(s, "embedded://nvf_assets/tone_input.wesl"));
         load_internal_asset!(app, SURFACE_BUFFER_SHADER, "surface_buffer.wesl", |s, _| Shader::from_wesl(s, "embedded://nvf_assets/surface_buffer.wesl"));
         // Landscape anti-tiling (terrain_sampling.rs), imported by nvforever's terrain.wesl
@@ -2483,7 +2510,7 @@ mod tests {
     #[test]
     fn only_opaque_single_sampled_world_skin_takes_the_skin_split() {
         use bevy::render::render_resource::BlendState;
-        let skin = NifSurfaceKey { decal: false, refract: false, hard_edges: false, shade_light: false, facegen: true, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: true, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false };
+        let skin = NifSurfaceKey { decal: false, refract: false, hard_edges: false, shade_light: false, facegen: true, depth_write: false, first_person: false, over_world: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: true, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false };
         let view = MeshPipelineKey::DEPTH_PREPASS | MeshPipelineKey::NVF_SKIN_ALBEDO | MeshPipelineKey::VIEW_PROJECTION_PERSPECTIVE;
         let main = main_pipeline(1, None);
         assert!(skin_split_applies(true, &main, view, &skin, true), "a face in the world view");
@@ -2815,7 +2842,7 @@ mod tests {
         // Only the switches in `NifSurfaceKey` select the pipeline; the falloff and the
         // alpha cut are uniforms.
         let mut surface = NifSurface::default();
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: false, refract: false, hard_edges: false, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: false, refract: false, hard_edges: false, shade_light: false, facegen: false, depth_write: false, first_person: false, over_world: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false });
         assert_eq!(surface.alpha_cut, 0.0);
         assert_eq!(surface.emissive_rule, Vec4::ZERO);
         assert_eq!(NifSurfaceUniform::from(&surface).emissive_rule, Vec4::ZERO);
@@ -2825,19 +2852,19 @@ mod tests {
         assert_eq!(NifSurfaceUniform::from(&surface).emissive_rule, surface.emissive_rule);
         assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey::from(&NifSurface::default()));
         surface.decal = true;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: false, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: false, shade_light: false, facegen: false, depth_write: false, first_person: false, over_world: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false });
         surface.hard_edges = true;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: true, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: true, shade_light: false, facegen: false, depth_write: false, first_person: false, over_world: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false });
         surface.shade_light = true;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, over_world: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false });
         // The refraction strength is a uniform; whether the shape refracts is the pipeline's.
         surface.refraction = 0.1;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, over_world: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false });
         surface.refract = true;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: true, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: true, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, over_world: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false });
         // A FaceGen offset selects the tinting shader and also enables the skin key bit.
         surface.facegen_offset = Some(Handle::default());
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: true, hard_edges: true, shade_light: true, facegen: true, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: true, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: true, hard_edges: true, shade_light: true, facegen: true, depth_write: false, first_person: false, over_world: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: true, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false });
         assert!(NifSurfaceKey::from(&NifSurface { lod_terrain: true, ..default() }).lod_terrain);
         assert!(!NifSurfaceKey::from(&NifSurface::default()).lod_terrain);
         assert!(NifSurfaceKey::from(&NifSurface { skin: true, ..default() }).skin);
@@ -2936,6 +2963,22 @@ mod tests {
         assert!(!NifSurfaceKey::from(&NifSurface::default()).pipboy_screen);
         assert!(include_str!("nif_material.wesl").contains("@if(PIPBOY_SCREEN)"));
         assert_eq!(FIRST_PERSON_DEPTH_SHARE, 0.015625);
+    }
+
+    /// VR's variant has every name the shaders import from first_person_depth.wesl, and calls
+    /// no depth a first-person shape's.
+    #[test]
+    fn the_true_depth_variant_stands_in_for_the_squeeze() {
+        let (flat, vr) = (include_str!("first_person_depth.wesl"), include_str!("first_person_depth_vr.wesl"));
+        for name in ["const FIRST_PERSON_DEPTH_SHARE: f32 =", "fn squeeze(z: f32) -> f32 {", "fn unsqueeze(d: f32) -> f32 {"] {
+            assert!(flat.contains(name) && vr.contains(name), "{name}");
+        }
+        let share: f32 = vr.split("FIRST_PERSON_DEPTH_SHARE: f32 = ").nth(1).and_then(|t| t.split(';').next()).unwrap().parse().unwrap();
+        assert!(1.0 - share > 1.0, "no depth of the range is over 1 - share");
+        // What stands over the world there gets flat's share; the switch is a first-person shape's.
+        assert!(vr.contains(&format!("@if(OVER_THE_WORLD) return 1.0 - {FIRST_PERSON_DEPTH_SHARE} * (1.0 - z);")));
+        assert!(NifSurfaceKey::from(&NifSurface { first_person: true, over_world: true, ..default() }).over_world);
+        assert!(!NifSurfaceKey::from(&NifSurface { over_world: true, ..default() }).over_world);
     }
 
     /// The Pip-Boy screen's values reach the shaders: the last two fields of the uniform,

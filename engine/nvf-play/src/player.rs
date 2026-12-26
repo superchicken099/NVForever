@@ -73,6 +73,18 @@ pub const MAX_PITCH: f32 = 89.0 * std::f32::consts::PI / 180.0;
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ViewDriven(pub bool);
 
+/// Present while a headset drives the view (nvforever's VR, docs/design/vr.md): the
+/// player's own head turns and moves it, and any turn the game gives the heading turns the
+/// whole room around the wearer, which they feel as motion [design: FNVVR Reborn's comfort;
+/// observed: rig 2026-12-16]. So the game's own turns and moves of the view stay out: the
+/// controller aim assist (`crate::aim_assist`), the conversation's turn onto the speaker
+/// (`crate::dialogue_look`), the hit's flinch and the crippled arms' sway (`crate::combat`),
+/// the kill and attack cameras (`crate::kill_cam`, `crate::vats_mode`) and the head bob
+/// (nvforever `head_bob.rs`). What the game does besides (the flinch's broken swing, the
+/// slowed time) stays.
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeadsetView;
+
 /// Whether the view takes the look input: the pointer is captured, or this is split
 /// screen's player 2 (`crate::split_screen::PlayerTwo`), whose window never takes the
 /// focus, so its pointer is never captured; its view turns with the right stick all the
@@ -900,7 +912,7 @@ fn grab_cursor(
     hud: Option<Res<crate::script_hud::ScriptHud>>,
     look: Option<Res<crate::dialogue::FreeLook>>,
     over_lock: Option<Res<crate::lockpick::PointerOverLock>>,
-    (free_cam, live_tool): (Option<Res<crate::free_cam::FreeCam>>, Option<Res<crate::live_tool::LiveTool>>),
+    (free_cam, live_tool, headset): (Option<Res<crate::free_cam::FreeCam>>, Option<Res<crate::live_tool::LiveTool>>, Option<Res<HeadsetView>>),
     (intro, view, creator, panel, talk, tweaks, vats, photo): (
         Option<Res<crate::intro::Intro>>,
         Option<Res<ViewDriven>>,
@@ -969,7 +981,11 @@ fn grab_cursor(
         info!("pointer: {}{why}", if wanted { "shown" } else { "hidden" });
         *wanted_before = Some((wanted, film));
     }
-    let grab = playing && !driven && !boxed && window.focused && !hud_cursor && !targeting && !glanced && !codemod_modal;
+    // In a headset the view is the head and the controllers play: the desktop's mouse is never
+    // taken (held in the window or hidden over it) [design, the fork owner 2026-12-21: "F:NV Forever in
+    // VR grabs the mouse which should not be the case"].
+    let vr = headset.is_some();
+    let grab = playing && !driven && !boxed && window.focused && !hud_cursor && !targeting && !glanced && !codemod_modal && !vr;
     // Windows cannot lock the cursor in place; confining it still gives raw motion.
     // NativeActivity has no desktop pointer-lock API. Touch supplies look deltas
     // directly; repeatedly requesting a lock makes winit retry/log every frame.
@@ -987,7 +1003,7 @@ fn grab_cursor(
     // So does its other tweak over a conversation's choices.
     let message_box = tweaks.as_ref().is_some_and(|t| t.no_pointer_in_message_box) && panel.is_some_and(|p| p.view.is_some()) && window.focused && !driven;
     let message_box = message_box || (tweaks.as_ref().is_some_and(|t| t.no_pointer_in_dialogue) && talk.is_some_and(|t| t.view.is_some()) && window.focused && !driven);
-    let visible = (cfg!(target_os = "android") || (!grab && (wanted || driven || !window.focused || hud_cursor) && !over_lock.is_some_and(|o| o.0))) && !message_box;
+    let visible = vr || ((cfg!(target_os = "android") || (!grab && (wanted || driven || !window.focused || hud_cursor) && !over_lock.is_some_and(|o| o.0))) && !message_box);
     if !cfg!(target_os = "android") && (cursor.grab_mode != mode || cursor.visible != visible) {
         cursor.grab_mode = mode;
         cursor.visible = visible;
@@ -999,6 +1015,7 @@ type MovementContext<'w> = (
     Option<Res<'w, crate::pad::TouchDeviceSwitch>>,
     Option<Res<'w, crate::touch_movement::TouchMovementInput>>,
     Option<Res<'w, crate::tweaks::TweakSettings>>,
+    Option<Res<'w, HeadsetView>>,
 );
 
 type MoveGateContext<'w> = (
@@ -1018,7 +1035,7 @@ pub fn read_input(
     mut intent: ResMut<MoveIntent>,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
     (driven, cam_layers, phase3f, phase3g): MoveGateContext<'_>,
-    (held_sneak, touch_switch, touch_move, tweaks): MovementContext<'_>,
+    (held_sneak, touch_switch, touch_move, tweaks, headset): MovementContext<'_>,
 ) {
     // All early-return paths publish neutral Jump, including a loading/arm cover.
     JUMP_HELD.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1055,7 +1072,12 @@ pub fn read_input(
     }
     intent.forward = if control.auto_move { 1.0 } else { axis(Control::Forward, Control::Back) };
     intent.right = axis(Control::SlideRight, Control::SlideLeft);
-    intent.walk = control.always_run == input.pressed(Control::Run);
+    // A VR controller has no button for Run or Always Run, and a save can have Always Run off
+    // (one made of the original's save does), which left the player walking however far the
+    // stick went [observed: the first playtest in a headset, 2026-12-25]. In a headset the push
+    // alone chooses the pace [design]; the save's own switch stays as it is.
+    let always_run = control.always_run || headset.is_some();
+    intent.walk = always_run == input.pressed(Control::Run);
     intent.walk_by_push = false;
     // A controller's left stick moves the way it is pushed; pushed a little the player
     // walks (with Always Run on) [design, `crate::pad`].
@@ -1064,7 +1086,7 @@ pub fn read_input(
             intent.forward = v.y;
         }
         intent.right = v.x;
-        if control.always_run && v.length() < crate::pad::STICK_WALK_BELOW {
+        if always_run && v.length() < crate::pad::STICK_WALK_BELOW {
             intent.walk_by_push = !intent.walk;
             intent.walk = true;
         }
@@ -1075,7 +1097,7 @@ pub fn read_input(
         if !control.auto_move {
             intent.forward = touch_axes.y; intent.right = touch_axes.x;
             intent.analog_scale = touch_axes.length().min(1.0);
-            if control.always_run && touch_axes.length() < crate::pad::STICK_WALK_BELOW { intent.walk_by_push = !intent.walk; intent.walk = true; }
+            if always_run && touch_axes.length() < crate::pad::STICK_WALK_BELOW { intent.walk_by_push = !intent.walk; intent.walk = true; }
         } else { intent.right = touch_axes.x; }
     }
     intent.sneak = held_sneak.as_deref().map_or(control.sneak, |held| {
@@ -1242,6 +1264,7 @@ type StepHolds<'w, 's> = (
     ResMut<'w, crate::inertia::MovementInertia>,
     Option<Res<'w, crate::vats_mode::VatsMode>>,
     Local<'s, VatsWatch>,
+    Option<ResMut<'w, crate::head_follow::HeadFollow>>,
 );
 
 type StepSettings<'w> = (
@@ -2068,7 +2091,7 @@ fn step(
     (limbs, pace, perk_pace, reload_pace, stat_pace, toddler, sprinting): Paces,
     (turbo, mut load, mut rate): Meters,
     (mut seat, mut landed, mut p2b_hooks, root_motion): StepHooks,
-    (mut blocks, noclip, mut inertia, vats, mut watch): StepHolds,
+    (mut blocks, noclip, mut inertia, vats, mut watch, mut head): StepHolds,
     (mut falls, mut fell, mut lunge): (Option<ResMut<crate::falls::Falls>>, MessageWriter<crate::falls::Fell>, ResMut<Lunge>),
     (tweaks, mut control, hold, off_chain, control_settings): StepSettings,
     mut jump_events: jump_event::JumpEvents,
@@ -2106,6 +2129,11 @@ fn step(
     // Measuring: the frame's time, always, for the physics rate's guard (`PhysRate`); with
     // `--log-frame-times` each step's time and the counts too, into `PhysLoad`.
     let mut meter = crate::phys_load::Meter::start(load.as_deref_mut(), rate.as_deref_mut());
+    // Room-scale walking (VR, `crate::head_follow`) moves the capsule only by walking.
+    let walks = seat.hold.is_none() && !noclip.0 && *state.get() == PlayState::Playing;
+    if let Some(h) = head.as_deref_mut().filter(|_| !walks) {
+        h.stand();
+    }
     if let Some(at) = seat.hold.filter(|_| phys.player.is_some()) {
         // Held by furniture (`crate::furniture`): the world steps on, the character
         // stays where the furniture has it and collides with nothing. Movement asked
@@ -2410,6 +2438,7 @@ fn step(
             // A code mod's root motion on the ground (Code Mods 0.4 `movement-control`,
             // docs/design/code-mods-0.4-animation.md §6.3) replaces the keys' speed.
             let [x, y] = root_motion.as_deref().and_then(|r| r.player).filter(|_| c.grounded).unwrap_or([x, y]);
+            let [x, y] = crate::codemod_p4a::braked([x, y], root_motion.as_deref().and_then(|r| r.player_brake));
             // An attack's clip carries the player (`Lunge`).
             if lunge.carrying && lunge.from.is_none() {
                 lunge.from = Some(c.feet);
@@ -2426,6 +2455,10 @@ fn step(
         let fast = turbo.as_deref().map_or(1.0, |t| t.0);
         let (vx, vy) = (vx * fast, vy * fast);
         let vz = if c.swimming { vz * fast } else { vz };
+        // The head's walk in the room (VR, `crate::head_follow`), through the same collision.
+        let game_move = [vx * dt, vy * dt];
+        let head_step = head.as_deref_mut().filter(|_| walks).map_or([0.0; 2], |h| h.take_step(dt));
+        let (vx, vy) = (vx + head_step[0] / dt, vy + head_step[1] / dt);
         p.prev_feet = c.feet;
         let view = Some([player.heading.sin(), player.heading.cos()]);
         // Actors stand in the way where they are now, and those that stand still give
@@ -2577,6 +2610,9 @@ fn step(
             if let Some(b) = blocks.as_deref_mut().filter(|_| got < crate::blocking::HELD_SHARE * want) {
                 b.player_held = crate::blocking::HELD_SECS;
             }
+        }
+        if let Some(h) = head.as_deref_mut().filter(|_| walks) {
+            h.record([c.feet[0] - p.prev_feet[0], c.feet[1] - p.prev_feet[1]], game_move, head_step, dt);
         }
         drop(move_span);
         move_npcs(&mut p.world, &mut p.npcs, walking, falls.as_deref_mut(), &mut fell, p2b_hooks.as_deref_mut(), dt, &mut jump_events);
@@ -3902,6 +3938,32 @@ mod tests {
         assert!(app.world().resource::<PlayerControl>().sneak && app.world().resource::<MoveIntent>().sneak);
         app.world_mut().resource_mut::<crate::control::HeldSneakInput>().active=false;app.update();
         assert!(!app.world().resource::<PlayerControl>().sneak && !app.world().resource::<MoveIntent>().sneak);
+    }
+    #[test]
+    fn in_a_headset_a_full_push_runs_whatever_the_save_says_of_always_run() {
+        use bevy::input::gamepad::{RawGamepadAxisChangedEvent, RawGamepadEvent};
+        // (in a headset, Always Run, the stick's push, whether the player walks)
+        for (headset, always_run, push, walks) in [(true, false, 1.0, false), (true, false, 0.4, true), (true, true, 1.0, false), (true, true, 0.4, true), (false, false, 1.0, true), (false, true, 1.0, false)] {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, bevy::input::InputPlugin, bevy::state::app::StatesPlugin))
+                .init_resource::<Bindings>().init_resource::<PlayerControl>().init_resource::<MoveIntent>()
+                .init_resource::<crate::furniture::PlayerSeat>()
+                .insert_state(PlayState::Playing)
+                .add_systems(Update, read_input);
+            if headset {
+                app.init_resource::<HeadsetView>();
+            }
+            app.world_mut().resource_mut::<Bindings>().device = crate::bindings::InputDevice::Controller;
+            app.world_mut().resource_mut::<PlayerControl>().always_run = always_run;
+            let pad = app.world_mut().spawn(Gamepad::default()).id();
+            app.update();
+            app.world_mut().write_message(RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(pad, GamepadAxis::LeftStickY, push)));
+            app.update();
+            let intent = app.world().resource::<MoveIntent>();
+            assert!(intent.forward > 0.0, "headset {headset}, always run {always_run}, push {push}: it moves");
+            assert_eq!(intent.walk, walks, "headset {headset}, always run {always_run}, push {push}");
+            assert_eq!(app.world().resource::<PlayerControl>().always_run, always_run, "the save's switch stays");
+        }
     }
     #[test]
     fn toggles_and_the_run_key() {

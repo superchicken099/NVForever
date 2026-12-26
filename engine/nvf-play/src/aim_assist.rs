@@ -358,7 +358,7 @@ fn assist(
     time: Res<Time>,
     state: Res<State<PlayState>>,
     (settings, bindings, pads): (Res<AimAssist>, Res<Bindings>, crate::pad::ActionPads),
-    (locks, look, free_cam, kill_cam): (Res<ControlLocks>, Option<Res<crate::dialogue::FreeLook>>, Option<Res<crate::free_cam::FreeCam>>, Option<Res<crate::kill_cam::KillCam>>),
+    (locks, look, free_cam, kill_cam, headset): (Res<ControlLocks>, Option<Res<crate::dialogue::FreeLook>>, Option<Res<crate::free_cam::FreeCam>>, Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::player::HeadsetView>>),
     (vats, driven, cursor, seat, without_focus): (Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::player::ViewDriven>>, Query<&CursorOptions, With<PrimaryWindow>>, Option<Res<crate::furniture::PlayerSeat>>, Option<Res<crate::split_screen::PlayerTwo>>),
     control: Res<PlayerControl>,
     mut player: ResMut<Player>,
@@ -389,7 +389,9 @@ fn assist(
         driven: driven.is_some_and(|d| d.0),
         seated: seat.is_some_and(|s| s.hold.is_some()),
     };
-    let usable = guards.usable();
+    // A headset's wearer aims with the hand and turns with the head: no slowdown, no lock-on
+    // (`crate::player::HeadsetView`).
+    let usable = guards.usable() && headset.is_none();
     let want_slow = usable && settings.slowdown > 0.0;
     let want_lock = usable && settings.lock > 0.0 && (st.lock.is_some() || began && st.since_lock >= LOCK_COOLDOWN);
     if !want_slow && !want_lock {

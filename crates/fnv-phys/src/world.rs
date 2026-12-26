@@ -511,8 +511,16 @@ pub struct PhysWorld {
     pub(crate) water: crate::water::Waters,
     /// The body held by the player's grab (`crate::grab`), driven before every step.
     pub(crate) grip: Option<crate::grab::Grip>,
+    /// The bodies the VR hands hold, left and right (`crate::grab::HandGrip`).
+    pub(crate) hand_grips: [Option<crate::grab::HandGrip>; 2],
+    /// The held colliders' own groups, given back when let go (`PhysWorld::hand_grab`).
+    pub(crate) hand_groups: crate::grab::HandHeldColliders,
+    /// Bodies the hands let go of, and seconds since, until clear of the player.
+    pub(crate) hand_released: Vec<(RigidBodyHandle, f32)>,
     /// New actors' hit volumes get colliders of no body (`crate::actors`; on by default).
     pub(crate) standalone_hit_volumes: bool,
+    /// The VR hands' pushers, left and right (`crate::hands`).
+    pub(crate) hand_pushers: [Option<RigidBodyHandle>; 2],
     /// Hit-volume colliders inserted or removed since the last full broad-phase
     /// registration (`detect`/`step`), requiring a full pass before fast `set_aabb`
     /// updates may run [design].
@@ -612,7 +620,11 @@ impl PhysWorld {
             stepped_secs: 0.0,
             water: Default::default(),
             grip: None,
+            hand_grips: [None, None],
+            hand_groups: HashMap::new(),
+            hand_released: Vec::new(),
             standalone_hit_volumes: true,
+            hand_pushers: [None; 2],
             hitvol_colliders_changed: false,
             hitvol_pending: Vec::new(),
             solver_ms: [0.0; 6],
@@ -1733,6 +1745,7 @@ impl PhysWorld {
         {
             let _span = tracing::info_span!("phys::grip_buoy").entered();
             self.drive_grip();
+            self.drive_hand_grips();
             self.drive_mod_grabs();
             self.drive_vehicles();
             self.drive_vehicle_joints();
@@ -2121,7 +2134,11 @@ impl PhysWorld {
             stepped_secs: self.stepped_secs,
             water: self.water.clone(),
             grip: self.grip.clone(),
+            hand_grips: self.hand_grips.clone(),
+            hand_groups: self.hand_groups.clone(),
+            hand_released: self.hand_released.clone(),
             standalone_hit_volumes: self.standalone_hit_volumes,
+            hand_pushers: self.hand_pushers,
             hitvol_colliders_changed: self.hitvol_colliders_changed,
             hitvol_pending: self.hitvol_pending.clone(),
             solver_ms: self.solver_ms,

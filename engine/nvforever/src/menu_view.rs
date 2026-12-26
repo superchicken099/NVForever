@@ -13,7 +13,9 @@
 //! 2D camera goes and the cameras switched off here are switched on again; a camera another
 //! system switched on meanwhile (the water's reflection) is switched off again each frame,
 //! so the menu holds them all [design]. Cameras that were already off (the Pip-Boy's, the
-//! terminal's) are left as they are.
+//! terminal's) are left as they are, and so are cameras marked [`DrawsUnderMenu`]: a VR
+//! headset's eyes, which must keep drawing a frame for the runtime to show the menu's panel
+//! over (vr/stereo.rs, vr/render.rs) and draw only black while the menu is open.
 //!
 //! Log: `main menu: 3D view off (<n> cameras)` and `main menu: 3D view on again (<n> cameras)`.
 
@@ -23,6 +25,11 @@ use bevy::ui::IsDefaultUiCamera;
 /// The 2D camera that draws the interface while the main menu is open.
 #[derive(Component)]
 pub struct MenuUiCamera;
+
+/// A 3D camera the main menu leaves on: what it draws carries the menu (a VR eye's frame, under
+/// the runtime's interface panel; black while the menu is open: vr/stereo.rs `sync_eyes`).
+#[derive(Component)]
+pub struct DrawsUnderMenu;
 
 /// A 3D camera switched off by the main menu, to be switched on when it closes.
 #[derive(Component)]
@@ -34,7 +41,7 @@ pub fn holds_view(menu: Option<&nvf_play::main_menu::MainMenu>) -> bool {
 }
 
 /// The 3D cameras of the window (not the menu's interface camera).
-type WorldCameras<'w, 's> = Query<'w, 's, (Entity, &'static mut Camera, Has<MenuHeld>), (With<Camera3d>, Without<MenuUiCamera>)>;
+type WorldCameras<'w, 's> = Query<'w, 's, (Entity, &'static mut Camera, Has<MenuHeld>), (With<Camera3d>, Without<MenuUiCamera>, Without<DrawsUnderMenu>)>;
 /// The 3D cameras the menu switched off.
 type HeldCameras<'w, 's> = Query<'w, 's, (Entity, &'static mut Camera), (With<MenuHeld>, Without<MenuUiCamera>)>;
 
@@ -134,6 +141,20 @@ mod tests {
         assert!(app.world().get::<Camera>(world_cam).unwrap().is_active, "on again at the start of the next frame");
         assert!(!app.world().get::<Camera>(off_cam).unwrap().is_active, "a camera that was off stays off");
         assert_eq!(ui.iter(app.world()).count(), 0, "the interface camera is gone");
+    }
+
+    /// A VR eye (`DrawsUnderMenu`) keeps drawing while the menu is open: the runtime shows the
+    /// menu's panel over its frame (vr/stereo.rs).
+    #[test]
+    fn a_camera_that_shows_the_menu_stays_on() {
+        let mut app = app(true);
+        let world_cam = app.world_mut().spawn((Camera3d::default(), Camera::default())).id();
+        let eye = app.world_mut().spawn((Camera3d::default(), Camera::default(), DrawsUnderMenu)).id();
+        app.update();
+        app.update();
+        assert!(!app.world().get::<Camera>(world_cam).unwrap().is_active, "the world camera held");
+        assert!(app.world().get::<Camera>(eye).unwrap().is_active, "the eye still draws");
+        assert!(app.world().get::<MenuHeld>(eye).is_none(), "and is not held");
     }
 
     #[test]

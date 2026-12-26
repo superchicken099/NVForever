@@ -1725,6 +1725,8 @@ struct Core {
     /// Of those, the ones a code mod's root motion carries (its log's words),
     /// and those of the last update.
     mod_carried: HashSet<u32>,
+    /// Actors turned from outside this update (`codemod_p4a::RootMotionOverride::headings`).
+    mod_headings: HashMap<u32, f32>,
     mod_carried_last: HashSet<u32>,
     /// The actors carried in the last update: their characters are kept for it. Each
     /// with where its feet were when the carry began and the travel asked of it since.
@@ -2316,6 +2318,7 @@ impl Residents {
             breaking: HashSet::new(),
             travel: HashMap::new(),
             mod_carried: HashSet::new(),
+            mod_headings: HashMap::new(),
             mod_carried_last: HashSet::new(),
             carried: HashMap::new(),
             falling: HashMap::new(),
@@ -3772,6 +3775,15 @@ impl Core {
     /// where the clip ended, or was stopped. Its character goes once the clip is over and
     /// it is not on its way.
     fn carry(&mut self, game: &mut Game, phys: Option<&mut PhysState>, dt: f32) {
+        // Turned by the hands that hold them, after their own walk and look have had their
+        // say.
+        for (id, heading) in std::mem::take(&mut self.mod_headings) {
+            let Some(a) = self.ai.agents.get_mut(&FormId(id)) else { continue };
+            a.walker.heading = heading;
+            let place = fnv_nav::path::Place { space: a.walker.space, pos: a.walker.feet };
+            let cell = fnv_ai::goal::cell_of_place(game.world.placed, &place);
+            let _ = game.set_actor_place(FormId(id), cell, a.walker.feet, heading);
+        }
         let mut travel = std::mem::take(&mut self.travel);
         let pushes = std::mem::take(&mut self.knock_travel);
         let Some(phys) = phys else {
@@ -5255,6 +5267,7 @@ pub fn drive(
     }
     // And how far a code mod's root motion carries those standing without a walk
     // (`codemod_p4a::RootMotionOverride::carried`): carried the same way.
+    res.core.mod_headings = mod_root.as_deref().map(|r| r.headings.clone()).unwrap_or_default();
     res.core.mod_carried.clear();
     for (&id, d) in mod_root.as_deref().map(|r| &r.carried).into_iter().flatten() {
         let t = res.core.travel.entry(id).or_default();

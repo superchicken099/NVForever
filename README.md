@@ -154,6 +154,17 @@ rules there decide what can be merged.
 NVForever is free. If you'd like to support it: [ko-fi.com/lootjunkieazza](https://ko-fi.com/lootjunkieazza).
 Donations buy nothing extra; you still need your own copy of the game.
 
+## Credits
+
+The VR mode (the launcher's VR switch, or `--vr` on the command line; without it, the flat game)
+is a port of **[FNVVR Reborn](https://github.com/df4l/FNVVR)** by
+**[df4l](https://github.com/df4l)**, made with their approval. Reborn's design, gestures and
+tuning are df4l's work, rewritten here in Rust as NVForever's own features. This is an
+altered version, not Reborn itself, so report its bugs here. See
+[LEGAL.md](LEGAL.md#fnvvr-reborn-ported-with-permission).
+
 ## Licence
 
-GPL-3.0-or-later; see [LICENSE](LICENSE) and [LEGAL.md](LEGAL.md#licence).
+GPL-3.0-or-later; see [LICENSE](LICENSE) and [LEGAL.md](LEGAL.md#licence). The VR code also
+keeps FNVVR Reborn's zlib notice,
+[engine/nvforever/src/vr/LICENSE-FNVVR-Reborn.txt](engine/nvforever/src/vr/LICENSE-FNVVR-Reborn.txt).

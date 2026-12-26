@@ -83,6 +83,10 @@ pub const PHYSICAL_METER_FILTER: std::ops::RangeInclusive<f32> = 0.10..=0.98;
 /// note; not 0, so a view of nothing but sky still has a reading]. The mask keeps 16
 /// levels (Bevy's auto exposure), so 1/16 is the smallest weight above none.
 pub const SKY_WEIGHT: f32 = 1.0 / 16.0;
+
+/// VR's hidden-area occluder (vr/stereo.rs): pixels nearer than this many game units are not
+/// metered (`eye_mask.wesl` `params.w`); 0 (the bits of 0.0) without VR.
+pub static OCCLUDER_REACH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// EV per second the view adapts at under the image spaces' common Eye Adapt Speed 0.9
 /// (63 of the masters' 91 IMGS, every Mojave one) [engineering choice: brightening as
 /// quickly as darkening, both within a couple of seconds; the speed before Eye Adapt
@@ -578,7 +582,8 @@ fn mask_pass(
     };
     // Bevy's infinite reverse-depth projection keeps the near plane here.
     let near = extracted.clip_from_view.w_axis.z;
-    let params = [crate::sky::SKY_DEPTH_FROM, near, SKY_WEIGHT, 0.0];
+    let hidden = f32::from_bits(OCCLUDER_REACH.load(std::sync::atomic::Ordering::Relaxed));
+    let params = [crate::sky::SKY_DEPTH_FROM, near, SKY_WEIGHT, hidden];
     if pipelines.params.as_ref().is_none_or(|(p, _)| *p != params) {
         let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
         let buffer = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("eye_mask_params"), contents: &bytes, usage: BufferUsages::UNIFORM });

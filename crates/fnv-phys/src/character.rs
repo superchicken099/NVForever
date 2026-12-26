@@ -1136,7 +1136,7 @@ impl PhysWorld {
     /// the upper half (a ceiling over the head).
     fn caught_under(&self, c: &Character, feet: [f32; 3]) -> Option<f32> {
         let k = self.k;
-        let solid = solid_for(c.ignore_layers, c.passes_characters);
+        let solid = solid_for(&self.hand_groups, c.ignore_layers, c.passes_characters);
         let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
         let q = self.w.query_pipeline_with_filter(filter);
         let offset = c.gap.min(WALL_GAP).max(c.params.skin);
@@ -1159,7 +1159,7 @@ impl PhysWorld {
     /// [`FREE_DIRECTIONS`] directions makes no headway ([`Self::free_if_pinned`]).
     fn boxed_in(&self, c: &Character) -> bool {
         let k = self.k;
-        let solid = solid_for(c.ignore_layers, c.passes_characters);
+        let solid = solid_for(&self.hand_groups, c.ignore_layers, c.passes_characters);
         let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
         let q = self.w.query_pipeline_with_filter(filter);
         let kcc = c.controller(k);
@@ -1229,7 +1229,7 @@ impl PhysWorld {
             // Untucked as soon as the whole character fits where the step left it, with the
             // controller's skin to spare above the head.
             let k = self.k;
-            let solid = solid_for(c.ignore_layers, c.passes_characters);
+            let solid = solid_for(&self.hand_groups, c.ignore_layers, c.passes_characters);
             let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
             let q = self.w.query_pipeline_with_filter(filter);
             c.tucked = !fits(&q, c.shape.as_ref(), &Pose::from_translation(c.center(k) + Vector::Z * (c.params.skin * k)), k);
@@ -1315,7 +1315,7 @@ impl PhysWorld {
         let k = self.k;
         let ignore = c.ignore_layers;
         let passes = c.passes_characters;
-        let solid = solid_for(ignore, passes);
+        let solid = solid_for(&self.hand_groups, ignore, passes);
         let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
         // No cast or contact callback writes the physics world. All sweeps
         // below can borrow the same immutable view and character filter.
@@ -2225,7 +2225,7 @@ impl PhysWorld {
     /// impulses, and the character goes to its new place at the next step.
     pub fn apply_move(&mut self, c: &Character, push: Push) {
         if !push.collisions.is_empty() {
-            let solid = solid_for(push.ignore, push.passes);
+            let solid = solid_for(&self.hand_groups, push.ignore, push.passes);
             let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
             let w = &mut self.w;
             let mut q = w.broad_phase.as_query_pipeline_mut(
@@ -2299,8 +2299,10 @@ fn select_wall_normal(
 /// What a character collides with: placed objects not on the layers it ignores, other
 /// characters unless it passes through them; never actor hit volumes (shots only,
 /// combat.md §5.2).
-fn solid_for(ignore: crate::layers::LayerSet, passes: bool) -> impl Fn(ColliderHandle, &Collider) -> bool {
-    move |_: ColliderHandle, co: &Collider| solid_owner(Owner::decode(co.user_data), ignore, passes)
+fn solid_for(held: &crate::grab::HandHeldColliders, ignore: crate::layers::LayerSet, passes: bool) -> impl Fn(ColliderHandle, &Collider) -> bool + '_ {
+    // The VR hands' pushers, and what the hands hold, are not in the player's way
+    // (`crate::hands`, `crate::grab::held_by_hand`).
+    move |h: ColliderHandle, co: &Collider| !crate::hands::is_hand(co) && !crate::grab::held_by_hand(held, h) && solid_owner(Owner::decode(co.user_data), ignore, passes)
 }
 
 fn solid_owner(owner: Option<Owner>, ignore: crate::layers::LayerSet, passes: bool) -> bool {

@@ -588,10 +588,54 @@ pub fn write_breath(ui: &mut Ui, shown: bool, used: f64) {
     set(ui, BREATH_TILE, super::model::FRACTION, Value::Num(used.clamp(0.0, 1.0)));
 }
 
+/// The HUD's groups VR shows at the hand or moves on the head panel (`crate::hud::HudPlaces`):
+/// on the slots of the tiles drawn for them, whose children cover what the group draws.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TileGroup {
+    Health,
+    Action,
+    Prompt,
+    Corner,
+    Radiation,
+    Xp,
+    Sneak,
+    Subtitles,
+}
+
+impl TileGroup {
+    pub(crate) const COUNT: usize = TileGroup::Subtitles as usize + 1;
+}
+
+/// The group a tile of the HUD belongs to, by its path (hud.md §14.7).
+pub(crate) fn tile_group(path: &str) -> Option<TileGroup> {
+    let name = path.strip_prefix(super::draw::HUD_MENU)?.strip_prefix('/')?.split('/').next()?;
+    match name {
+        "HitPoints" => Some(TileGroup::Health),
+        "ActionPoints" | "AmmoTypeLabel" | "CNDArrows" => Some(TileGroup::Action),
+        "Info" => Some(TileGroup::Prompt),
+        "Messages" | "QuestReminder" => Some(TileGroup::Corner),
+        "RadiationMeter" => Some(TileGroup::Radiation),
+        "XPMeter" => Some(TileGroup::Xp),
+        "SneakMeter" | BREATH_TILE => Some(TileGroup::Sneak),
+        "Subtitles" => Some(TileGroup::Subtitles),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use fnv_ui::MemSource;
+
+    #[test]
+    fn the_hand_shows_the_corners_and_the_prompt_of_a_tile_drawn_hud() {
+        assert_eq!(tile_group("HUDMainMenu/HitPoints/compass_window"), Some(TileGroup::Health));
+        assert_eq!(tile_group("HUDMainMenu/ActionPoints"), Some(TileGroup::Action));
+        assert_eq!(tile_group("HUDMainMenu/Info/justify_center_text"), Some(TileGroup::Prompt));
+        assert_eq!(tile_group("HUDMainMenu/BreathMeter"), Some(TileGroup::Sneak));
+        assert_eq!(tile_group("HUDMainMenu/ReticleCenter"), None);
+        assert_eq!(tile_group("StartMenu/Info"), None);
+    }
 
     #[test]
     fn the_start_line_names_the_kept_pieces_only_when_there_are_any() {

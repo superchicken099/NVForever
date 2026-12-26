@@ -115,6 +115,10 @@ use super::{note, Frame, Outcome};
 /// The one viewport id (any value the host picks [documented: `ProgrammingGuide.md:646-656`]).
 pub(super) const VIEWPORT: u32 = 0;
 
+/// The frame token of the render frame being drawn, shared by its viewports: (render frame,
+/// token pointer).
+static SHARED_TOKEN: std::sync::Mutex<(Option<u32>, usize)> = std::sync::Mutex::new((None, 0));
+
 /// The output's alpha set to 1: a full-screen triangle writing only alpha.
 const ALPHA_ONE_WGSL: &str = "
 @vertex
@@ -405,6 +409,8 @@ struct Options {
 
 /// The evaluate's state, in the spike's state while it is active.
 pub(super) struct Evaluator {
+    /// The Streamline viewport this evaluator draws (0: the world camera; VR's right eye 1).
+    pub(super) viewport: u32,
     get_optimal_settings: SlDlssGetOptimalSettings,
     set_options: SlDlssSetOptions,
     options: Option<Options>,
@@ -441,6 +447,7 @@ pub(super) struct Evaluator {
 impl Evaluator {
     pub(super) fn new(get_optimal_settings: SlDlssGetOptimalSettings, set_options: SlDlssSetOptions) -> Self {
         Self {
+            viewport: VIEWPORT,
             get_optimal_settings,
             set_options,
             options: None,
@@ -460,6 +467,14 @@ impl Evaluator {
             probe: None,
             frames: 0,
         }
+    }
+
+    /// A fresh evaluator for another viewport (VR's second eye), with the same functions: each
+    /// viewport has its own options, history and resources in Streamline.
+    pub(super) fn for_viewport(&self, viewport: u32) -> Self {
+        let mut e = Self::new(self.get_optimal_settings, self.set_options);
+        e.viewport = viewport;
+        e
     }
 
     /// `slDLSSGetOptimalSettings` for a key (the view preparation asks, `sizing::OptimalSizes`).
@@ -508,12 +523,13 @@ impl Evaluator {
                 self.failed += 1;
                 return;
             }
-            let freed = free(api);
+            let freed = free(api, self.viewport);
+            let vp = self.viewport;
             self.recreated += 1;
             note(
                 if freed.is_ok() { Level::INFO } else { Level::WARN },
                 format!(
-                    "recreate: {} -> {}: GPU drained, slFreeResources(DLSS, viewport {VIEWPORT}) {} (model {} -> {})",
+                    "recreate: {} -> {}: GPU drained, slFreeResources(DLSS, viewport {vp}) {} (model {} -> {})",
                     previous.map_or_else(|| "none".to_string(), |k| k.key.describe()),
                     wanted.key.describe(),
                     freed.name(),
@@ -522,7 +538,7 @@ impl Evaluator {
                 ),
             );
         }
-        let viewport = ViewportHandle::new(VIEWPORT);
+        let viewport = ViewportHandle::new(self.viewport);
         let options = options(wanted);
         // SAFETY: from its constructor; Streamline copies the options [documented: src/dlssEntry.cpp:1058-1063].
         let r = unsafe { (self.set_options)(&viewport, &options) };
@@ -563,10 +579,11 @@ impl Evaluator {
             self.forget_options(false);
             return;
         }
-        let freed = free(api);
+        let freed = free(api, self.viewport);
+        let vp = self.viewport;
         note(
             if freed.is_ok() { Level::INFO } else { Level::WARN },
-            format!("free: DLSS stopped drawing: GPU drained, slFreeResources(DLSS, viewport {VIEWPORT}) {}", freed.name()),
+            format!("free: DLSS stopped drawing: GPU drained, slFreeResources(DLSS, viewport {vp}) {}", freed.name()),
         );
         self.forget_options(freed.is_ok());
     }
@@ -630,8 +647,10 @@ impl Evaluator {
         let depth_view = frame.depth.create_view(&wgpu::TextureViewDescriptor { label: Some("dlss_depth"), aspect: wgpu::TextureAspect::DepthOnly, ..default() });
         let color_in: &wgpu::Texture = frame.target.main_texture().deref();
         let color_in_view: &wgpu::TextureView = frame.target.main_texture_view().deref();
-        let output: &wgpu::Texture = frame.target.main_texture_other().deref();
-        let output_view: &wgpu::TextureView = frame.target.main_texture_other_view().deref();
+        let (output, output_view): (&wgpu::Texture, &wgpu::TextureView) = match frame.late {
+            Some(late) => (&late.texture, &late.view),
+            None => (frame.target.main_texture_other().deref(), frame.target.main_texture_other_view().deref()),
+        };
         let described = {
             // SAFETY: only read.
             let Some(adapter) = (unsafe { held.adapter.as_hal::<wgpu::hal::api::Vulkan>() }) else {
@@ -664,13 +683,22 @@ impl Evaluator {
         // 2. Frame token and constants, unless the frame numbers are ours (the module comment).
         let ours = frame.frame_index.filter(|_| super::frame_token::active());
         let mut token: *mut FrameToken = std::ptr::null_mut();
-        let viewport = ViewportHandle::new(VIEWPORT);
+        let viewport = ViewportHandle::new(self.viewport);
         if ours.is_none() {
-            // SAFETY: an out pointer; a null frame index lets Streamline count frames.
-            let r = unsafe { (api.get_new_frame_token)(&mut token, std::ptr::null()) };
-            if !r.is_ok() || token.is_null() {
-                return self.failed_call("slGetNewFrameToken", r);
+            // One token a frame for all its viewports (VR's two eyes): a second
+            // slGetNewFrameToken in the frame would count another frame.
+            let mut shared = SHARED_TOKEN.lock().unwrap_or_else(|p| p.into_inner());
+            if shared.0 == Some(frame.render_frame) && shared.1 != 0 {
+                token = shared.1 as *mut FrameToken;
+            } else {
+                // SAFETY: an out pointer; a null frame index lets Streamline count frames.
+                let r = unsafe { (api.get_new_frame_token)(&mut token, std::ptr::null()) };
+                if !r.is_ok() || token.is_null() {
+                    return self.failed_call("slGetNewFrameToken", r);
+                }
+                *shared = (Some(frame.render_frame), token as usize);
             }
+            drop(shared);
             let reset = frame.reset || !self.previous_was_dlss;
             let constants = constants(frame, previous, reset);
             // SAFETY: constants from their constructor; the token is Streamline's own, valid for
@@ -999,8 +1027,8 @@ fn drain(held: &Held) -> Result<(), String> {
 
 /// `slFreeResources(DLSS, viewport 0)`: it releases the NGX feature at once [documented:
 /// `src/dlssEntry.cpp:884-902`], so only after [`drain`].
-fn free(api: &Api) -> SlResult {
-    let viewport = ViewportHandle::new(VIEWPORT);
+fn free(api: &Api, viewport: u32) -> SlResult {
+    let viewport = ViewportHandle::new(viewport);
     // SAFETY: called after the GPU drain; a viewport handle from its constructor.
     unsafe { (api.free_resources)(FEATURE_DLSS, &viewport) }
 }

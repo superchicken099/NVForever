@@ -180,7 +180,8 @@ fn show(
     mut drawn: Local<Drawn>,
 ) {
     let now = time.elapsed_secs();
-    let open = menu.as_deref().is_some_and(VigorMenu::is_open);
+    // The headset's stands in the room itself (vr/vigor_room.rs): no picture, no dimming.
+    let open = menu.as_deref().is_some_and(|m| m.is_open() && !m.in_room());
     if open && drawn.camera.is_none() {
         let Ok((entity, Projection::Perspective(p))) = player.single() else { return };
         // A menu opened again during the last one's fade out.

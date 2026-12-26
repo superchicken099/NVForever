@@ -60,6 +60,7 @@ impl PhysWorld {
     /// The storage of the last step's table is reused.
     pub(crate) fn keep_poses_before(&mut self) {
         let held = self.grip.as_ref().and_then(|g| self.grip_handle(g.on, g.body));
+        let hands = self.hand_handles();
         let (bodies, islands) = (&self.w.bodies, &self.w.islands);
         let before = &mut self.before;
         before.poses.clear();
@@ -70,7 +71,7 @@ impl PhysWorld {
             }
         };
         islands.active_bodies().for_each(&mut keep);
-        self.new_bodies.iter().chain(&self.struck).copied().chain(held).for_each(keep);
+        self.new_bodies.iter().chain(&self.struck).copied().chain(held).chain(hands.into_iter().flatten()).for_each(keep);
         before.most = before.most.max(before.poses.len());
     }
 

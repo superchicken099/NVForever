@@ -39,6 +39,8 @@
 //!   piece goes only where no card lies in a caravan of up to four cards, a hand or a deck
 //!   (`money_zones`); one that finds no such place is left out [design: nothing on the table overlaps the cards, cash can go under
 //!   everything else; and the planks past the caravans give space for more piles].
+//! - In VR the table stands in the room instead (`vr/caravan_table.rs`): the same cards and
+//!   money ([`Table`]) on a table of the world, and nothing of this picture.
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
@@ -304,14 +306,25 @@ fn spot_reach(g: usize, size: usize) -> f32 {
 /// pile, each resting on the highest piece it overlaps and leaning away from it. Piece `i`
 /// is the same for every pot that has it, so the pot only grows; a spot with no room, or a
 /// piece over a card's or a word's place, is left out.
+#[cfg(test)]
 pub fn money(pot: u32) -> Vec<Piece> {
+    // Off the cards and off the screen's words [design].
+    money_among(pot, &money_ground(MONEY_CLEAR))
+}
+
+/// Where the pot keeps out of on the game screen, with `pad` round each zone.
+fn money_ground(pad: f32) -> Vec<(Vec2, Vec2)> {
+    let mut zones = money_zones(pad);
+    zones.extend(text_zones(pad));
+    zones
+}
+
+/// [`money`] kept out of other `zones`.
+fn money_among(pot: u32, zones: &[(Vec2, Vec2)]) -> Vec<Piece> {
     if pot == 0 {
         return Vec::new();
     }
     let n = (((pot as f32).sqrt() * 3.0).ceil() as usize).clamp(2, MONEY_MAX);
-    // Off the cards and off the screen's words [design].
-    let mut zones = money_zones(MONEY_CLEAR);
-    zones.extend(text_zones(MONEY_CLEAR));
     // Every spot's middle and reach, each kind's spots (index into `sites`), how full the
     // kind's newest spot is, whether the kind has no room for another (and then which of
     // its spots is next), how many spots were tried, and how many pieces each spot has.
@@ -361,7 +374,7 @@ pub fn money(pot: u32) -> Vec<Piece> {
             let edge = core + NOTE_EDGE;
             let site = (0..MONEY_TRIES)
                 .map(|t| Vec2::new(edge + scatter(j, 211 + t) * (FRAME_W - 2.0 * edge), edge + scatter(j, 307 + t) * (960.0 - 2.0 * edge)))
-                .find(|c| disc_clear(&zones, *c, core) && sites.iter().all(|(o, r)| o.distance(*c) >= (r + reach) * SPOT_NEAR + SPOT_GAP));
+                .find(|c| disc_clear(zones, *c, core) && sites.iter().all(|(o, r)| o.distance(*c) >= (r + reach) * SPOT_NEAR + SPOT_GAP));
             match site {
                 Some(c) => {
                     spots[g].push(sites.len());
@@ -405,7 +418,7 @@ pub fn money(pot: u32) -> Vec<Piece> {
                 let turn = if t == 0 { turn } else { scatter(i, 53 + 17 * t) * 2.0 * PI };
                 let a = scatter(i, 401 + 17 * t) * 2.0 * PI;
                 let at = on_screen(c + Vec2::from_angle(a) * scatter(i, 409 + 17 * t) * NOTE_SIZE.y * NOTE_FAN, kind.size(), turn);
-                clear_of(&zones, at, kind.size(), turn).then_some((at, turn))
+                clear_of(zones, at, kind.size(), turn).then_some((at, turn))
             });
             if let Some((at, turn)) = placed {
                 out.push(Piece { kind, at, turn, lift: 0.004 * k as f32, lean: Vec2::ZERO });
@@ -418,7 +431,7 @@ pub fn money(pot: u32) -> Vec<Piece> {
         let me = kind.size().x / 2.0;
         // Moved in, whole on the screen, rather than spilling over its edge.
         let at = on_screen(c + Vec2::from_angle(a) * spot_step(g) * (k as f32).sqrt(), Vec2::splat(2.0 * me), 0.0);
-        if !disc_clear(&zones, at, me) {
+        if !disc_clear(zones, at, me) {
             continue;
         }
         // On the highest piece it overlaps, leaning away from it.
@@ -555,8 +568,9 @@ struct PotDrawn {
 /// A note's own mesh and the bend it was last drawn with.
 type NoteDrawn = (Handle<Mesh>, f32);
 
-/// Lays the pot out again when it changed: every piece falls in anew (`caravan_pot`).
-fn place_money(commands: &mut Commands, models: &mut ModelCtx, b: &mut Built, pot: u32) {
+/// Lays the pot out again when it changed: every piece falls in anew (`caravan_pot`), kept
+/// out of the zones `ground` gives for a width round each.
+pub(crate) fn place_money(commands: &mut Commands, models: &mut ModelCtx, b: &mut Table, pot: u32, ground: fn(f32) -> Vec<(Vec2, Vec2)>) {
     if b.money_pot == Some(pot) {
         return;
     }
@@ -566,16 +580,14 @@ fn place_money(commands: &mut Commands, models: &mut ModelCtx, b: &mut Built, po
             commands.entity(e).despawn();
         }
     }
-    let pieces = money(pot);
-    let mut zones = money_zones(MONEY_WALL);
-    zones.extend(text_zones(MONEY_WALL));
-    let mut sim = PotSim::new(&zones);
+    let pieces = money_among(pot, &ground(MONEY_CLEAR));
+    let mut sim = PotSim::new(&ground(MONEY_WALL));
     sim.add(&pieces, 0);
     let mut drawn = Vec::new();
     for p in &sim.pieces {
         let kind = p.piece.kind;
         // Hidden until it falls; placed each frame where its body is.
-        let holder = commands.spawn((Transform::default(), Visibility::Hidden, ChildOf(b.space))).id();
+        let holder = commands.spawn((Transform::default(), Visibility::Hidden, ChildOf(b.pot_space))).id();
         let mut note = None;
         if let Some((path, body)) = kind.model() {
             spawn_piece(commands, models, b, holder, path, body * kind.size().x * MODEL_FIT, kind.thick());
@@ -591,7 +603,7 @@ fn place_money(commands: &mut Commands, models: &mut ModelCtx, b: &mut Built, po
 }
 
 /// Runs the pot on by `dt` and draws each piece where its body is.
-fn move_money(models: &mut ModelCtx, b: &mut Built, transforms: &mut Query<&mut Transform>, visible: &mut Query<&mut Visibility>, dt: f32) {
+pub(crate) fn move_money(models: &mut ModelCtx, b: &mut Table, transforms: &mut Query<&mut Transform>, visible: &mut Query<&mut Visibility>, dt: f32) {
     let Some(pot) = b.pot.as_mut() else { return };
     if pot.sim.settled() && pot.pieces.iter().all(|(_, n)| n.as_ref().is_none_or(|(_, bend)| *bend == 0.0)) {
         return;
@@ -634,7 +646,7 @@ fn move_money(models: &mut ModelCtx, b: &mut Built, transforms: &mut Query<&mut 
 /// the body's middle), `across` wide, `thick` tall: the model's bottom half the piece's
 /// height under the holder.
 #[allow(clippy::too_many_arguments)]
-fn spawn_piece(commands: &mut Commands, models: &mut ModelCtx, b: &mut Built, holder: Entity, path: &str, across: f32, thick: f32) -> Option<()> {
+fn spawn_piece(commands: &mut Commands, models: &mut ModelCtx, b: &mut Table, holder: Entity, path: &str, across: f32, thick: f32) -> Option<()> {
     let pm = models.model(path)?;
     let (lo, hi) = pm.bounds?;
     let wide = (hi.x - lo.x).max(hi.y - lo.y);
@@ -697,7 +709,7 @@ fn money_material(models: &mut ModelCtx, cache: &mut HashMap<String, Handle<NifM
 
 /// A card thrown away leaves to the left, and is gone after this long.
 const GONE_X: f32 = -260.0;
-const GONE_SECONDS: f32 = 0.9;
+pub(crate) const GONE_SECONDS: f32 = 0.9;
 
 pub struct CaravanViewPlugin;
 
@@ -709,30 +721,77 @@ impl Plugin for CaravanViewPlugin {
 
 /// A card drawn: its entities, what it shows, where it is (without the lift) and how it
 /// is turned; thrown away since then.
-struct CardDrawn {
-    root: Entity,
+pub(crate) struct CardDrawn {
+    pub root: Entity,
     front: Entity,
     back: Entity,
     form: fnv_sim::FormId,
     pos: Vec3,
     rot: Quat,
-    gone: Option<f32>,
+    pub gone: Option<f32>,
+    /// Drawn over the world ([`Table::draw_over`]).
+    over: bool,
+}
+
+/// The cards and the money on a table, under an entity whose units are the frame's (x right,
+/// y up the screen, z off the planks): this module's, seen by its camera, or the one that
+/// stands in the room in VR (`vr/caravan_table.rs`).
+pub(crate) struct Table {
+    pub space: Entity,
+    /// What the money lies under: `space`, or a part of it.
+    pub pot_space: Entity,
+    layer: RenderLayers,
+    card_mesh: Handle<Mesh>,
+    pub cards: HashMap<String, CardDrawn>,
+    pub leaving: Vec<CardDrawn>,
+    materials: HashMap<String, Handle<NifMaterial>>,
+    /// The pot's pieces on the table, the pot they show, their meshes by kind.
+    pot: Option<PotDrawn>,
+    money_pot: Option<u32>,
+}
+
+impl Table {
+    pub fn new(meshes: &mut Assets<Mesh>, space: Entity, pot_space: Entity, layer: RenderLayers) -> Table {
+        // A card's rounded outline (`crate::card_shape`): the pictures' own corners are opaque.
+        let card_mesh = meshes.add(crate::card_shape::card_mesh(Vec2::ONE, 0.0, true));
+        Table { space, pot_space, layer, card_mesh, cards: HashMap::new(), leaving: Vec::new(), materials: HashMap::new(), pot: None, money_pot: None }
+    }
+
+    /// Draws the cards `over` picks (by their roots) over the world, as the first-person arms
+    /// are drawn: those held in the player's hand in VR.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn draw_over(&mut self, commands: &mut Commands, models: &mut ModelCtx, s: &Session, over: impl Fn(Entity) -> bool) {
+        for d in self.cards.values_mut().chain(&mut self.leaving) {
+            let want = over(d.root);
+            if std::mem::replace(&mut d.over, want) == want {
+                continue;
+            }
+            for (e, up) in [(d.front, true), (d.back, false)] {
+                let path = card_texture(s, d.form, up);
+                let mut look = material(models, &mut self.materials, &path);
+                if want {
+                    let key = format!("over:{path}");
+                    if !self.materials.contains_key(&key) {
+                        let mut m = models.materials.get(&look).cloned().unwrap_or_default();
+                        m.extension.first_person = true;
+                        m.base.fog_enabled = false;
+                        let m = models.materials.add(m);
+                        self.materials.insert(key.clone(), m);
+                    }
+                    look = self.materials[&key].clone();
+                }
+                commands.entity(e).insert(MeshMaterial3d(look));
+            }
+        }
+    }
 }
 
 struct Built {
     entities: Vec<Entity>,
-    space: Entity,
     camera: Entity,
     planks: Entity,
-    layer: RenderLayers,
-    card_mesh: Handle<Mesh>,
-    cards: HashMap<String, CardDrawn>,
-    leaving: Vec<CardDrawn>,
-    materials: HashMap<String, Handle<NifMaterial>>,
     view_w: f32,
-    /// The pot's pieces on the table, the pot they show, their meshes by kind.
-    pot: Option<PotDrawn>,
-    money_pot: Option<u32>,
+    table: Table,
 }
 
 #[derive(Default)]
@@ -748,7 +807,7 @@ fn frame_scale(view_w: f32) -> f32 {
 }
 
 /// A frame point (its units, y down) on the table (y up).
-fn on_table(p: Vec2) -> Vec2 {
+pub(crate) fn on_table(p: Vec2) -> Vec2 {
     Vec2::new(p.x, -p.y)
 }
 
@@ -765,12 +824,12 @@ fn projection(view_w: f32) -> Projection {
 }
 
 /// A card's small turn, the same each time for its key.
-fn jitter(key: &str) -> f32 {
+pub(crate) fn jitter(key: &str) -> f32 {
     let h = key.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
     ((h % 1000) as f32 / 999.0 * 2.0 - 1.0) * JITTER_DEG
 }
 
-fn turn(key: &str, face_up: bool) -> Quat {
+pub(crate) fn turn(key: &str, face_up: bool) -> Quat {
     let flip = if face_up { Quat::IDENTITY } else { Quat::from_rotation_y(PI) };
     Quat::from_rotation_z(jitter(key).to_radians()) * flip
 }
@@ -809,7 +868,7 @@ fn show(
     mut projections: Query<&mut Projection>,
     mut drawn: Local<Drawn>,
 ) {
-    let session = screen.0.as_ref().filter(|s| s.stage == Stage::Play && s.game.is_some());
+    let session = screen.0.as_ref().filter(|s| s.stage == Stage::Play && s.game.is_some() && !nvf_play::caravan::in_room());
     let Some(s) = session else {
         if let Some(b) = drawn.built.take() {
             for e in b.entities {
@@ -845,11 +904,12 @@ fn show(
     }
     let now = time.elapsed_secs();
     let dt = (time.delta_secs_f64() as f32).clamp(0.0, 0.1);
-    place_cards(&mut commands, &mut models, b, s, now);
-    place_money(&mut commands, &mut models, b, s.bet.pot());
+    let b = &mut b.table;
+    let cards = table_cards(s);
+    place_cards(&mut commands, &mut models, b, s, &cards, now);
+    place_money(&mut commands, &mut models, b, s.bet.pot(), money_ground);
     move_money(&mut models, b, &mut transforms, &mut visible, dt);
     let close = 1.0 - (-SLIDE_RATE * dt).exp();
-    let cards = table_cards(s);
     let goals: HashMap<&str, (Vec3, Quat)> = cards.iter().enumerate().map(|(k, c)| (c.key.as_str(), (target(c, k), turn(&c.key, c.face_up)))).collect();
     for (key, c) in b.cards.iter_mut() {
         let Some(&(goal, rot)) = goals.get(key.as_str()) else { continue };
@@ -886,8 +946,7 @@ fn set(commands: &mut Commands, transforms: &mut Query<&mut Transform>, e: Entit
 
 /// Cards that came and went since the last frame: a card played is the hand's card that
 /// left (it flies from there), a card drawn comes from its side's deck, a card gone leaves.
-fn place_cards(commands: &mut Commands, models: &mut ModelCtx, b: &mut Built, s: &Session, now: f32) {
-    let cards = table_cards(s);
+pub(crate) fn place_cards(commands: &mut Commands, models: &mut ModelCtx, b: &mut Table, s: &Session, cards: &[TableCard], now: f32) {
     let keys: Vec<&str> = cards.iter().map(|c| c.key.as_str()).collect();
     let gone_keys: Vec<String> = b.cards.keys().filter(|k| !keys.contains(&k.as_str())).cloned().collect();
     let mut gone: Vec<(String, CardDrawn)> = gone_keys.into_iter().filter_map(|k| b.cards.remove(&k).map(|c| (k, c))).collect();
@@ -896,7 +955,7 @@ fn place_cards(commands: &mut Commands, models: &mut ModelCtx, b: &mut Built, s:
         let back = material(models, &mut b.materials, &card_texture(s, c.form, false));
         if let Some(d) = b.cards.get_mut(&c.key) {
             if d.form != c.form {
-                d.form = c.form;
+                (d.form, d.over) = (c.form, false);
                 commands.entity(d.front).insert(MeshMaterial3d(face));
                 commands.entity(d.back).insert(MeshMaterial3d(back));
             }
@@ -906,7 +965,8 @@ fn place_cards(commands: &mut Commands, models: &mut ModelCtx, b: &mut Built, s:
         let from_hand = (c.key.starts_with('c')).then(|| gone.iter().position(|(gk, g)| gk.starts_with('h') && g.form == c.form)).flatten();
         let drawn = match from_hand {
             Some(i) => {
-                let (_, d) = gone.swap_remove(i);
+                let (_, mut d) = gone.swap_remove(i);
+                d.over = false;
                 commands.entity(d.front).insert(MeshMaterial3d(face));
                 commands.entity(d.back).insert(MeshMaterial3d(back));
                 d
@@ -926,7 +986,7 @@ fn place_cards(commands: &mut Commands, models: &mut ModelCtx, b: &mut Built, s:
                 let back_e = commands
                     .spawn((Mesh3d(b.card_mesh.clone()), MeshMaterial3d(back), Transform::from_xyz(0.0, 0.0, -0.15).with_rotation(Quat::from_rotation_y(PI)), b.layer.clone(), ChildOf(root)))
                     .id();
-                CardDrawn { root, front, back: back_e, form: c.form, pos, rot, gone: None }
+                CardDrawn { root, front, back: back_e, form: c.form, pos, rot, gone: None, over: false }
             }
         };
         b.cards.insert(c.key.clone(), drawn);
@@ -960,8 +1020,7 @@ fn build(commands: &mut Commands, models: &mut ModelCtx, window: Option<&Window>
             ChildOf(space),
         ))
         .id();
-    // A card's rounded outline (`crate::card_shape`): the pictures' own corners are opaque.
-    let card_mesh = models.meshes.add(crate::card_shape::card_mesh(Vec2::ONE, 0.0, true));
+    let table = Table::new(&mut models.meshes, space, space, layer.clone());
     let size = window.map(|w| Extent3d { width: w.physical_width().max(1), height: w.physical_height().max(1), depth_or_array_layers: 1 }).unwrap_or(Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 });
     let mut image = Image::new_fill(size, TextureDimension::D2, &[0, 0, 0, 255], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
@@ -993,7 +1052,7 @@ fn build(commands: &mut Commands, models: &mut ModelCtx, window: Option<&Window>
         .id();
     commands.insert_resource(CaravanView { image });
     info!("caravan view: the table built ({PLANKS}, normal map {}), view {view_w:.0} wide", if has_normal { "found" } else { "missing" });
-    Some(Built { entities: vec![holder, camera, lamp], space, camera, planks, layer, card_mesh, cards: HashMap::new(), leaving: Vec::new(), materials: HashMap::new(), view_w, pot: None, money_pot: None })
+    Some(Built { entities: vec![holder, camera, lamp], camera, planks, view_w, table })
 }
 
 #[cfg(test)]

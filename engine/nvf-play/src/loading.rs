@@ -732,7 +732,7 @@ fn begin(
         loading.generic_next = false;
         info!("seamless: behind black for {}", destination_text(&destination(&travel, *location)));
         let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
-        commands.spawn((BlackTravel { down: None }, full, BackgroundColor(Color::BLACK), GlobalZIndex(200), bevy::ui::FocusPolicy::Block));
+        commands.spawn((BlackTravel { down: None }, crate::fade::ViewFade, full, BackgroundColor(Color::BLACK), GlobalZIndex(200), bevy::ui::FocusPolicy::Block));
     } else {
         let to = (!std::mem::take(&mut loading.generic_next)).then(|| destination(&travel, *location));
         loading.plain_once = loading.plain_going_out && location.interior.is_some() && travel.destination(*location).interior.is_none();

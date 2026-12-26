@@ -19,8 +19,9 @@
 //! screen.
 //!
 //! On the tonemapped picture after the ambient occlusion, before bloom, sharpening and
-//! the image-space grade and its blur. On the main camera only, while it carries
-//! [`TemporalAa`].
+//! the image-space grade and its blur. On the main camera, and in a headset on the eyes'
+//! (vr/stereo.rs), while they carry [`TemporalAa`]: each is followed by its own pose and its
+//! own part of the view, and its hands are things in the world like any other.
 //!
 //! Turned off while the game runs (the anti-aliasing choice, or a temporal upscaler taking
 //! over: `graphics.rs` `apply`), the camera keeps its render-world entity and Bevy's sync
@@ -31,6 +32,7 @@
 use crate::fly::FlyCam;
 use bevy::core_pipeline::prepass::ViewPrepassTextures;
 use bevy::core_pipeline::tonemapping::tonemapping;
+use bevy::camera::SubCameraView;
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::ecs::schedule::ScheduleConfigs;
 use bevy::ecs::system::ScheduleSystem;
@@ -130,11 +132,15 @@ fn halton(i: u32) -> Vec2 {
     Vec2::new(radical(i, 2), radical(i, 3))
 }
 
-/// The camera's world to clip matrix without jitter, in double precision.
-fn clip_from_world(gt: &GlobalTransform, proj: &Projection) -> DMat4 {
-    let clip_from_view = proj.get_clip_from_view().as_dmat4();
+/// The camera's world to clip matrix without jitter, in double precision; `sub`: the part of
+/// the view it draws (a headset's eye, `Camera::sub_camera_view`).
+fn clip_from_world(gt: &GlobalTransform, proj: &Projection, sub: Option<&SubCameraView>) -> DMat4 {
+    let clip_from_view = sub.map_or_else(|| proj.get_clip_from_view(), |s| proj.get_clip_from_view_for_sub(s)).as_dmat4();
     clip_from_view * gt.to_matrix().as_dmat4().inverse()
 }
+
+/// The cameras the filter can run on: the main one, a headset's eyes and their middles.
+type Followed = Or<(With<FlyCam>, With<crate::vr::stereo::VrEye>, With<crate::vr::fovea::VrInset>)>;
 
 /// Per frame: the next jitter step, the reprojection from this frame to the last, and
 /// whether the history starts over (first frame, camera cut, window resized, a seamless door
@@ -142,33 +148,36 @@ fn clip_from_world(gt: &GlobalTransform, proj: &Projection) -> DMat4 {
 /// [design, #5771]).
 #[allow(clippy::type_complexity)]
 fn follow_camera(
-    mut cams: Query<(&GlobalTransform, &Projection, &Camera, Mut<TemporalAa>, Option<&mut TemporalJitter>), With<FlyCam>>,
+    mut cams: Query<(Entity, &GlobalTransform, &Projection, &Camera, Mut<TemporalAa>, Option<&mut TemporalJitter>, Has<FlyCam>), Followed>,
     swaps: Option<Res<nvf_play::seamless::SwapCount>>,
-    mut last: Local<Option<(DMat4, DVec3, UVec2)>>,
+    mut last: Local<HashMap<Entity, (DMat4, DVec3, UVec2)>>,
     mut step: Local<u32>,
     mut swaps_seen: Local<u32>,
 ) {
     let swaps = swaps.map_or(0, |s| s.0);
     let crossed = std::mem::replace(&mut *swaps_seen, swaps) != swaps;
-    let Ok((gt, proj, camera, mut taa, jitter)) = cams.single_mut() else {
-        *last = None;
+    last.retain(|e, _| cams.contains(*e));
+    if cams.is_empty() {
         return;
-    };
-    let Projection::Perspective(p) = proj else { return };
-    *step = *step % 8 + 1;
-    if let Some(mut j) = jitter {
-        j.offset = halton(*step) - Vec2::splat(0.5);
     }
-    let now = clip_from_world(gt, proj);
-    let pos = gt.translation().as_dvec3();
-    let size = camera.physical_viewport_size().unwrap_or(UVec2::ONE);
-    let (reproject, reset) = match *last {
-        Some((prev, prev_pos, prev_size)) if !crossed && !taa.is_added() && prev_size == size && prev_pos.distance(pos) < CUT_DISTANCE => ((prev * now.inverse()).as_mat4(), 0.0),
-        _ => (Mat4::IDENTITY, 1.0),
-    };
-    *last = Some((now, pos, size));
-    taa.reproject = reproject;
-    taa.params = Vec4::new(p.near, CAMERA_LOCKED, reset, 0.0);
+    *step = *step % 8 + 1;
+    for (entity, gt, proj, camera, mut taa, jitter, main) in &mut cams {
+        let Projection::Perspective(p) = proj else { continue };
+        if let Some(mut j) = jitter {
+            j.offset = halton(*step) - Vec2::splat(0.5);
+        }
+        let now = clip_from_world(gt, proj, camera.sub_camera_view.as_ref());
+        let pos = gt.translation().as_dvec3();
+        let size = camera.physical_viewport_size().unwrap_or(UVec2::ONE);
+        let (reproject, reset) = match last.get(&entity) {
+            Some((prev, prev_pos, prev_size)) if !crossed && !taa.is_added() && *prev_size == size && prev_pos.distance(pos) < CUT_DISTANCE => ((*prev * now.inverse()).as_mat4(), 0.0),
+            _ => (Mat4::IDENTITY, 1.0),
+        };
+        last.insert(entity, (now, pos, size));
+        taa.reproject = reproject;
+        // A headset's hands do not turn with the head: nothing is held to its picture.
+        taa.params = Vec4::new(p.near, if main { CAMERA_LOCKED } else { 0.0 }, reset, 0.0);
+    }
 }
 
 /// The components that turn temporal anti-aliasing on for a camera (with `Msaa::Off`,
@@ -426,11 +435,67 @@ mod tests {
         assert!((mean - Vec2::splat(0.5)).length() < 0.1, "{mean}");
     }
 
+    /// Each eye of a headset is followed by its own pose and its own part of the view: a point
+    /// of the world is found where that eye drew it the frame before.
+    #[test]
+    fn a_headsets_eyes_are_each_followed_through_their_own_view() {
+        use crate::vr::{fovea::VrInset, stereo::VrEye};
+        let mut app = App::new();
+        app.add_systems(Update, follow_camera);
+        let part = |x: f32, w: u32| SubCameraView { full_size: UVec2::new(4000, 4000), offset: Vec2::new(x, 300.0), size: UVec2::new(w, 3000) };
+        let camera = |sub| (Camera { sub_camera_view: sub, ..default() }, Projection::Perspective(PerspectiveProjection { near: 5.0, fov: 1.8, aspect_ratio: 1.0, ..default() }), components());
+        let place = |i: f32, n: f32| GlobalTransform::from(Transform::from_xyz(80_000.0 + 3.0 * i, 40.0 * n, -9_000.0).with_rotation(Quat::from_rotation_y(0.02 * n)));
+        let subs = [None, Some(part(100.0, 3400)), Some(part(500.0, 3400)), Some(part(1300.0, 1200))];
+        let w = app.world_mut();
+        let cams = [
+            w.spawn((FlyCam { yaw: 0.0, pitch: 0.0, speed: 800.0 }, camera(subs[0]))).id(),
+            w.spawn((VrEye(0), camera(subs[1]))).id(),
+            w.spawn((VrEye(1), camera(subs[2]))).id(),
+            w.spawn((VrInset(1), camera(subs[3]))).id(),
+        ];
+        let stranger = w.spawn(camera(None)).id();
+        for n in 0..3 {
+            for (i, &e) in cams.iter().chain([&stranger]).enumerate() {
+                app.world_mut().entity_mut(e).insert(place(i as f32, n as f32));
+            }
+            app.update();
+            // The world camera's copy every frame, as `sync_eyes` makes it.
+            app.world_mut().entity_mut(cams[0]).clone_with_opt_out(cams[1], |b| {
+                b.deny::<(Camera, Projection, GlobalTransform, FlyCam)>();
+            });
+            if n == 0 {
+                assert_eq!(app.world().get::<TemporalAa>(cams[2]).unwrap().params.z, 1.0, "nothing before the first frame");
+            }
+        }
+        app.update();
+        for (i, &e) in cams.iter().enumerate() {
+            let taa = app.world().get::<TemporalAa>(e).unwrap();
+            assert_eq!((taa.params.z, taa.params.y), (0.0, if i == 0 { CAMERA_LOCKED } else { 0.0 }), "camera {i}: its history goes on");
+            assert!(taa.reproject.abs_diff_eq(Mat4::IDENTITY, 1e-3), "camera {i} stands still");
+        }
+        // One more step: the point's place now, carried to where the camera had it before.
+        for (i, &e) in cams.iter().enumerate() {
+            app.world_mut().entity_mut(e).insert(place(i as f32, 3.0));
+        }
+        app.update();
+        let point = DVec3::new(80_100.0, 60.0, -10_500.0);
+        for (i, &e) in cams.iter().enumerate() {
+            let proj = app.world().get::<Projection>(e).unwrap();
+            let at = |n: f32| clip_from_world(&place(i as f32, n), proj, subs[i].as_ref()) * point.extend(1.0);
+            let (now, before) = (at(3.0).as_vec4(), at(2.0).as_vec4());
+            let found = app.world().get::<TemporalAa>(e).unwrap().reproject * (now / now.w);
+            let off = (found.xy() / found.w - before.xy() / before.w).length();
+            assert!(off < 1e-3, "camera {i}: {off}");
+            assert!((now.xy() / now.w - before.xy() / before.w).length() > 0.01, "it did move");
+        }
+        assert_eq!(app.world().get::<TemporalAa>(stranger).unwrap().params.z, 1.0, "no other camera is touched");
+    }
+
     #[test]
     fn reprojection_of_a_still_camera_is_identity() {
         let gt = GlobalTransform::from(Transform::from_xyz(-69000.0, 8900.0, 3500.0).looking_to(Vec3::X, Vec3::Y));
         let proj = Projection::Perspective(PerspectiveProjection { near: 5.0, ..default() });
-        let m = clip_from_world(&gt, &proj);
+        let m = clip_from_world(&gt, &proj, None);
         let r = (m * m.inverse()).as_mat4();
         assert!(r.abs_diff_eq(Mat4::IDENTITY, 1e-5));
     }

@@ -132,6 +132,8 @@ const TAG_AIM: u32 = 40; // + 0 level, + 1 up, + 2 down
 const TAG_GRIP: u32 = 45;
 /// The weapon type's idle clip, its weapon-part tracks only ([`ClipKey::WeaponParts`]).
 const TAG_WEAPON_PARTS: u32 = 46;
+/// The right fingers as the draw clip leaves them ([`ClipKey::DrawnFingers`]).
+const TAG_DRAWN_FINGERS: u32 = 47;
 const TAG_HOLSTER: u32 = 50;
 const TAG_EQUIP: u32 = 60;
 const TAG_ATTACK: u32 = 70; // + 0 level, + 1 up, + 2 down
@@ -701,6 +703,9 @@ enum ClipKey {
     /// The weapon type's idle (`1hmidle.kf`, `sneak1hmidle.kf`) with only its tracks on
     /// weapon parts (`##…` nodes): the Ripper's running chain (#5805).
     WeaponParts(Stance, &'static str),
+    /// The right hand's fingers as the draw clip leaves them, where the aim clip has none
+    /// ([`drawn_fingers_clip`]).
+    DrawnFingers(Stance, &'static str),
     /// The sneaking idle (`sneakmtidle.kf`) with only its `Bip01 NonAccum` track, lifted
     /// over every other clip: the crouch kept under an idle on the first-person rig
     /// ([`crouch_under_idle`], #8917).
@@ -740,6 +745,7 @@ impl ClipKey {
                 let own = (s == Stance::Sneak).then(|| format!("sneak{p}idle.kf"));
                 own.into_iter().chain([format!("{p}idle.kf")]).collect()
             }
+            ClipKey::DrawnFingers(s, p) => equip_clips(s, p, true),
             ClipKey::PipBoyCheck => vec![crate::pipboy_check::GLANCE_CLIP.to_string()],
             ClipKey::Crouch => idle_clips(Stance::Sneak),
             ClipKey::PipBoy(female) => {
@@ -757,6 +763,20 @@ fn other_side(d: Dir) -> Dir {
         Dir::Right => Dir::Left,
         d => d,
     }
+}
+
+/// The end pose of the draw clip's right fingers that the aim clip does not key, over the
+/// arms-down idle, as strong as the aim clip; `None` when it keys them all, as every weapon
+/// type's but the launchers' does [observed: `_1stperson\2hlaim.kf` has the left hand's twelve
+/// finger tracks and none of the right's; `2hlequip.kf` and the body's `2hlaim.kf` have both;
+/// hypothesis: in the game, as for the `Weapon` node, the last clip's pose stays]. The idle's
+/// open hand showed there: out of view on the flat screen, before the eyes in a headset.
+fn drawn_fingers_clip(draw: &Clip, aim: &Clip) -> Option<Clip> {
+    let finger = |n: &str| ["bip01 r finger", "bip01 r thumb"].iter().any(|p| n.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p)));
+    let mut c = tracks_only(draw, |n| finger(n) && !aim.tracks.iter().any(|(a, _)| a.eq_ignore_ascii_case(n)))?;
+    c.priorities.fill(aim.priorities.iter().copied().max().unwrap_or_default());
+    c.start = (c.stop - 0.001).max(c.start);
+    Some(c)
 }
 
 /// `clip` with only its transform tracks on weapon parts (nodes named `##…`), nothing
@@ -1057,6 +1077,19 @@ fn weapon_rest(in_hand: bool, drawn: Option<Transform>, holstered: Option<Transf
 enum View {
     Third,
     First,
+}
+
+impl WeaponPart {
+    /// Whether it hangs under the model's node `name`, or is it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn under(&self, name: &str) -> bool {
+        self.tags.iter().any(|(t, _)| t == name)
+    }
+
+    /// Whether the clips show it, `but` for what they say of that node.
+    fn shown_by_clips(&self, but: Option<&str>) -> bool {
+        !self.never && self.tags.iter().all(|(t, on)| *on || but == Some(t))
+    }
 }
 
 /// One shape of the weapon model.
@@ -1856,6 +1889,12 @@ impl Rig {
                 debug!("player rig: {path} moves {} weapon parts while the weapon is in hand", clip.tracks.len());
                 return Some(Arc::new(ClipInfo::new(path, Arc::new(clip), None)));
             }
+            if let ClipKey::DrawnFingers(stance, prefix) = key {
+                let aim = self.clip(ctx, ClipKey::Aim(stance, prefix, Aim::Level, false))?;
+                let clip = drawn_fingers_clip(ctx.clip(&path)?.as_ref(), &aim.clip)?;
+                info!("player {:?} rig: {} keys no right fingers ({}): they stay as {path} leaves them", self.view, aim.path, clip.tracks.len());
+                return Some(Arc::new(ClipInfo::new(path, Arc::new(clip), None)));
+            }
             // The crouch alone, kept by its file's path too: a RefreshAnimData clears the
             // rig's choices (`apply_anim_overrides`), and a new copy would start a second
             // layer that fades in over the first.
@@ -2016,6 +2055,9 @@ struct Motion {
     /// (`crate::weapon_models`) draws the weapon again.
     weapon_models: [Option<String>; 2],
     prefix: &'static str,
+    /// The weapon's animation type is Thrown (a spear, a knife), not Grenade Throw: both
+    /// move as "1gt".
+    thrown: bool,
     /// The weapon's DNAM Hand Grip ([`Frame::grip`]).
     grip: Option<u8>,
     hands: WeaponHands,
@@ -2047,6 +2089,8 @@ struct Motion {
     seat_settled: bool,
     /// The same: the way the body faced last frame, to turn the view with it.
     seat_facing: Option<f32>,
+    /// On furniture in a headset: the body's turn the view follows ([`headset_seat_heading`]).
+    seat_turn: Option<SeatTurn>,
     /// Lying on a bed in first person: where the view looks in the body's own frame.
     lying: Option<LyingView>,
     /// Getting on or off a bed in first person: the eye was pulled clear of the bed last
@@ -2055,6 +2099,11 @@ struct Motion {
     /// The attack, reload, reload round and spin-up counts last acted on (`WeaponAnim`).
     attacks_seen: u32,
     reloads_seen: u32,
+    /// The weapon's reload clip and its round-by-round opening clip in the rig in view, as
+    /// read this frame (VR's hands read the weapon parts' motion from them, vr/magazine.rs).
+    reload_clips: (Option<Arc<Clip>>, Option<Arc<Clip>>),
+    /// The weapon's attack clip (VR's arming of a grenade or mine plays its sounds).
+    attack_clip: Option<Arc<Clip>>,
     reload_rounds_seen: u32,
     jams_seen: u32,
     spin_ups_seen: u32,
@@ -2156,6 +2205,7 @@ impl Default for Motion {
             weapon_mods: 0,
             weapon_models: [None, None],
             prefix: UNARMED,
+            thrown: false,
             grip: None,
             hands: WeaponHands::default(),
             events: Vec::new(),
@@ -2174,10 +2224,13 @@ impl Default for Motion {
             log_elapsed: 0.0,
             seat_settled: false,
             seat_facing: None,
+            seat_turn: None,
             lying: None,
             bed_eye_pulled: false,
             attacks_seen: 0,
             reloads_seen: 0,
+            reload_clips: (None, None),
+            attack_clip: None,
             reload_rounds_seen: 0,
             jams_seen: 0,
             spin_ups_seen: 0,
@@ -2217,6 +2270,38 @@ impl Default for Motion {
     }
 }
 
+/// How a thrown weapon lies in the right hand as its throw lets go of it
+/// ([`PlayerBody::thrown_grip`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub struct ThrownGrip {
+    /// The weapon's node in the hand bone's frame.
+    pub in_hand: Affine3A,
+    /// How far that, or a part of the weapon the clip moves, is turned in the hand from the
+    /// pose now, radians.
+    pub turn: f32,
+    /// When in the clip, seconds.
+    pub at: f32,
+    /// The parts of the weapon the clip moves, as they are then.
+    pub parts: Vec<(Entity, Transform)>,
+}
+
+/// The first-person rig as [`PlayerBody::first_person_held`] gives it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct HeldRig {
+    pub root: Entity,
+    pub lens: Option<[Entity; 2]>,
+    pub posed_root: Transform,
+    pub weapon: Affine3A,
+    /// The muzzle there (game space), when the weapon model has one.
+    pub muzzle: Option<Vec3>,
+    /// Where the game animates the left hand there (game space): on the weapon when it holds
+    /// it with both hands (vr/input.rs `hold_weapon`, the two-handed grip).
+    pub support: Option<Vec3>,
+    /// The weapon's animation prefix (`AnimType::prefix`: "2hr", "1hp", …; "h2h" unarmed).
+    pub prefix: &'static str,
+}
+
 #[derive(Resource, Default)]
 pub struct PlayerBody {
     /// Draw the body in first person too (`--first-person-body`, the settings page).
@@ -2243,6 +2328,9 @@ pub struct PlayerBody {
     /// and arms came between it and the reels [observed 2026-11-11, test run]. The
     /// body still casts its shadow.
     pub out_of_view: bool,
+    /// The headset's first-person arms and weapon are not drawn now (vr/free_hands.rs: the
+    /// lasers point at a menu, or a script holds the player still).
+    pub hands_away: bool,
     /// What a conversation's close-up asks of the body this frame ([`TalkZoom`], set by
     /// [`sense_dialogue_zoom`]).
     talk: TalkZoom,
@@ -2610,6 +2698,141 @@ impl PlayerBody {
     }
 }
 
+/// What the VR hands ask of the first-person body and the weapon in it (vr/).
+#[cfg_attr(not(windows), allow(dead_code))]
+impl PlayerBody {
+    /// VR (vr/input.rs `hold_weapon`): the first-person rig as posed this frame, while it has
+    /// a weapon node: its root, the lens nodes above it, where [`pose_rig`] placed the root and
+    /// the weapon node there (both game space).
+    pub fn first_person_held(&self) -> Option<HeldRig> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        let posed_root = rig.posed_root?;
+        let support = rig.animator.skel.by_name.get("Bip01 L Hand").map(|&b| (affine(posed_root) * rig.animator.model_space(b)).translation.into());
+        Some(HeldRig { root: rig.root, lens: rig.lens, posed_root, weapon: rig.weapon_node_at(posed_root, &[])?, muzzle: rig.muzzle_at(posed_root), support, prefix: self.motion.prefix })
+    }
+
+    /// VR's camera screen (vr/camera_screen.rs): the entity the first-person weapon's
+    /// shapes hang from.
+    pub fn first_person_weapon_node(&self) -> Option<Entity> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        rig.animator.nodes.get(rig.weapon_node?).copied()
+    }
+
+    /// VR's hands (vr/magazine.rs): the first-person weapon's shapes under its node `name`,
+    /// each with whether the clips show it now, and whether they would if they showed `name`.
+    pub fn first_person_shapes_under(&self, name: &str) -> Vec<(Entity, bool, bool)> {
+        let Some(rig) = self.body.as_ref().and_then(|b| b.first.as_ref()) else { return Vec::new() };
+        rig.weapon_parts.iter().filter(|p| p.under(name)).map(|p| (p.entity, p.shown_by_clips(None), p.shown_by_clips(Some(name)))).collect()
+    }
+
+    /// VR's hands (vr/magazine.rs): the weapon's reload clip and, for one loaded round by
+    /// round, its opening clip, in the rig in view.
+    pub fn reload_clips(&self) -> (Option<Arc<Clip>>, Option<Arc<Clip>>) {
+        self.motion.reload_clips.clone()
+    }
+
+    /// VR's arming of a grenade or mine (vr/throw_arm.rs): the weapon's attack clip.
+    pub fn attack_clip(&self) -> Option<Arc<Clip>> {
+        self.motion.attack_clip.clone()
+    }
+
+    /// VR (vr/input.rs `hold_weapon`): how the attack clip's right hand holds a thrown weapon
+    /// as it lets go of it (its release key, else its hit key, else its end), every node on
+    /// the way to the root posed by its own track then (Reborn's `vrReadThrownGrip`).
+    #[cfg(windows)]
+    pub fn thrown_grip(&self) -> Option<ThrownGrip> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        let clip = self.motion.attack_clip.as_ref()?;
+        let a = &rig.animator;
+        let (hand, parent, weapon) = (*a.skel.by_name.get("Bip01 R Hand")?, rig.weapon_parent?, rig.weapon_node?);
+        let key = |name: &str| clip.text_keys.iter().find(|(_, k)| k.trim().eq_ignore_ascii_case(name)).map(|(t, _)| *t);
+        let at = key("release").or_else(|| key("hit")).unwrap_or(clip.stop);
+        let tracks: HashMap<String, &Arc<fnv_nif::anim::TransformTrack>> = clip.tracks.iter().map(|(n, t)| (n.to_ascii_lowercase(), t)).collect();
+        let posed = |name: &str, now: Transform| tracks.get(&name.to_ascii_lowercase()).map(|t| crate::vr::magazine::pose_at(t, at, now));
+        let names: HashMap<usize, &str> = a.skel.by_name.iter().map(|(n, &b)| (b, n.as_str())).collect();
+        let local = |b: usize| names.get(&b).and_then(|n| posed(n, a.locals[b])).unwrap_or(a.locals[b]);
+        let released = |bone: usize| {
+            let (mut m, mut cur) = (Affine3A::IDENTITY, Some(bone));
+            for _ in 0..256 {
+                let Some(b) = cur.filter(|&b| b > 0) else { break };
+                m = affine(local(b)) * m;
+                cur = a.skel.parents[b];
+            }
+            m
+        };
+        let in_hand = released(hand).inverse() * released(parent) * affine(local(weapon));
+        let now = a.model_space(hand).inverse() * a.model_space(parent) * affine(a.locals[weapon]);
+        let turn_of = |m: Affine3A| m.to_scale_rotation_translation().1;
+        let mut turn = turn_of(now).angle_between(turn_of(in_hand));
+        let mut parts = Vec::new();
+        for (k, x) in a.extra_nodes().iter().enumerate() {
+            let held = a.extra_local(k).unwrap_or(x.bind);
+            if let Some(p) = posed(&x.name, held) {
+                turn = turn.max((turn_of(now) * held.rotation).angle_between(turn_of(in_hand) * p.rotation));
+                parts.push((x.entity, p));
+            }
+        }
+        Some(ThrownGrip { in_hand, turn, at, parts })
+    }
+
+    /// The weapon held in the right hand as `grip`: its node's entity and its transform under
+    /// its parent as the arms are posed now, and the weapon's place (game space, as
+    /// [`HeldRig::weapon`]).
+    pub fn regripped(&self, grip: &ThrownGrip) -> Option<(Entity, Transform, Affine3A)> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        let a = &rig.animator;
+        let (hand, parent, weapon) = (*a.skel.by_name.get("Bip01 R Hand")?, rig.weapon_parent?, rig.weapon_node?);
+        let node = a.model_space(hand) * grip.in_hand;
+        let local = Transform::from_matrix(Mat4::from(a.model_space(parent).inverse() * node));
+        Some((*a.nodes.get(weapon)?, local, affine(rig.posed_root?) * node))
+    }
+
+    /// The equipped weapon's animation prefix, drawn or not ("h2h" with none; VR's holsters,
+    /// vr/hands.rs).
+    pub fn weapon_prefix(&self) -> &'static str {
+        self.motion.prefix
+    }
+
+    /// The equipped weapon is thrown as it is (a spear, a knife), not a grenade or a mine
+    /// (VR's vr/throw_arm.rs).
+    pub fn weapon_thrown(&self) -> bool {
+        self.motion.thrown
+    }
+
+    /// The first-person arms' bone `name`'s entity (VR's finger curls, vr/fingers.rs).
+    pub fn first_person_node(&self, name: &str) -> Option<Entity> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        rig.animator.skel.by_name.get(name).and_then(|&b| rig.animator.nodes.get(b).copied())
+    }
+
+    /// VR's hands (vr/free_hands.rs): the first-person rig's root, the lens nodes above it
+    /// and where [`pose_rig`] placed the root this frame (game space), with or without a
+    /// weapon in the hand.
+    #[allow(clippy::type_complexity)]
+    pub fn first_person_placed(&self) -> Option<(Entity, Option<[Entity; 2]>, Transform, Option<Entity>)> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        Some((rig.root, rig.lens, rig.posed_root?, rig.weapon_model))
+    }
+
+    /// VR's hands (vr/free_hands.rs): a first-person bone `name`'s entity, its pose in the
+    /// rig root's frame as animated this frame, and its parent's (the root's frame).
+    pub fn first_person_bone(&self, name: &str) -> Option<(Entity, Affine3A, Affine3A)> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        let a = &rig.animator;
+        let &b = a.skel.by_name.get(name)?;
+        let parent = a.skel.parents.get(b).copied().flatten().map_or(Affine3A::IDENTITY, |p| a.model_space(p));
+        Some((*a.nodes.get(b)?, a.model_space(b), parent))
+    }
+
+    /// The first-person arms' bones by entity: their names (VR's sleeve cut,
+    /// vr/free_hands.rs; the bone entities carry no `Name`).
+    pub fn first_person_bone_names(&self) -> Option<std::collections::HashMap<Entity, String>> {
+        let rig = self.body.as_ref()?.first.as_ref()?;
+        let a = &rig.animator;
+        Some(a.skel.by_name.iter().filter_map(|(n, &b)| Some((*a.nodes.get(b)?, n.clone()))).collect())
+    }
+}
+
 /// Seconds the first-person arms take to ease onto a looping clip again after its seam
 /// (95%) [design: the owner's sixth playtest, 2026-11-14, the idle's
 /// hitch every 2.5 s].
@@ -2834,6 +3057,7 @@ impl Plugin for PlayerBodyPlugin {
             .add_message::<crate::anim_sounds::PlayerFootstep>()
             .add_systems(Update, (collect_blows, collect_footsteps).in_set(nvf_play::player::BodySet).before(drive_body))
             .init_resource::<crate::script_sequences::PlayerSequences>()
+            .init_resource::<HandFuse>()
             .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
             .add_systems(Update, toggle_iron_sights)
             .add_systems(PostUpdate, sync_dialogue_rig_visibility.before(VisibilitySystems::VisibilityPropagate))
@@ -3264,7 +3488,9 @@ fn ensure_body(
     m.weapon = weapon;
     m.weapon_mods = weapon_mods;
     m.weapon_models = drawn.map(|d| d.map(str::to_string));
-    m.prefix = w.and_then(|w| w.anim_type.as_deref()).and_then(AnimType::from_name).map_or(UNARMED, AnimType::prefix);
+    let anim_type = w.and_then(|w| w.anim_type.as_deref()).and_then(AnimType::from_name);
+    m.prefix = anim_type.map_or(UNARMED, AnimType::prefix);
+    m.thrown = anim_type == Some(AnimType::Thrown);
     m.grip = w.and_then(|w| w.grip);
     info!("player weapon: {}, animations {}", weapon.map_or("none (fists)".to_string(), |w| w.to_string()), m.prefix);
     if weapon.is_some() {
@@ -4009,6 +4235,25 @@ fn biped_part_slots(actors: &fnv_actor::ActorForms, part: &fnv_actor::resolve::P
     }
 }
 
+/// The draw and holster clips play at once (VR, vr/weapon_drawn.rs: the weapon is held in
+/// the hand, the clips only delay the first shot) [observed: the fork owner's FNVVR fork,
+/// vr_weapon_drawn.h].
+pub static INSTANT_EQUIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How much faster than their own rate the clips play then: over in a frame.
+const INSTANT_EQUIP_RATE: f32 = 1000.0;
+
+/// The Pip-Boy's biped slot (as `nvf_play::pipboy` `PIPBOY_SLOT`).
+const PIPBOY_SLOT: u32 = 1 << 6;
+
+/// A shape of the first-person arms: the CPU copy of its mesh (the drawn one keeps no CPU
+/// data) and whether it is the Pip-Boy's.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Component, Clone)]
+pub struct FirstPersonShape {
+    pub cpu: Arc<Mesh>,
+    pub pipboy: bool,
+}
+
 /// Render visibility of a player mesh under the script's slot mask. The ordinary
 /// visibility remains writable by the NIF mirror and the Pip-Boy lights while masked.
 #[derive(Component)]
@@ -4241,6 +4486,12 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         // player's.
         for e in &spawned.drawn {
             commands.entity(*e).insert((RenderLayers::layer(ARMS_LAYER), crate::pipboy_ready::PipBoyShape));
+        }
+        // The shapes' CPU copies, for VR's sleeve cut (vr/free_hands.rs `gather_arms`).
+        // The Pip-Boy: its slot, or a part with the Pip-Boy's own shapes (pipboy_arm.rs).
+        let pipboy: Vec<bool> = uses.iter().enumerate().map(|(p, u)| slots.get(p).is_some_and(|s| s & PIPBOY_SLOT != 0) || u.part.shapes.iter().any(|s| s.name.as_deref().and_then(crate::pipboy_arm::part).is_some())).collect();
+        for ((&e, &p), &s) in spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of) {
+            commands.entity(e).insert(FirstPersonShape { cpu: uses[p].part.shapes[s].cpu.clone(), pipboy: pipboy[p] });
         }
         for ((&e, &p), &s) in spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of) {
             let shape = &uses[p].part.shapes[s];
@@ -4830,6 +5081,10 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
                 if let Some(c) = rig.clip(ctx, ClipKey::Aim(f.stance, f.prefix, aim, sights_clips)) {
                     want.push((c, TAG_AIM + i as u32, w, Mode::Loop));
                 }
+            }
+            // Only in a headset: the flat view never shows these fingers.
+            if let Some(c) = (rig.view == View::First && nvf_play::headset_texts::is_run()).then(|| rig.clip(ctx, ClipKey::DrawnFingers(f.stance, f.prefix))).flatten() {
+                want.push((c, TAG_DRAWN_FINGERS, 1.0, Mode::Loop));
             }
             // The weapon type's idle, its weapon-part tracks only, going round under the
             // rest: the Ripper's chain runs while it is in hand [observed: `1hmidle.kf`
@@ -5730,9 +5985,21 @@ fn seated_heading(heading: f32, facing: f32, settled: &mut bool, dt: f32) -> (f3
 /// `heading`: the root's, turned by the bone's turn about the vertical since the bind
 /// pose (the clips of getting on furniture turn the body inside the rig).
 fn bone_heading(rig: &Rig, b: usize, heading: f32) -> f32 {
-    let a = &rig.animator;
-    let forward = a.model_space(b).matrix3 * a.skel.bind_world[b].matrix3.inverse() * Vec3A::Y;
+    let forward = bone_forward(rig, b);
     heading + forward.x.atan2(forward.y)
+}
+
+/// The way bone `b` faces in the rig, as the root faces +Y.
+fn bone_forward(rig: &Rig, b: usize) -> Vec3A {
+    let a = &rig.animator;
+    a.model_space(b).matrix3 * a.skel.bind_world[b].matrix3.inverse() * Vec3A::Y
+}
+
+/// [`bone_heading`], or none while the bone faces so far up or down that its heading says
+/// nothing (a body lying on its back).
+fn level_heading(rig: &Rig, b: usize, heading: f32) -> Option<f32> {
+    let forward = bone_forward(rig, b);
+    (forward.truncate().length() > 0.5).then(|| heading + forward.x.atan2(forward.y))
 }
 
 /// How bone `b` of the posed rig is turned in game space since the bind pose, the rig's
@@ -5971,7 +6238,7 @@ fn sync_dialogue_rig_visibility(body: Res<PlayerBody>, script: Option<Res<Script
     let Some([lens, _]) = body.body.as_ref().and_then(|b| b.first.as_ref()).and_then(|f| f.lens) else { return };
     let Ok(mut visible) = visibility.get_mut(lens) else { return };
     let talking = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.dialogue.is_some());
-    if visible.set_if_neq(if talking { Visibility::Hidden } else { Visibility::Inherited }) {
+    if visible.set_if_neq(if talking || body.hands_away { Visibility::Hidden } else { Visibility::Inherited }) {
         debug!("player body: dialogue {} first-person rig (weapon {:?})", if talking { "hides" } else { "releases" }, body.motion.hands.phase);
     }
 }
@@ -6156,6 +6423,43 @@ fn seated_view(heading: f32, pitch: f32, facing: f32, last: Option<f32>, settled
     };
     let (heading, within) = seated_heading(heading, facing, settled, dt);
     (heading, pitch.max(-NECK_DOWN), within)
+}
+
+/// How the view of a headset follows a body on furniture ([`headset_seat_heading`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SeatTurn {
+    /// The way the body faces, softened ([`SEAT_SOFTNESS`]).
+    facing: f32,
+    /// What the view still has to come round by.
+    left: f32,
+}
+
+/// In a headset the view on furniture turns with the body, this softly (seconds until about a
+/// third of a difference is left): the body's small movements are not turns [observed: the
+/// user's FNVVR fork, vr_body_view.cpp `BodySoftness`].
+const SEAT_SOFTNESS: f32 = 0.1;
+
+/// The view's heading on furniture in a headset, one frame: it takes the changes of the way
+/// the body faces and otherwise stays the wearer's, whose head turns as far as it likes and
+/// whose look up and down is their own [observed: the fork owner's FNVVR fork, CHANGELOG "Sitting
+/// down": "the view turns with the body, wherever you stand in your room"; vr_game_space.h
+/// `VrViewHeading`]. `facing` is none while the body looks straight up (lying): nothing turns
+/// then. A view that starts further round than a neck turns ([`NECK_TURN`]; a chair used from
+/// behind) comes round to the body's front on the way down, instead of ending up before the
+/// chair's back [design; observed: rig 2026-12-24].
+fn headset_seat_heading(heading: f32, facing: Option<f32>, turn: &mut Option<SeatTurn>, dt: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let wrapped = |a: f32| (a + PI).rem_euclid(TAU) - PI;
+    let Some(facing) = facing else { return heading };
+    let t = turn.get_or_insert_with(|| {
+        let off = wrapped(heading - facing);
+        SeatTurn { facing, left: if off.abs() > NECK_TURN { off } else { 0.0 } }
+    });
+    let step = wrapped(facing - t.facing) * (1.0 - (-dt / SEAT_SOFTNESS).exp());
+    t.facing = (t.facing + step).rem_euclid(TAU);
+    let back = t.left.clamp(-NECK_RETURN_RATE * dt, NECK_RETURN_RATE * dt);
+    t.left -= back;
+    (heading + step - back).rem_euclid(TAU)
 }
 
 /// One frame of the view of a body on a bed ([`lying_view`]) for the player's heading and
@@ -6343,15 +6647,26 @@ fn apply_idle_view(player: &mut Player, idle_view: &mut Option<Quat>, view: Opti
     }
 }
 
-fn drive_weapon_emitters(state: Res<PlayerBody>, mut emitters: Query<&mut crate::particles::ModelEmitter>) {
+/// VR: the fuse of the dynamite in the first-person hand is the player's own to light
+/// (vr/throw_parts.rs), whatever the clips say: `None` for no such weapon, else out or
+/// sparking, so many a second.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq)]
+pub struct HandFuse(pub Option<Option<f32>>);
+
+fn drive_weapon_emitters(state: Res<PlayerBody>, fuse: Res<HandFuse>, mut emitters: Query<&mut crate::particles::ModelEmitter>) {
     let Some(body) = state.body.as_ref() else { return };
     let first_seen = body.first.as_ref().is_some_and(|f| f.shown == Some(true));
     let third_seen = body.third.seen.is_some_and(|s| s.body && s.weapon);
     for (rig, seen) in std::iter::once((&body.third, third_seen)).chain(body.first.as_ref().map(|f| (f, first_seen))) {
+        let by_hand = fuse.0.filter(|_| rig.view == View::First);
         let Some((holder, names)) = &rig.weapon_emitter else { continue };
         let Ok(mut em) = emitters.get_mut(*holder) else { continue };
         let mut on: HashMap<String, Option<f32>> = HashMap::new();
         for name in names.iter().filter(|_| seen) {
+            if let Some(lit) = by_hand {
+                on.extend(lit.map(|rate| (name.clone(), Some(rate))));
+                continue;
+            }
             if rig.animator.visible(name) == Some(false) {
                 continue;
             }
@@ -6412,7 +6727,7 @@ fn drive_body(
         (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, (Option<Res<crate::scope_view::ScopeCompositeTargets>>, Option<Res<nvf_play::codemod_p3c::Phase3cBridge>>), Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
         (Res<crate::weapon_lower::Ahead>, ResMut<nvf_play::player::Lunge>, Option<Res<nvf_play::console::ShowFirstPerson>>, Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::inertia::MovementInertia>>, Option<ResMut<PlayerBlows>>, Option<Res<nvf_play::photo_mode::PhotoMode>>),
     ),
-    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_play::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_play::codemod_p4a::RootMotionOverride>>)),
+    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod, headset)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_play::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_play::codemod_p4a::RootMotionOverride>>, Option<Res<nvf_play::player::HeadsetView>>)),
 ) {
     let state = &mut *state;
     // Third-person body motion's main switch, said at the start and when it changes.
@@ -6598,7 +6913,20 @@ fn drive_body(
         let pelvis = body.third.animator.skel.by_name.get("Bip01 Pelvis").copied();
         // A body on a bed: the frame it lies in is its pelvis's.
         let lying = o.lying.then(|| pelvis.map_or(root.rotation, |b| bone_turn(&body.third, b, o.heading)));
-        let own_body = if let (Some(frame), false) = (lying, third_view) {
+        let own_body = if headset.is_some() && !third_view {
+            // In a headset the body is always seen on furniture, all but its head, and the
+            // eyes are its head's; the view turns with it and is the wearer's besides, level
+            // ([`headset_seat_heading`]).
+            m.seat_settled = false;
+            m.seat_facing = None;
+            m.lying = None;
+            let facing = pelvis.and_then(|b| level_heading(&body.third, b, o.heading));
+            if m.seat_turn.is_none() {
+                info!("player view: on furniture in the headset: the eyes are the body's, the view turns with it");
+            }
+            player.heading = headset_seat_heading(player.heading, facing, &mut m.seat_turn, dt);
+            true
+        } else if let (Some(frame), false) = (lying, third_view) {
             // Lying down: the view is the lying body's, drawn or not ([`lying_view`]),
             // but in a conversation's close-up ([`lying_frame`], [`TalkZoom::view`]).
             let third = &body.third;
@@ -6690,6 +7018,7 @@ fn drive_body(
     }
     m.seat_settled = false;
     m.seat_facing = None;
+    m.seat_turn = None;
     m.lying = None;
     // The weapon: draw and holster, timed by the clips of the rig in view.
     let prefix = m.prefix;
@@ -6702,7 +7031,8 @@ fn drive_body(
     // times the player's Agility (the original's), or with Weapon Handling the weapon's
     // weight and the attributes by its class (`nvf_play::inertia::MovementInertia::equip_rate`).
     let equip_pace = inertia.as_deref().map_or(1.0, |i| i.equip_rate());
-    let eq = if anim.equip_rate > 0.0 { anim.equip_rate } else { 1.0 } * equip_pace;
+    let instant = if INSTANT_EQUIP.load(std::sync::atomic::Ordering::Relaxed) { INSTANT_EQUIP_RATE } else { 1.0 };
+    let eq = if anim.equip_rate > 0.0 { anim.equip_rate } else { 1.0 } * equip_pace * instant;
     // With movement inertia the clip is played along its curve (`equip_curve`, `Frame::equip_at`):
     // the weapon changes hands when the curve reaches the clip's own moment for it.
     let warped = inertia.as_deref().is_some_and(|i| i.smooth_hands());
@@ -6770,6 +7100,8 @@ fn drive_body(
         attack_clip.as_ref().and_then(|c| c.keys.attach),
     );
     anim.timing.jam_len = jam_len;
+    m.reload_clips = (reload_clip.as_ref().map(|c| c.clip.clone()), reload_open.as_ref().map(|c| c.clip.clone()));
+    m.attack_clip = attack_clip.as_ref().map(|c| c.clip.clone());
     anim.ejects_on_key = attack_clip.as_ref().is_some_and(|c| c.keys.eject.is_some());
     anim.timed = Some(attack.to_string());
     anim.ready = m.hands.phase == WeaponPhase::Drawn && m.hands.in_hand;
@@ -7139,12 +7471,15 @@ fn drive_body(
             sprint: sprint_share,
             winded: if advanced && state.head_bob { winded } else { 0.0 },
         });
+        // A headset's view is the wearer's head: no bob, breath, landing dip or shot's nudge
+        // moves it (`nvf_play::player::HeadsetView`).
+        let o = if headset.is_some() { Vec3::ZERO } else { o };
         at = [at[0] + o.x, at[1] + o.y, at[2] + o.z];
         moved[1] = o != Vec3::ZERO;
     }
     // A code mod's dip of the first-person view (a slide's, `motion-out.view`): the whole
     // arms rig lower, as the head bob moves it, and rolled below with the sprint's roll.
-    let mod_view = root_by_mod.as_deref().and_then(|r| r.player_view).filter(|_| !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none());
+    let mod_view = root_by_mod.as_deref().and_then(|r| r.player_view).filter(|_| !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none() && headset.is_none());
     if let Some([drop, _]) = mod_view {
         at[2] -= drop;
     }
@@ -7514,7 +7849,7 @@ fn drive_body(
                     *on = v;
                 }
             }
-            let shown = !p.never && p.tags.iter().all(|(_, on)| *on);
+            let shown = p.shown_by_clips(None);
             if p.shown != Some(shown) {
                 if let Ok(mut v) = visibility.get_mut(p.entity) {
                     *v = if shown { Visibility::Inherited } else { Visibility::Hidden };
@@ -7573,7 +7908,7 @@ fn drive_body(
     // Nor while the classic VATS style chooses targets: the view is on the target alone
     // [observed: the owner's screenshots of the original's VATS, 2026-11-10, no arms or
     // weapon in the picture].
-    let targeting = vats.is_some_and(|v| v.classic_target().is_some());
+    let targeting = vats.is_some_and(|v| v.hides_arms());
     // Nor the body drawn in first person in a conversation's close-up ([`TalkZoom::hides`]).
     let own_hidden = talk.hides(frame.upright);
     note_own_hidden(&mut state.own_hidden, own_hidden);
@@ -8695,6 +9030,53 @@ mod tests {
     }
 
     #[test]
+    fn a_part_the_clips_hide_can_be_shown_in_the_hand() {
+        let part = |tags: &[(&str, bool)], never| WeaponPart { entity: Entity::PLACEHOLDER, tags: tags.iter().map(|(t, on)| (t.to_string(), *on)).collect(), on_bone: false, never, shown: None };
+        // A speed loader, which only the reload clip shows.
+        let loader = part(&[("##SpeedLoader", false), ("##SpeedLoader:0", true)], false);
+        assert!(loader.under("##SpeedLoader") && !loader.under("##swmCrane"));
+        assert!(!loader.shown_by_clips(None) && loader.shown_by_clips(Some("##SpeedLoader")));
+        // What hides it besides stays hidden.
+        assert!(!part(&[("##SpeedLoader", false), ("##Gun", false)], false).shown_by_clips(Some("##SpeedLoader")));
+        assert!(!part(&[("##SpeedLoader", false)], true).shown_by_clips(Some("##SpeedLoader")));
+    }
+
+    #[test]
+    fn the_right_fingers_an_aim_clip_leaves_out_stay_as_drawn() {
+        use fnv_nif::anim::{Channel, TransformTrack};
+        let clip = |names: &[&str], priority: i32| Clip {
+            name: "Aim".into(),
+            start: 0.0,
+            stop: 1.0,
+            frequency: 1.0,
+            cycle_type: 0,
+            tracks: names
+                .iter()
+                .map(|n| ((*n).into(), Arc::new(TransformTrack { translation: Channel::Static(None), rotation: Channel::Static(None), euler: None, scale: Channel::Static(None), per_cycle: None })))
+                .collect(),
+            priorities: vec![priority; names.len()],
+            skipped: 0,
+            accum_root: None,
+            text_keys: vec![(0.0, "start".into())],
+            visibility: Vec::new(),
+            emitters: Vec::new(),
+            materials: Vec::new(),
+            lights: Vec::new(),
+            free: Vec::new(),
+            free_visibility: Vec::new(),
+        };
+        let draw = clip(&["Bip01 R Hand", "Bip01 R Finger0", "Bip01 R Finger11", "Bip01 L Finger0", "Weapon"], 40);
+        // The launchers' aim clip: the left fingers only.
+        let c = drawn_fingers_clip(&draw, &clip(&["Bip01 R Hand", "Bip01 L Finger0"], 30)).unwrap();
+        assert_eq!(c.tracks.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Bip01 R Finger0", "Bip01 R Finger11"]);
+        assert_eq!(c.priorities, [30, 30], "as strong as the aim clip, under the draw, shots and reloads");
+        assert!(c.start > 0.99 && c.start < c.stop, "the draw clip's end pose");
+        assert!(c.text_keys.is_empty(), "no sound or event of the draw again");
+        // Every other weapon type's aim clip has them all.
+        assert!(drawn_fingers_clip(&draw, &clip(&["bip01 r finger0", "Bip01 R Finger11"], 30)).is_none());
+    }
+
+    #[test]
     fn pipboy_clip_timing_reads_authored_hit_and_stop_durations() {
         use nvf_play::pipboy::{CLIP_SECONDS, HOLD_SECONDS, PipBoyTiming};
         let vanilla = Clip {
@@ -9308,6 +9690,30 @@ mod tests {
         assert!((half.angle_between(body) - half.angle_between(plain)).abs() < 1e-3, "half way");
         assert!(body.slerp(plain, 0.25).angle_between(at(0.25).unwrap()) < 1e-3);
         assert_eq!(TalkZoom { aim: true, blend: 0.5 }.view(None, heading, pitch), None, "no body view: the heading and pitch's");
+    }
+
+    #[test]
+    fn in_a_headset_the_view_turns_with_the_body_on_furniture() {
+        let deg = |d: f32| d.to_radians();
+        let off = |a: f32, b: f32| ((a - b + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI).abs();
+        let dt = 1.0 / 90.0;
+        // Facing the chair, 20 degrees beside the body's front: the body turns half round to
+        // sit, and the view with it, the 20 degrees kept.
+        let (mut h, mut turn) = (deg(20.0), None);
+        for i in 0..270 {
+            h = headset_seat_heading(h, Some(deg((i as f32).min(180.0))), &mut turn, dt);
+        }
+        assert!(off(h, deg(200.0)) < deg(0.5), "{}", h.to_degrees());
+        // The head turned as far as it likes: nothing pulls it back.
+        assert!(off(headset_seat_heading(deg(80.0), Some(deg(180.0)), &mut turn, dt), deg(80.0)) < deg(0.5));
+        // The body looks straight up (lying): the view stays.
+        assert_eq!(headset_seat_heading(1.0, None, &mut turn, dt), 1.0);
+        // The chair used from behind: the view comes round to the body's front.
+        let (mut h, mut turn) = (deg(10.0), None);
+        for _ in 0..180 {
+            h = headset_seat_heading(h, Some(deg(190.0)), &mut turn, dt);
+        }
+        assert!(off(h, deg(190.0)) < deg(0.5), "{}", h.to_degrees());
     }
 
     #[test]

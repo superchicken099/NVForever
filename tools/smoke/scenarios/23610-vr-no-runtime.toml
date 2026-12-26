@@ -1,0 +1,28 @@
+# The headset itself needs a runtime and a person (docs/design/vr.md lists the test aids for a
+# simulated one); this holds what every machine can check: asked for VR with no runtime to be
+# found, the game says so and plays on the monitor.
+[[scenario]]
+name = "vr-no-runtime"
+source = "[design] docs/design/vr.md: --vr with an OpenXR runtime manifest that is not there logs why and starts the flat game, with none of VR's systems added"
+areas = ["main-menu", "vr"]
+paths = [
+  "engine/nvforever/src/vr/**",
+  "engine/nvf-assets/src/first_person_depth_vr.wesl",
+  "engine/nvf-play/src/hand_grab.rs",
+  "engine/nvf-play/src/hand_melee.rs",
+  "engine/nvf-play/src/head_follow.rs",
+  "engine/nvf-play/src/headset_texts.rs",
+  "engine/nvf-play/src/panel_sight.rs",
+  "engine/nvf-play/src/terminal/console_page.rs",
+  "crates/fnv-phys/src/hands.rs",
+  "engine/vendor/winit/src/platform_impl/windows/modeless.rs",
+]
+platforms = ["windows"]
+env = { NVFOREVER_HOME = "vr-no-runtime-home", XR_RUNTIME_JSON = "no-openxr-runtime-here.json" }
+args = ["--vr", "--play", "--menu", "--no-voice"]
+run_seconds = 8
+order = [[
+  { re = 'VR: not started: no-openxr-runtime-here\.json: ', label = "says why VR did not start" },
+  { re = 'main menu: open \(', label = "the main menu opens on the monitor" },
+]]
+expect = [{ re = 'VR: session state', count = 0, label = "no headset session" }]

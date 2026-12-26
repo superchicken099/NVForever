@@ -1207,7 +1207,10 @@ fn entries(mods: bool, help: bool, console: bool, coop: bool) -> Vec<Entry> {
     v.push(Entry::Settings);
     if console {
         v.push(Entry::Console);
-    } else if help {
+    }
+    // The tweak puts the console in Help's place; in a headset, which has no key for the
+    // console, it is there besides (FNVVR Reborn's Console button in the Settings list).
+    if help && (!console || crate::headset_texts::is_run()) {
         v.push(Entry::Help);
     }
     if mods {
@@ -1356,6 +1359,8 @@ const VERTICAL_ROW: &str = "Vertical Sensitivity";
 /// Distance 0% pixel velocity matching while aiming down the sights or through a scope.
 const AIM_PIXEL_VELOCITY_ROW: &str = "Match Hip-Fire Speed";
 const AIM_PIXEL_VELOCITY_GREYED: &str = "Match Hip-Fire Speed is on.";
+/// Why the device cannot be chosen in a headset (`crate::bindings::Bindings::flat_device`).
+const HEADSET_GREYED: &str = "In VR the headset's controllers are used.";
 /// The Controls tab's slider under Pixel Velocity Match, each device's own: the look
 /// while aiming down the sights or through a scope [design: owner 2026-11-15].
 const AIM_ROW: &str = "Aim Sensitivity";
@@ -2093,6 +2098,8 @@ struct Drawn {
     vertical: f32,
     /// Whether Pixel Velocity Match (Monitor Distance 0%) is on for the device in use.
     aim_pixel_velocity: bool,
+    /// A headset's controllers work the controls (`crate::bindings::Bindings::flat_device`).
+    headset: bool,
     /// The device in use's Aim Sensitivity, a multiple of its unzoomed look.
     aim: f32,
     /// The settings page's (or the load page's) first row shown ([`PauseView::scroll`]).
@@ -2158,6 +2165,7 @@ impl Drawn {
     fn control_greyed(&self, c: ControlRow) -> Option<&'static str> {
         match c {
             ControlRow::AimSensitivity(_) if self.aim_pixel_velocity => Some(AIM_PIXEL_VELOCITY_GREYED),
+            ControlRow::Device | ControlRow::AutomaticInput if self.headset => Some(HEADSET_GREYED),
             ControlRow::Binding(k, _) => {
                 let at = crate::bindings::GAME_CONTROLS.iter().position(|(x, _, _)| *x == k)?;
                 self.controls_greyed.get(at).copied().flatten()
@@ -4599,6 +4607,7 @@ fn act_on_row(id: RowId, action: RowAction, settings: &Settings, launch: Option<
             }
         }
         RowId::Control(c) => match (c, action) {
+            (ControlRow::Device | ControlRow::AutomaticInput, _) if view.drawn.as_ref().and_then(|d| d.control_greyed(c)).is_some() => {}
             (ControlRow::AutomaticInput, Activate | Step(_)) => {
                 let on = !controls.automatic_input;
                 commands.queue(move |world: &mut World| crate::bindings::set_automatic_input_switching(world, on));
@@ -5339,7 +5348,7 @@ fn choose(
         .is_some_and(|rt| crate::tiles::mods::help_overlay_installed(&rt.game.ui_tree));
     let mods = mods.is_some_and(|m| m.0);
     let coop_on = coop_switch.is_some_and(|s| s.on);
-    let entries = entries(mods, help_on, console_entry, coop_on);
+    let entries = entries(mods, help_on, console_entry || crate::headset_texts::is_run(), coop_on);
     // The Mods page goes when its entry does (the mod's tiles were unloaded).
     if *page == Page::Mods && !mods {
         info!("pause menu: no mod page any more, back to the column");
@@ -7463,7 +7472,7 @@ fn drawn_now(world: &mut World) -> Drawn {
                 .get_resource::<crate::script::ScriptState>()
                 .and_then(|s| s.rt.as_ref())
                 .is_some_and(|rt| crate::tiles::mods::help_overlay_installed(&rt.game.ui_tree));
-            entries(world.get_resource::<ModsEntry>().is_some_and(|m| m.0), help_on, console_on, world.get_resource::<crate::lobby::CoopSwitch>().is_some_and(|s| s.on))
+            entries(world.get_resource::<ModsEntry>().is_some_and(|m| m.0), help_on, console_on || crate::headset_texts::is_run(), world.get_resource::<crate::lobby::CoopSwitch>().is_some_and(|s| s.on))
                 .iter()
                 .map(|e| (e.label_with(console_label), true))
                 .collect()
@@ -7486,6 +7495,7 @@ fn drawn_now(world: &mut World) -> Drawn {
         sensitivity: world.get_resource::<crate::bindings::Bindings>().map_or(1.0, |b| b.sensitivity()),
         vertical: world.get_resource::<crate::bindings::Bindings>().map_or(1.0, |b| b.vertical_sensitivity()),
         aim_pixel_velocity: world.get_resource::<crate::bindings::Bindings>().is_some_and(|b| b.aim_pixel_velocity()),
+        headset: world.get_resource::<crate::bindings::Bindings>().is_some_and(|b| b.flat_device.is_some()),
         aim: world.get_resource::<crate::bindings::Bindings>().map_or(1.0, |b| b.aim_sensitivity()),
         scroll: view.scroll,
         lines: view.lines(),
@@ -8729,7 +8739,7 @@ mod tests {
         let rail: Vec<RailItem> = buttons.iter().filter_map(|b| if let PauseButton::Rail(r) = b { Some(*r) } else { None }).collect();
         let standard_tabs = crate::settings_layout::TAB_ORDER
             .into_iter()
-            .filter(|tab| *tab != codemod_settings::TAB)
+            .filter(|tab| *tab != codemod_settings::TAB && *tab != crate::settings_layout::VR_TAB)
             .map(RailItem::Tab);
         assert_eq!(rail, [RailItem::View(true), RailItem::Changed].into_iter().chain(standard_tabs).collect::<Vec<_>>());
         // The search's box over the rows, on a tab, with nothing typed.

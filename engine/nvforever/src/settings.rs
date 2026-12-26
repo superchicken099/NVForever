@@ -71,6 +71,11 @@ pub(crate) fn given_switches(args: &Args, line: &[String]) -> nvf_play::settings
 pub fn register(app: &mut App) {
     let given = given_switches(app.world().resource::<Args>(), &crate::command_line());
     app.insert_resource(given);
+    // The VR tab, in a VR run (vr/comfort.rs).
+    #[cfg(windows)]
+    if app.world().contains_resource::<crate::vr::XrBoot>() {
+        crate::vr::comfort::register(app);
+    }
     let has_lips = app.world().contains_resource::<LipState>();
     let has_heads = app.world().contains_resource::<HeadLookSettings>();
     let has_feet = app.world().contains_resource::<FootIkSettings>();

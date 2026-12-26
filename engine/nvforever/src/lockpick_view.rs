@@ -33,6 +33,9 @@
 //!   own [design: the files' two point lights and ambient light stand in, not read]. The
 //!   picture is clear where nothing is drawn: the room shows dimly behind the lock
 //!   [observed: the owner's screenshots].
+//! - In VR there is no picture: the same lock stands in the room before the player at
+//!   FNVVR Reborn's place and size (`vr/room_scene.rs`, [`ROOM`]), and both hands work it
+//!   (`vr/lock_hands.rs`).
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
@@ -62,6 +65,17 @@ const PLACE: Vec3 = Vec3::new(0.0, -200_000.0, 0.0);
 const CAMERA_DISTANCE: f32 = 70.0;
 const FOV_DEG: f32 = 17.0;
 const AIM_BELOW: f32 = 0.7;
+/// The lock in the room in VR: the keyhole this far ahead of the head and under the eyes
+/// (metres), and the units to a metre, "so that the long screwdriver stays off the face"
+/// [observed: the fork owner's FNVVR fork, vr_minigames.cpp `LockDistance`, `LockDrop`, `LockUnits`].
+const ROOM: (f32, f32, f32) = (0.55, 0.12, 120.0);
+/// Its lamps there, from the cylinder's centre in the scene's units with Bevy's axes (the key
+/// light's and the fill's sides), brightness and reach (game units) [design].
+const ROOM_LAMPS: [(Vec3, f32); 2] = [(Vec3::new(-40.0, 50.0, 60.0), 0.9), (Vec3::new(60.0, -10.0, 45.0), 0.35)];
+const ROOM_LAMP_REACH: f32 = 90.0;
+/// The dark disc round the lock, for the game's frozen view of the world behind it: not in the
+/// room [observed: the fork owner's FNVVR fork, vr_menu_scenes.cpp `hideLockBackdrop`].
+const BACKDROP: &str = "shadow";
 /// The pin model's sequences.
 const PIN_CLIPS: [&str; 3] = ["Forward", "Backward", "Left"];
 /// The pin's shake against a stopped lock, degrees: with a new pin, and added as it wears
@@ -262,6 +276,7 @@ fn show(
             }
             drawn.parts = None;
             commands.remove_resource::<LockView>();
+            nvf_play::lockpick::set_in_room(false);
         }
         return;
     };
@@ -280,31 +295,53 @@ fn show(
             }
             return;
         };
-        let size = window.single().map(|w| Extent3d { width: w.physical_width().max(1), height: w.physical_height().max(1), depth_or_array_layers: 1 }).unwrap_or(Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 });
-        let mut image = Image::new_fill(size, TextureDimension::D2, &[0, 0, 0, 0], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
-        image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
-        let image = models.images.add(image);
+        let in_room = nvf_play::headset_texts::is_run();
         let layer = RenderLayers::layer(LOCK_LAYER);
-        let holder = commands.spawn((Name::new("Lockpicking lock"), Transform::from_translation(PLACE), Visibility::Inherited)).id();
+        let holder = commands.spawn((Name::new("Lockpicking lock"), Transform::from_translation(PLACE), if in_room { Visibility::Hidden } else { Visibility::Inherited })).id();
         // Game space (Z up) into Bevy's (Y up), as the world root does.
         let to_bevy = Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2));
         let (_, lock_drawn, lock_names) = lock_rig.spawn_nodes(&mut commands, holder, to_bevy, LOCK_MODEL, 0.0);
         let (_, pin_drawn, pin_names) = pin_rig.spawn_nodes(&mut commands, holder, to_bevy, PIN_MODEL, 0.0);
-        for e in lock_drawn.iter().chain(&pin_drawn) {
-            commands.entity(*e).insert(layer.clone());
+        for (e, s) in lock_drawn.iter().zip(&lock_rig.shapes).chain(pin_drawn.iter().zip(&pin_rig.shapes)) {
+            if in_room {
+                crate::vr::room_scene::dress(&mut commands, &mut models.materials, *e, &s.material);
+                if s.look.0.to_ascii_lowercase().starts_with(BACKDROP) || lock_rig.nodes[s.node].name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(BACKDROP)) {
+                    commands.entity(*e).insert(Visibility::Hidden);
+                }
+            } else {
+                commands.entity(*e).insert(layer.clone());
+            }
         }
         // Where the cylinder ends up: the camera looks at it.
         let forward = lock_rig.group("Forward");
         let end = model_space(&lock_rig, forward, forward.map_or(0.0, |c| c.stop));
         let centre: Option<Vec3> = node_index(&lock_rig, "lock").map(|i| end[i].translation.into());
         let shift = centre.and_then(|c| keyhole_shift(&pin_rig, c)).unwrap_or(Vec3::ZERO);
-        let models = (Model::new(lock_rig, lock_names, &["lock", "screwdriver"]), Model::new(pin_rig, pin_names, &["bobbypin"]).map(|m| Model { shift, ..m }));
-        let (Some(centre), (Some(lock_model), Some(pin_model))) = (centre, models) else {
+        let both = (Model::new(lock_rig, lock_names, &["lock", "screwdriver"]), Model::new(pin_rig, pin_names, &["bobbypin"]).map(|m| Model { shift, ..m }));
+        let (Some(centre), (Some(lock_model), Some(pin_model))) = (centre, both) else {
             warn!("lockpick view: the models lack the lock, screwdriver or bobbypin node");
             commands.entity(holder).despawn();
             drawn.warned = true;
             return;
         };
+        if in_room {
+            let target = nvf_play::space::to_bevy(centre.to_array());
+            let (ahead, drop, units_per_meter) = ROOM;
+            commands.entity(holder).insert((crate::vr::room_scene::RoomScene { target, ahead, drop, units_per_meter }, crate::vr::lock_hands::RoomLock));
+            for (at, brightness) in ROOM_LAMPS {
+                crate::vr::room_scene::lamp(&mut commands, holder, target + at, brightness, ROOM_LAMP_REACH);
+            }
+            drawn.entities = vec![holder];
+            let pin_long = pin_model.entity("Pin2");
+            info!("lockpick view: the lock drawn ({} and {} shapes) in the room before the player", lock_drawn.len(), pin_drawn.len());
+            drawn.parts = Some(Parts { lock: lock_model, pin: pin_model, centre, pin_long });
+            nvf_play::lockpick::set_in_room(true);
+            return;
+        }
+        let size = window.single().map(|w| Extent3d { width: w.physical_width().max(1), height: w.physical_height().max(1), depth_or_array_layers: 1 }).unwrap_or(Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 });
+        let mut image = Image::new_fill(size, TextureDimension::D2, &[0, 0, 0, 0], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+        image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
+        let image = models.images.add(image);
         let eye = centre + Vec3::new(0.0, -CAMERA_DISTANCE, 0.0);
         let aim = centre - Vec3::new(0.0, 0.0, AIM_BELOW);
         let to = |p: Vec3| PLACE + nvf_play::space::to_bevy(p.to_array());

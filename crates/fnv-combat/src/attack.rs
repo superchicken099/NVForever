@@ -296,6 +296,10 @@ pub struct Cycle {
     queued: Option<f32>,
     /// An Ammo Swap's reload, waiting for the cycle to be `Ready` ([`Cycle::swap_ammo`]).
     swap_reload: bool,
+    /// The weapon is reloaded by the player's hands in VR (FNVVR Reborn's manual reload): an
+    /// empty magazine clicks instead of reloading by itself [design].
+    #[serde(skip)]
+    pub hand_reload: bool,
     pub timing: Timing,
     /// The weapon's figures `timing` came from ([`pace_of`]).
     pace: [f32; 4],
@@ -332,6 +336,7 @@ impl Cycle {
             spun: false,
             queued: None,
             swap_reload: false,
+            hand_reload: false,
             timing,
             pace: pace_of(w),
         }
@@ -478,7 +483,7 @@ impl Cycle {
                             } else {
                                 self.phase = Phase::WindUp { left: self.timing.fire_delay };
                             }
-                        } else if t.auto_reload && self.can_reload(i.carried) {
+                        } else if t.auto_reload && !self.hand_reload && self.can_reload(i.carried) {
                             self.phase = self.start_reload();
                             stop_pull = false;
                             out.push(Event::ReloadStarted);

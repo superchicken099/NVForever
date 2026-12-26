@@ -34,12 +34,20 @@ pub struct PadPointer {
     asleep: bool,
     /// The mouse's travel since the pointer fell asleep.
     travel: f32,
+    /// A VR controller's laser points at the interface (nvforever `vr/laser.rs`): the
+    /// pointer is its, awake whatever the controller presses.
+    laser: bool,
 }
 
 impl PadPointer {
     /// The pointer is hidden and points at nothing.
     pub fn asleep(&self) -> bool {
-        self.asleep
+        self.asleep && !self.laser
+    }
+
+    /// A VR controller's laser has the pointer (on) or not.
+    pub fn set_laser(&mut self, on: bool) {
+        self.laser = on;
     }
 }
 
@@ -69,19 +77,19 @@ pub struct Frame {
 /// the same frame); awake again on a mouse button, the wheel or [`WAKE_TRAVEL`] of motion.
 pub fn step(p: PadPointer, f: Frame) -> PadPointer {
     if !f.controller {
-        return PadPointer::default();
+        return PadPointer { laser: p.laser, ..PadPointer::default() };
     }
     if f.became_controller || f.pad {
-        return PadPointer { asleep: true, travel: 0.0 };
+        return PadPointer { asleep: true, travel: 0.0, laser: p.laser };
     }
     if !p.asleep {
         return p;
     }
     let travel = p.travel + f.travel;
     if f.mouse_used || travel >= WAKE_TRAVEL {
-        PadPointer::default()
+        PadPointer { laser: p.laser, ..PadPointer::default() }
     } else {
-        PadPointer { asleep: true, travel }
+        PadPointer { asleep: true, travel, laser: p.laser }
     }
 }
 
@@ -135,7 +143,7 @@ mod tests {
 
     #[test]
     fn the_keyboard_and_mouse_never_put_it_to_sleep() {
-        let p = step(PadPointer { asleep: true, travel: 3.0 }, Frame { pad: true, became_controller: true, ..Frame::default() });
+        let p = step(PadPointer { asleep: true, travel: 3.0, laser: false }, Frame { pad: true, became_controller: true, ..Frame::default() });
         assert_eq!(p, PadPointer::default(), "Keyboard and Mouse: always awake");
     }
 

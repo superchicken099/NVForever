@@ -760,7 +760,7 @@ pub(crate) fn update_grade(
         Option<Res<crate::death_cam::DeathCam>>,
         Option<Res<nvf_play::vats_mode::VatsMode>>,
     ),
-    (sim, aim, wheel, talk, creator, photo, tone_presets, codemod_vfx): (
+    (sim, aim, wheel, talk, creator, photo, tone_presets, codemod_vfx, headset): (
         Option<Res<nvf_play::sim::SimState>>,
         Option<Res<nvf_play::aim_zoom::AimZoom>>,
         Option<Res<nvf_play::weapon_wheel::WeaponWheel>>,
@@ -769,6 +769,7 @@ pub(crate) fn update_grade(
         Option<Res<nvf_play::photo_mode::PhotoMode>>,
         Option<Res<crate::tone_presets::TonePresets>>,
         Option<Res<crate::codemod_vfx::CodemodVfxState>>,
+        Option<Res<nvf_play::player::HeadsetView>>,
     ),
     mut mods: ResMut<ScreenModifiers>,
     mut grades: Query<(&mut ImageSpaceGrade, Has<LensGrade>)>,
@@ -854,8 +855,10 @@ pub(crate) fn update_grade(
         info!("motion blur: {text}");
         mods.motion_shown = text;
     }
-    // The live Pip-Boy (the glance) keeps the world sharp [design, #5023].
-    let pipboy = pip.filter(|p| p.on_arm() && !p.live).map_or(0.0, |p| crate::player_body::pipboy_ease(p.clip_time));
+    // The live Pip-Boy (the glance) keeps the world sharp [design, #5023], and so does a
+    // headset: the blur is the flat view's focus on a screen held up to the camera, and the
+    // wearer's own eyes do that [design].
+    let pipboy = pip.filter(|p| p.on_arm() && !p.live && headset.is_none()).map_or(0.0, |p| crate::player_body::pipboy_ease(p.clip_time));
     let (pip_blur, sharp) = match near {
         Some(n) if pipboy > 0.0 => (PIPBOY_BLUR * pipboy, n / PIPBOY_SHARP),
         _ => (0.0, 0.0),

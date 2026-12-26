@@ -110,6 +110,15 @@ pub fn write_has_controller(ui: &mut fnv_ui::Ui, connected: bool) {
     }
 }
 
+/// Whether the menu files are told of the controller that is `connected`. Not of a headset's: with
+/// one they hide a hint's text for a picture of an Xbox button, and the hand's controls go by name
+/// ("A)", "R Grip)", `crate::pad::headset_name`). The Pip-Boy's STATS and DATA pages named no
+/// button at all [observed: rig 2026-12-24]. A mod that asks (MCM, above) finds a pointer, which
+/// the lasers are.
+fn pad_pictures(connected: bool) -> bool {
+    connected && crate::pad::headset_names().is_none()
+}
+
 impl MenuFiles<'_, '_> {
     /// Whether the main menu is currently open.
     pub(crate) fn main_menu_open(&self) -> bool {
@@ -203,7 +212,7 @@ impl MenuFiles<'_, '_> {
             }
         }
         let report = ui_loading::sync(game, self.paused.as_ref().is_some_and(|p| p.0), self.main_menu.as_ref().is_some_and(|m| m.open));
-        write_has_controller(&mut game.ui_tree, !self.pads.is_empty());
+        write_has_controller(&mut game.ui_tree, pad_pictures(!self.pads.is_empty()));
         modern_minimap::mark_window(&mut game.ui_tree);
         for line in report.changes {
             info!("ui: {line}");
@@ -1343,6 +1352,14 @@ mod tests {
         assert!(!hidden.corners && !hidden.reticle && !hidden.info && !hidden.enemy && !hidden.messages && !hidden.quests && !hidden.location);
         assert!(!hidden.xp && !hidden.radiation && !hidden.breath && !hidden.sneak && !hidden.ammo_label && !hidden.condition);
         assert!(hidden.root && hidden.subtitles && hidden.aiming);
+    }
+
+    #[test]
+    fn a_headsets_controls_are_named_in_words() {
+        assert!(pad_pictures(true) && !pad_pictures(false));
+        crate::pad::set_headset_names(Some(true));
+        assert!(!pad_pictures(true), "the menu files show the hint's text");
+        crate::pad::set_headset_names(None);
     }
 
     #[test]

@@ -43,7 +43,8 @@ import bevy_render::globals::Globals;
 struct TreeWind {
     // xyz: wind direction (world, horizontal, unit); w: strength 0-1.
     wind: vec4<f32>,
-    // x: unused; y: rock angular speed; z: rustle angular speed (rad/s); w: tree
+    // x: leaf cards face the eye's position (1: VR, tree.rs LEAVES_FACE_EYE) instead of
+    // lying in the view's plane (0); y: rock angular speed; z: rustle angular speed (rad/s); w: tree
     // height in local units.
     motion: vec4<f32>,
     previous_wind: vec4<f32>,
@@ -106,8 +107,23 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     @if(TREE_LEAVES && VERTEX_UVS_B) let sn = sin(a);
     @if(TREE_LEAVES && VERTEX_UVS_B) let corner = vec2<f32>(c * vertex.uv_b.x - sn * vertex.uv_b.y, sn * vertex.uv_b.x + c * vertex.uv_b.y);
     @if(TREE_LEAVES && VERTEX_UVS_B) let size = length(vertex.uv_b);
-    @if(TREE_LEAVES && VERTEX_UVS_B) let right = view.world_from_view[0].xyz;
-    @if(TREE_LEAVES && VERTEX_UVS_B) let up = view.world_from_view[1].xyz;
+    @if(TREE_LEAVES && VERTEX_UVS_B) var right = view.world_from_view[0].xyz;
+    @if(TREE_LEAVES && VERTEX_UVS_B) var up = view.world_from_view[1].xyz;
+    // VR: facing the eye's position, level (tree.rs LEAVES_FACE_EYE); not for a light's
+    // orthographic shadow view, which keeps its plane.
+    @if(TREE_LEAVES && VERTEX_UVS_B) if (tree_wind.motion.x > 0.5 && view.clip_from_view[3][3] < 0.5) {
+        let to_leaf = world - view.world_position.xyz;
+        let dist = length(to_leaf);
+        if (dist > 1e-3) {
+            let d = to_leaf / dist;
+            let r = cross(d, vec3<f32>(0.0, 1.0, 0.0));
+            let rl = length(r);
+            if (rl > 1e-3) {
+                right = r / rl;
+                up = cross(right, d);
+            }
+        }
+    }
     @if(TREE_LEAVES && VERTEX_UVS_B) world += (right * corner.x + up * corner.y) * s;
     @if(TREE_LEAVES && VERTEX_UVS_B) world += tree_wind.wind.xyz * (tree_wind.wind.w * FLUTTER * size * s * r);
     @if(TREE_LEAVES && VERTEX_UVS_B) out.uv_b = vertex.uv_b;
@@ -150,7 +166,24 @@ fn vertex(vertex: Vertex) -> VertexOutput {
                 let previous_c = cos(angle);
                 let previous_sn = sin(angle);
                 let previous_corner = vec2(previous_c * vertex.uv_b.x - previous_sn * vertex.uv_b.y, previous_sn * vertex.uv_b.x + previous_c * vertex.uv_b.y);
-                previous_world += (rotation[0] * previous_corner.x + rotation[1] * previous_corner.y) * scale;
+                var previous_right = rotation[0];
+                var previous_up = rotation[1];
+                // VR: facing the previous eye's position, as the current pass does.
+                if (tree_wind.motion.x > 0.5) {
+                    let previous_eye = -(rotation * v[3].xyz);
+                    let to_leaf = previous_world - previous_eye;
+                    let dist = length(to_leaf);
+                    if (dist > 1e-3) {
+                        let d = to_leaf / dist;
+                        let r = cross(d, vec3<f32>(0.0, 1.0, 0.0));
+                        let rl = length(r);
+                        if (rl > 1e-3) {
+                            previous_right = r / rl;
+                            previous_up = cross(previous_right, d);
+                        }
+                    }
+                }
+                previous_world += (previous_right * previous_corner.x + previous_up * previous_corner.y) * scale;
                 previous_world += wind.xyz * (wind.w * FLUTTER * length(vertex.uv_b) * scale * rustle);
             }
         }

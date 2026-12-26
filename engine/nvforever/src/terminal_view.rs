@@ -75,7 +75,7 @@ pub const DISTANCE: f32 = 38.5;
 /// less its glass (21, 44, 26), over the texture's peak, in linear light.
 /// Recipe: on the hacking smoke shot measure the 10x10 streak peak; scale a channel
 /// by (linear(target) - linear(glass beside it)) / (linear(measured) - linear(glass)).
-const GLARE_LINEAR_SCALE: Vec3 = Vec3::new(1.19, 1.14, 0.64);
+pub(crate) const GLARE_LINEAR_SCALE: Vec3 = Vec3::new(1.19, 1.14, 0.64);
 
 pub struct TerminalViewPlugin;
 
@@ -112,11 +112,11 @@ struct Monitor {
 }
 
 /// A shape's name as one of the monitor's parts.
-fn is_glass(name: &str) -> bool {
+pub(crate) fn is_glass(name: &str) -> bool {
     name.eq_ignore_ascii_case("screen:0")
 }
 
-fn is_button(name: &str) -> bool {
+pub(crate) fn is_button(name: &str) -> bool {
     name.eq_ignore_ascii_case("PowerButton:0")
 }
 
@@ -261,7 +261,8 @@ fn show(
     window: Query<&Window, With<PrimaryWindow>>,
     mut drawn: Local<Drawn>,
 ) {
-    let Some(picture) = picture.filter(|_| screen.0.is_some()) else {
+    // In VR it stands in the room (vr/terminal_room.rs).
+    let Some(picture) = picture.filter(|_| screen.0.is_some() && !nvf_play::terminal::in_room()) else {
         let was_failed = drawn.failed;
         if !drawn.entities.is_empty() || view.is_some() || drawn.failed {
             for e in drawn.entities.drain(..) {

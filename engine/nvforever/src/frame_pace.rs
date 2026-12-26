@@ -506,10 +506,13 @@ struct VsyncState {
 /// vsync again: a change that comes with DLSS-G's request, or while it is asked for, is made at
 /// once. Any other change in exclusive full screen steps down to borderless full screen first
 /// ([`present_step`], #7875).
-fn apply_vsync(pace: Res<FramePace>, dlssg: Option<Res<crate::frame_gen::DlssgRequest>>, step_down: Option<ResMut<crate::window_mode::ExclusiveStepDown>>, mut windows: Query<&mut Window, With<PrimaryWindow>>, mut state: Local<VsyncState>) {
+fn apply_vsync(pace: Res<FramePace>, dlssg: Option<Res<crate::frame_gen::DlssgRequest>>, step_down: Option<ResMut<crate::window_mode::ExclusiveStepDown>>, mut windows: Query<&mut Window, With<PrimaryWindow>>, mut state: Local<VsyncState>, headset: Option<Res<nvf_play::player::HeadsetView>>) {
     let dlssg = dlssg.is_some_and(|r| r.on);
     let dlssg_was = std::mem::replace(&mut state.dlssg, dlssg);
-    let vsync = pace.presents_vsync(dlssg);
+    // In VR the headset's runtime paces the frames (`xrWaitFrame`, vr/mod.rs): the window waiting
+    // on the monitor's refresh as well would hold the headset to it while the window shows
+    // (a 75 Hz monitor under a 90 Hz headset) [observed: rig 2026-12-16, "vsync on" in VR].
+    let vsync = pace.presents_vsync(dlssg) && headset.is_none();
     let mode = if vsync { PresentMode::AutoVsync } else { PresentMode::AutoNoVsync };
     let Ok(mut w) = windows.single_mut() else { return };
     let change = w.present_mode != mode;

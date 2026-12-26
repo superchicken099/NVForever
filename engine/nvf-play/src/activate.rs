@@ -68,6 +68,30 @@ impl Plugin for ActivatePlugin {
 #[derive(Resource, Default, Debug)]
 pub struct Target(pub Option<Targeted>);
 
+/// VR: the hand whose ray named the target (0 left, 1 right; [`choose_hand`]), none without
+/// the hands' rays. A grip pressed by that hand away from anything pulls the target into
+/// it (`crate::hand_grab`).
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TargetHand(pub Option<usize>);
+
+/// VR: where the pick met the target (game space), for the interaction prompt to go to the
+/// hand nearest it (nvforever `vr/hand_hud.rs`, FNVVR Reborn's `VrPromptHand`).
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq)]
+pub struct TargetPoint(pub Option<[f32; 3]>);
+
+/// VR: the interaction prompt is at the left hand, where the left hand's Ready / Reload
+/// button (X) activates (FNVVR Reborn's `VrPromptIcon` and `VrActionFilter`): the prompt
+/// names that button. Set by the VR layer each frame.
+static PROMPT_AT_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_prompt_at_left(on: bool) {
+    PROMPT_AT_LEFT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn prompt_at_left() -> bool {
+    PROMPT_AT_LEFT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Targeted {
     pub form_id: u32,
@@ -309,6 +333,50 @@ impl InPlace<'_> {
 /// What the last target log line said: the target, its action, two flags and a talker.
 type TargetLogged = (u32, Action, bool, bool, Option<u32>);
 
+/// One hand's activation pick for [`choose_hand`]: whether the hand is tracked, and what its
+/// ray found: whether only near (the drawn bounds, not the collision) and the angle from the
+/// view's centre to the point, radians.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HandPick {
+    pub tracked: bool,
+    pub hit: Option<(bool, f32)>,
+}
+
+/// How much nearer the view's centre, radians, the other hand's target must be to take the
+/// activation from the hand that has it [observed: FNVVR Reborn, vr_hand_hud.h
+/// `ActivateViewAngleMargin`].
+pub const ACTIVATE_VIEW_MARGIN: f32 = 0.087_266_5;
+
+/// VR: the hand (0 left, 1 right) whose pick names what the player would activate, FNVVR
+/// Reborn's rule [observed: vr_hand_hud.cpp `vrChooseActivateHand`]: a hand that finds
+/// something wins over one that does not, a ray that meets the thing's collision over one
+/// that only passes through its drawn bounds; when both find something the hand pointing
+/// nearer where the player looks wins by more than [`ACTIVATE_VIEW_MARGIN`]; else the
+/// previous hand keeps it, so the target does not jump between the hands.
+pub fn choose_hand(picks: [HandPick; 2], previous: usize) -> usize {
+    let other = 1 - previous;
+    let (kept, candidate) = (picks[previous], picks[other]);
+    if !candidate.tracked {
+        return previous;
+    }
+    if !kept.tracked {
+        return other;
+    }
+    match (kept.hit, candidate.hit) {
+        (None, Some(_)) => other,
+        (Some((kept_near, kept_angle)), Some((near, angle))) => {
+            if kept_near != near {
+                if near { previous } else { other }
+            } else if angle + ACTIVATE_VIEW_MARGIN < kept_angle {
+                other
+            } else {
+                previous
+            }
+        }
+        _ => previous,
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn find_target(
     player: Option<Res<Player>>,
@@ -326,19 +394,63 @@ pub(crate) fn find_target(
     parts: Option<Res<crate::hitvol::ActorParts>>,
     combat: Option<Res<crate::combat::Combat>>,
     place: PickPlace,
-    (mut p2b_hooks, p2c, p3b, location): (
+    (mut p2b_hooks, p2c, p3b, location, (hand_aim, mut hand_was, mut target_hand, mut target_point)): (
         Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>,
         Option<Res<crate::codemod_p2c::Phase2cBridge>>,
         Option<Res<crate::codemod_p3b::Phase3bBridge>>,
         Option<Res<crate::Location>>,
+        (Option<Res<crate::HandAim>>, Local<Option<usize>>, Option<ResMut<TargetHand>>, Option<ResMut<TargetPoint>>),
     ),
 ) {
     let Some(player) = player else { return };
     let crosshair = control.as_deref().and_then(|c| c.crosshair);
-    let (eye, dir) = crate::control::Crosshair::ray(crosshair.as_ref(), player.eye(), player.look_dir());
+    let (view_eye, view_dir) = crate::control::Crosshair::ray(crosshair.as_ref(), player.eye(), player.look_dir());
     let mut picker=TargetPicker {phys:phys.as_deref_mut(),sim:&mut sim,play:&play,
         visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),bindings:Some(&*input.bindings),here:place.here(),p2b_hooks:p2b_hooks.as_deref_mut()};
+    // VR: picked along the tracked hands, not the view (FNVVR Reborn [observed:
+    // vr_hand_activate_pick.h "the pick is cast along each tracked hand's ray instead, and the
+    // hand whose ray finds something names the target"]); each hand's pick tried quietly, then
+    // the chosen one's again with its crosshair events.
+    let rays = hand_aim.as_deref().map(|h| [h.reach_left, h.reach]).filter(|r| r.iter().any(Option::is_some));
+    let (eye, dir) = match rays {
+        Some(rays) => {
+            let mut picks = [HandPick::default(); 2];
+            for (i, ray) in rays.iter().enumerate() {
+                if let Some((o, d)) = *ray {
+                    let found = picker.at(o, d, false).0;
+                    let hit = found.map(|t| {
+                        let point = Vec3::from_array(o) + Vec3::from_array(d) * t.distance;
+                        let angle = (point - Vec3::from_array(view_eye)).angle_between(Vec3::from_array(view_dir));
+                        (t.source == Source::Bounds, angle)
+                    });
+                    picks[i] = HandPick { tracked: true, hit };
+                }
+            }
+            let was = hand_was.unwrap_or(1);
+            let hand = choose_hand(picks, was);
+            if *hand_was != Some(hand) {
+                info!("activate: picked along the {} hand", if hand == 0 { "left" } else { "right" });
+                *hand_was = Some(hand);
+            }
+            if let Some(t) = target_hand.as_deref_mut() {
+                t.0 = Some(hand);
+            }
+            rays[hand].unwrap_or((view_eye, view_dir))
+        }
+        None => {
+            if let Some(t) = target_hand.as_deref_mut() {
+                t.0 = None;
+            }
+            (view_eye, view_dir)
+        }
+    };
     let (mut new, note)=picker.at(eye,dir,true);
+    if let Some(p) = target_point.as_deref_mut() {
+        let at = new.as_ref().map(|t| (Vec3::from_array(eye) + Vec3::from_array(dir) * t.distance).to_array());
+        if p.0 != at {
+            p.0 = at;
+        }
+    }
     if let Some(touch)=touch.as_deref_mut() {
         if let Some(point)=touch.point() {
             if admission.allows(point.id) && input.virtual_action_allowed(crate::bindings::Control::Activate) {
@@ -1267,8 +1379,9 @@ pub(crate) fn activate(
     stats: Option<ResMut<crate::control::LockStats>>,
     (mut mines, mut disarm_rolls, mut hold, mut used, (match_tables, match_extra, p2c, p3b, player), mut bottles, mut sips, (mut staged, location, staged_phys, real, crossing_hold, idle_hold)): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, (Option<Res<crate::coop_tables::Tables>>, Option<Res<crate::extra_games::ExtraGames>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>, Option<Res<crate::codemod_p3b::Phase3bBridge>>, Option<Res<Player>>), Option<MessageWriter<crate::drink_world::BottleUsed>>, Local<SipPace>, SeamlessDoor),
 ) {
-    // A reference queued by a lock just opened, or by the perks' choice list answered
-    // with the default action: activated as if E were pressed on it.
+    // A reference queued by a lock just opened, by an item let go of at the chest in VR
+    // (`crate::grab`, which logs it), or by the perks' choice list answered with the default
+    // action: activated as if E were pressed on it.
     let mut script = script;
     let touched=touched.as_deref_mut().and_then(|t|t.take_ready(&input))
         .filter(|_|!input.just_pressed(crate::bindings::Control::Activate));
@@ -2036,5 +2149,32 @@ mod guest_talk_tests {
         assert_eq!(terminal_action(Some(rt), &mut sim, auto_ref), Action::Access);
         assert_eq!(terminal_action(Some(rt), &mut sim, sibling_ref), Action::UsePassword);
         assert_eq!(terminal_action(Some(rt), &mut sim, refused_ref), Action::UsePassword);
+    }
+}
+
+#[cfg(test)]
+mod hand_pick_tests {
+    use super::*;
+
+    const NONE: HandPick = HandPick { tracked: true, hit: None };
+    fn hit(near: bool, deg: f32) -> HandPick {
+        HandPick { tracked: true, hit: Some((near, deg.to_radians())) }
+    }
+
+    #[test]
+    fn the_hand_that_finds_something_names_the_target_and_keeps_it_while_both_do() {
+        let untracked = HandPick::default();
+        // Only one tracked: that one, whatever it found.
+        assert_eq!(choose_hand([untracked, NONE], 0), 1);
+        assert_eq!(choose_hand([NONE, untracked], 1), 0);
+        // A hit beats nothing; a collision hit beats a near one.
+        assert_eq!(choose_hand([hit(false, 40.0), NONE], 1), 0);
+        assert_eq!(choose_hand([hit(true, 1.0), hit(false, 40.0)], 0), 1);
+        // Both hit alike: the other hand takes it only when it points over 5 degrees nearer
+        // where the player looks (a hand at rest on a big door keeps losing to the one aimed).
+        assert_eq!(choose_hand([hit(false, 10.0), hit(false, 30.0)], 1), 0);
+        assert_eq!(choose_hand([hit(false, 27.0), hit(false, 30.0)], 1), 1);
+        // Neither finds anything: the previous hand.
+        assert_eq!(choose_hand([NONE, NONE], 0), 0);
     }
 }

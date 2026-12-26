@@ -37,14 +37,32 @@ pub(crate) fn mode(quality: UpscaleQuality) -> u32 {
     }
 }
 
+/// Set once as VR starts (`vr::init_before_renderer`): the picture goes to a headset.
+pub(crate) static HEADSET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the Default model is in a headset: ePresetE, NVIDIA's CNN model. The transformer models
+/// NVIDIA picks cost 6.45 to 7.09 ms of GPU a frame for two eyes of 3024x3024 in Ultra Performance
+/// on an RTX 4070 SUPER, E 3.63 ms, and a frame at 120 Hz has 8.33 ms for everything
+/// [observed 2026-12-15, docs/design/vr.md]. The header marks E deprecated; it runs with the DLSS
+/// 310 files pinned here [observed 2026-12-15]. A model chosen by its letter stays that model.
+#[cfg_attr(not(windows), allow(dead_code))]
+const HEADSET_DEFAULT: u32 = 5;
+
 /// The `sl::DLSSPreset` value (a `uint32_t` enum) a model sends: eDefault 0, ePresetJ 10,
 /// ePresetK 11, ePresetL 12, ePresetM 13 [documented: `sl_dlss.h:46-65`]. It goes into all six
 /// per-mode preset fields of `DLSSOptions` (`evaluate.rs` `options`), so it applies whatever the
-/// mode; Default leaves each mode to NVIDIA's own pick.
+/// mode; Default leaves each mode to NVIDIA's own pick, or in a headset is [`HEADSET_DEFAULT`].
 // Read by the Windows-only options (`evaluate.rs`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn preset(model: DlssModel) -> u32 {
+    // Test aid NVF_DLSS_TEST_PRESET=<n>: send Streamline's preset number n instead (for
+    // measuring presets the row does not offer, e.g. the transformer preset K = 11).
+    static TEST: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    if let Some(n) = *TEST.get_or_init(|| std::env::var("NVF_DLSS_TEST_PRESET").ok().and_then(|v| v.parse().ok())) {
+        return n;
+    }
     match model {
+        DlssModel::Default if HEADSET.load(std::sync::atomic::Ordering::Relaxed) => HEADSET_DEFAULT,
         DlssModel::Default => 0,
         DlssModel::J => 10,
         DlssModel::K => 11,
@@ -157,20 +175,25 @@ pub(crate) fn policy(quality: UpscaleQuality, output: UVec2, optimal: Option<Opt
     Some(Policy { render_size: render, jitter_phases: jitter_phases(quality, render, output), mip_bias: mip_bias(render, output) })
 }
 
-/// The optimal settings for the last [`Key`] asked (render world): asked again only when the
-/// mode, the output size or the HDR-ness changes, so `slDLSSGetOptimalSettings` runs once per
-/// change, before the render targets and uniforms are prepared (`prep::prepare`). A failed
-/// query or an unusable size is kept too, so its line is said once.
+/// How many [`Key`]s [`OptimalSizes`] keeps: one for each view DLSS can draw in a frame (a
+/// headset's two foveated eyes, `vr/fovea.rs`, are four views of two or more sizes).
+const KEPT: usize = 4;
+
+/// The optimal settings for the last [`KEPT`] [`Key`]s asked, the newest last (render world):
+/// asked again only when a view's mode, output size or HDR-ness changes, so
+/// `slDLSSGetOptimalSettings` runs once per change, before the render targets and uniforms are
+/// prepared (`prep::prepare`). A failed query or an unusable size is kept too, so its line is
+/// said once.
 #[derive(Resource, Default)]
 pub(crate) struct OptimalSizes {
-    last: Option<(Key, Result<Optimal, String>)>,
+    kept: Vec<(Key, Result<Optimal, String>)>,
 }
 
 impl OptimalSizes {
     /// The optimal settings for `key`, asked through `query` only on a change; the render size
     /// validated ([`validate`]).
     pub(crate) fn get(&mut self, key: Key, query: impl FnOnce(Key) -> Result<Optimal, String>) -> Result<Optimal, String> {
-        if let Some((_, result)) = self.last.as_ref().filter(|(last, _)| *last == key) {
+        if let Some((_, result)) = self.kept.iter().find(|(kept, _)| *kept == key) {
             return result.clone();
         }
         let result = query(key).and_then(|optimal| validate(optimal.render, key.output).map(|_| optimal));
@@ -181,17 +204,17 @@ impl OptimalSizes {
             ),
             Err(why) => note(Level::WARN, format!("optimal settings: {}: {why}; the view renders natively", key.describe())),
         }
-        self.last = Some((key, result.clone()));
+        if self.kept.len() >= KEPT {
+            drop(self.kept.remove(0));
+        }
+        self.kept.push((key, result.clone()));
         result
     }
 
     /// The settings kept for `key`, if they were asked and usable (the options and the pass
     /// read them; they never ask).
     pub(crate) fn cached(&self, key: Key) -> Option<Optimal> {
-        match &self.last {
-            Some((last, Ok(optimal))) if *last == key => Some(*optimal),
-            _ => None,
-        }
+        self.kept.iter().find(|(kept, _)| *kept == key).and_then(|(_, result)| result.as_ref().ok()).copied()
     }
 
     /// [`Self::get`] through Streamline (`win.rs`; off Windows, never).
@@ -255,12 +278,21 @@ mod tests {
         for changed in [key(Balanced, hd, true), key(Balanced, UVec2::new(1920, 1080), true), key(Balanced, UVec2::new(1920, 1080), false)] {
             sizes.get(changed, |k| ask(k, &mut asked)).unwrap();
             assert_eq!(asked.last(), Some(&changed));
-            assert_eq!(sizes.cached(a), None, "the old key is gone");
+            assert_eq!(sizes.cached(a), Some(first), "the other views' keys stay");
         }
         assert_eq!(asked.len(), 4);
-        // Back to the first: asked again (one key is kept).
+        // Four views turn about in every frame: none is asked again.
+        for _ in 0..3 {
+            for k in [a, key(Balanced, hd, true), key(Balanced, UVec2::new(1920, 1080), true)] {
+                sizes.get(k, |k| ask(k, &mut asked)).unwrap();
+            }
+        }
+        assert_eq!(asked.len(), 4);
+        // A fifth: the oldest is gone, and asked again when it comes back.
+        sizes.get(key(Performance, hd, true), |k| ask(k, &mut asked)).unwrap();
+        assert_eq!(sizes.cached(a), None);
         sizes.get(a, |k| ask(k, &mut asked)).unwrap();
-        assert_eq!(asked.len(), 5);
+        assert_eq!(asked.len(), 6);
     }
 
     #[test]

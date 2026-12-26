@@ -425,7 +425,7 @@ fn input(
     mut wheel: MessageReader<MouseWheel>,
     rows: Query<(&PointerState, &ListRow), Changed<PointerState>>,
     buttons: Query<(&PointerState, &ListButton), Changed<PointerState>>,
-    ok: Query<&PointerState, (Changed<PointerState>, With<OkButton>)>,
+    (ok, key_hits): (Query<&PointerState, (Changed<PointerState>, With<OkButton>)>, Query<(&PointerState, &name::KeyButton), Changed<PointerState>>),
     script: Option<ResMut<ScriptState>>,
     sim: Option<ResMut<SimState>>,
     mut sounds: MessageWriter<UiSound>,
@@ -477,6 +477,20 @@ fn input(
                 hover_ok = Some(*i != PointerState::None);
                 if *i == PointerState::Pressed {
                     ops.push((Op::Done, "click"));
+                }
+            }
+            // The headset's keyboard under the box (`name::KeyButton`).
+            for (s, k) in &key_hits {
+                if *s == PointerState::Pressed {
+                    ops.push((
+                        match *k {
+                            name::KeyButton::Char(ch) => Op::Type(name::key_text(&m.text, ch)),
+                            name::KeyButton::Space => Op::Type(" ".into()),
+                            name::KeyButton::Backspace => Op::Backspace,
+                            name::KeyButton::Clear => Op::Clear,
+                        },
+                        "the headset's keyboard",
+                    ));
                 }
             }
         }
@@ -776,7 +790,7 @@ enum View {
 /// too.
 pub(crate) type FrameKey = (Vec2, crate::touch_safe_area::SafeInsets, f32, (f32, f32));
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn draw_menus(
     mut commands: Commands,
     mut st: ResMut<ChargenMenus>,
@@ -790,7 +804,7 @@ fn draw_menus(
     traits: Option<Res<crate::tiles::trait_menu::TraitTiles>>,
     tags: Option<Res<crate::tiles::tag_menu::TagTiles>>,
     soft_keyboard: Option<Res<crate::soft_keyboard::SoftKeyboard>>,
-    (windows, safe): (Query<&Window, With<PrimaryWindow>>, Option<Res<crate::touch_safe_area::SafeInsets>>),
+    (windows, safe, headset): (Query<&Window, With<PrimaryWindow>>, Option<Res<crate::touch_safe_area::SafeInsets>>, Option<Res<crate::player::HeadsetView>>),
     mut last_frame: Local<Option<FrameKey>>,
 ) {
     // The drawing's own decision, this frame's (`crate::tiles::trait_menu::drawn`): the menu
@@ -842,7 +856,10 @@ fn draw_menus(
     let st = st.into_inner();
     let kit = st.kit.get_or_make(|| draw::Kit::load(data.as_deref(), &mut images, bc));
     let mut c = draw::Ctx { kit, data: data.as_deref(), images: &mut images, bc, glyphs: &glyphs };
-    let ime = soft_keyboard.is_some_and(|k| k.enabled);
+    // A headset's keyboard goes under the box (`name::KeyButton`), which goes up as for the
+    // phone's keyboard to leave it room.
+    let keyboard = headset.is_some();
+    let ime = soft_keyboard.is_some_and(|k| k.enabled) || keyboard;
     let fit = match &view {
         View::Name(m) => name::fit_layout(frame_key.2, view_px, safe_insets, m.size(), ime),
         // `lists::MAIN` is 1024 × 800, with list at x = -15, button hits to 1054, title at y = -10.
@@ -865,7 +882,7 @@ fn draw_menus(
     let _units = fit.map(|(s, _)| crate::interface::units_at(s));
     let mut most = 0;
     commands.spawn((root, GlobalZIndex(crate::interface::TOP_MENU_Z), crate::interface::top_menu_backing(), ChargenRoot)).with_children(|r| match &view {
-        View::Name(m) => name::spawn(r, m, &mut c),
+        View::Name(m) => name::spawn_with(r, m, &mut c, keyboard),
         View::List(v) => most = lists::spawn(r, v, &mut c),
     });
     if let View::List(v) = &view {

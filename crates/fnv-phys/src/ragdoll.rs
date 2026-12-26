@@ -1022,9 +1022,9 @@ impl PhysWorld {
         self.ragdolls.get(&form_id).is_some_and(|r| r.at_rest)
     }
 
-    /// Whether the player's grab holds a body of this actor's ragdoll.
+    /// Whether the player's grab or a VR hand holds a body of this actor's ragdoll.
     pub fn ragdoll_held(&self, form_id: u32) -> bool {
-        self.grip.as_ref().is_some_and(|g| g.on == crate::GripOn::Ragdoll(form_id))
+        self.grip.as_ref().is_some_and(|g| g.on == crate::GripOn::Ragdoll(form_id)) || self.hand_grips.iter().flatten().any(|g| g.grip.on == crate::GripOn::Ragdoll(form_id))
     }
 
     pub fn has_ragdoll(&self, form_id: u32) -> bool {

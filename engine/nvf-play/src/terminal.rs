@@ -55,6 +55,7 @@
 //! hacking cursor: "terminal hover: P changed points, F focus sounds, S suppressed" (the
 //! pointer's moves onto another character, or showing it, and how many of them sounded).
 
+pub mod console_page;
 pub mod screen;
 pub mod touch;
 
@@ -717,6 +718,18 @@ fn image_scale(
     info!("terminal: raster target {}x{} (scale {want:.3})", size.x, size.y);
 }
 
+/// VR: the terminal's screen is in the room (nvforever `vr/terminal_room.rs`), so nothing
+/// lies under or over the view.
+static IN_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn in_room() -> bool {
+    IN_ROOM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_in_room(on: bool) {
+    IN_ROOM.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// What lies under the screen while a terminal is open: the world darkened, and over it
 /// the monitor the engine draws ([`MonitorView`]), or else the screen's picture flat in
 /// the middle of the window (whose pointer is found here). The screen's camera draws only
@@ -744,7 +757,7 @@ fn backdrop(
     // The flat picture until the monitor is drawn (the engine draws it a frame or more
     // after the terminal opens), then the monitor; `None` once closed.
     let show_flat = monitor.is_none() || touch.enabled;
-    let want = open.then_some((show_flat, if show_flat { image.scale } else { 1.0 }));
+    let want = open.then_some((show_flat, if show_flat { image.scale } else { 1.0 })).filter(|_| !in_room());
     let have = roots.iter().next().map(|(_, b)| (b.flat, b.scale));
     if want != have {
         for (e, _) in &roots {
@@ -757,7 +770,7 @@ fn backdrop(
         }
     }
     if want.is_none_or(|(f, _)| !f) {
-        if !open {
+        if !open && !in_room() {
             pointer.canvas = None;
         }
         return;
