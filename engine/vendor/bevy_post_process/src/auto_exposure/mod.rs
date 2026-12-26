@@ -28,6 +28,16 @@ pub use compensation_curve::{AutoExposureCompensationCurve, AutoExposureCompensa
 use pipeline::{AutoExposurePass, AutoExposurePipeline, ViewAutoExposurePipeline};
 pub use settings::AutoExposure;
 
+/// NVForever (VR, vr/stereo.rs): two views that show one scene (the eyes) adapt as one. The
+/// donor meters its picture as usual; a receiver drawn after it in the frame skips metering and
+/// applies the exposure the donor computed (`auto_exposure.wesl` `apply_exposure`).
+#[derive(bevy_ecs::prelude::Component, Clone, Copy, Debug, PartialEq, Eq, bevy_render::extract_component::ExtractComponent)]
+#[extract_app(RenderApp)]
+pub enum AutoExposureSharing {
+    Donor,
+    Receiver,
+}
+
 use crate::auto_exposure::{
     compensation_curve::GpuAutoExposureCompensationCurve, pipeline::init_auto_exposure_pipeline,
 };
@@ -87,6 +97,7 @@ impl Plugin for AutoExposurePlugin {
             .unwrap();
 
         app.add_plugins(ExtractComponentPlugin::<AutoExposure>::default());
+        app.add_plugins(ExtractComponentPlugin::<AutoExposureSharing>::default());
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -148,10 +159,13 @@ fn queue_view_auto_exposure_pipelines(
             compute_pipelines.specialize(&pipeline_cache, &pipeline, AutoExposurePass::Histogram);
         let average_pipeline =
             compute_pipelines.specialize(&pipeline_cache, &pipeline, AutoExposurePass::Average);
+        let apply_pipeline =
+            compute_pipelines.specialize(&pipeline_cache, &pipeline, AutoExposurePass::Apply);
 
         commands.entity(entity).insert(ViewAutoExposurePipeline {
             histogram_pipeline,
             mean_luminance_pipeline: average_pipeline,
+            apply_pipeline,
             compensation_curve: auto_exposure.compensation_curve.clone(),
             metering_mask: auto_exposure.metering_mask.clone(),
         });
@@ -166,6 +180,7 @@ fn auto_exposure(
             &ViewTarget,
             &ViewAutoExposurePipeline,
             &ExtractedView,
+            Option<&AutoExposureSharing>,
         ),
         With<AutoExposure>,
     >,
@@ -179,10 +194,11 @@ fn auto_exposure(
     gpu_images: Res<RenderAssets<GpuImage>>,
     compensation_curves: Res<RenderAssets<GpuAutoExposureCompensationCurve>>,
     mut bind_group_cache: ResMut<AutoExposureBindGroupCache>,
+    mut donor_state: Local<Option<Buffer>>,
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
-    let (camera, view_uniform_offset, view_target, auto_exposure_pipeline, extracted_view) =
+    let (camera, view_uniform_offset, view_target, auto_exposure_pipeline, extracted_view, sharing) =
         view.into_inner();
 
     // NVForever (#3917): skip auto exposure on non-HDR views (matches bloom & tonemapping).
@@ -241,6 +257,50 @@ fn auto_exposure(
         bind_group_cache.views.remove(&view_entity);
         return;
     };
+
+    // NVForever (VR): a donor keeps its state buffer for the receiver drawn after it; a
+    // receiver applies that state and meters nothing.
+    match sharing {
+        Some(AutoExposureSharing::Donor) => *donor_state = Some(state_buf.clone()),
+        Some(AutoExposureSharing::Receiver) => {
+            if let (Some(donor), Some(apply)) = (
+                donor_state.as_ref(),
+                pipeline_cache.get_compute_pipeline(auto_exposure_pipeline.apply_pipeline),
+            ) {
+                let layout = pipeline_cache.get_bind_group_layout(&pipeline.histogram_layout);
+                let bind_group = ctx.render_device().create_bind_group(
+                    None,
+                    &layout,
+                    &BindGroupEntries::sequential((
+                        &globals_buffer.buffer,
+                        &auto_exposure_buffer.settings,
+                        view_target.main_texture_view(),
+                        mask,
+                        &compensation_curve.texture_view,
+                        &compensation_curve.extents,
+                        resources.histogram.as_entire_buffer_binding(),
+                        donor.as_entire_buffer_binding(),
+                        BufferBinding {
+                            buffer: view_uniforms_buffer,
+                            size: Some(ViewUniform::min_size()),
+                            offset: 0,
+                        },
+                    )),
+                );
+                let mut compute_pass = ctx
+                    .command_encoder()
+                    .begin_compute_pass(&ComputePassDescriptor {
+                        label: Some("auto_exposure_shared"),
+                        timestamp_writes: None,
+                    });
+                compute_pass.set_bind_group(0, &bind_group, &[view_uniform_offset.offset]);
+                compute_pass.set_pipeline(apply);
+                compute_pass.dispatch_workgroups(1, 1, 1);
+                return;
+            }
+        }
+        None => {}
+    }
 
     bind_group_cache
         .views

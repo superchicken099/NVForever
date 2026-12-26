@@ -37,6 +37,10 @@ pub struct RawVulkanInitSettings {
     // only through the unsafe `set_vulkan_library`; `None` keeps upstream's path untouched.
     vulkan_library: Option<PathBuf>,
     vulkan_library_report: Option<VulkanLibraryReport>,
+    // NVForever (2026-12-15, VR): instance extensions added on either path (upstream's through
+    // its callback, the chosen library's in `vulkan_library_instance`), when the system has them.
+    // An OpenXR runtime's (`XR_KHR_vulkan_enable`) go here, so the DLSS library still works.
+    extra_instance_extensions: Vec<&'static core::ffi::CStr>,
 }
 
 /// NVForever (2026-11-12, DLSS spike #2198): told `Ok(())` once the instance was made from the
@@ -97,6 +101,19 @@ impl RawVulkanInitSettings {
     /// # Safety
     /// - `path` must be a library exporting `vkGetInstanceProcAddr` that behaves as a Vulkan
     ///   loader, and must stay loaded for the rest of the process.
+    /// NVForever (2026-12-15, VR): adds instance extensions on either instance path; one the
+    /// system's Vulkan does not have is left out with a warning.
+    ///
+    /// # Safety
+    /// - The extensions must not change anything the renderer relies on.
+    pub unsafe fn add_instance_extensions(&mut self, names: &[&'static core::ffi::CStr]) {
+        for n in names {
+            if !self.extra_instance_extensions.contains(n) {
+                self.extra_instance_extensions.push(n);
+            }
+        }
+    }
+
     pub unsafe fn set_vulkan_library(
         &mut self,
         path: PathBuf,
@@ -149,6 +166,19 @@ pub(crate) fn create_raw_vulkan_instance(
                 display: None,
             },
             Some(Box::new(|mut args| {
+                if !settings.extra_instance_extensions.is_empty() {
+                    let available = args.entry.enumerate_instance_extension_properties(None).unwrap_or_default();
+                    for e in &settings.extra_instance_extensions {
+                        if args.extensions.contains(e) {
+                            continue;
+                        }
+                        if available.iter().any(|p| p.extension_name_as_c_str() == Ok(*e)) {
+                            args.extensions.push(e);
+                        } else {
+                            bevy_log::warn!("raw Vulkan init: instance extension {e:?} not available");
+                        }
+                    }
+                }
                 for callback in &settings.create_instance_callbacks {
                     (callback)(&mut args, additional_features);
                 }
@@ -200,9 +230,24 @@ fn vulkan_library_instance(
         } else {
             vk::API_VERSION_1_3
         });
-    let extensions =
+    let mut extensions =
         wgpu::hal::vulkan::Instance::desired_extensions(&entry, instance_api_version, flags)
             .map_err(|e| format!("{e}"))?;
+    // NVForever (2026-12-15, VR): the extensions asked for besides wgpu-hal's.
+    if !settings.extra_instance_extensions.is_empty() {
+        // SAFETY: a query through the entry just loaded.
+        let available = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+        for e in &settings.extra_instance_extensions {
+            if extensions.contains(e) {
+                continue;
+            }
+            if available.iter().any(|p| p.extension_name_as_c_str() == Ok(*e)) {
+                extensions.push(e);
+            } else {
+                bevy_log::warn!("raw Vulkan init: instance extension {e:?} not available");
+            }
+        }
+    }
     // SAFETY: a query through the entry.
     let instance_layers = unsafe { entry.enumerate_instance_layer_properties() }
         .map_err(|e| format!("vkEnumerateInstanceLayerProperties failed: {e}"))?;

@@ -1092,6 +1092,11 @@ pub(super) unsafe extern "system" fn public_window_callback(
         _ => userdata as *mut WindowData,
     };
 
+    // NVForever change (modeless.rs).
+    if let Some(result) = unsafe { super::modeless::handle(window, msg, wparam, lparam) } {
+        return result;
+    }
+
     let (result, userdata_removed, recurse_depth) = {
         let userdata = unsafe { &*(userdata_ptr) };
 

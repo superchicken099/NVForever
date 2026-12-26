@@ -145,6 +145,12 @@ pub(crate) fn check_keyboard_focus_lost(
     mut window_event_writer: MessageWriter<WindowEvent>,
     mut q_windows: Query<&mut WinitWindowPressedKeys>,
 ) {
+    // NVForever: an app that ignores the keyboard (`hardware_input`) holds none of its keys,
+    // so another window taking it lifts none of the keys the app wrote itself.
+    if crate::hardware_input::ignored() {
+        window_focused_reader.clear();
+        return;
+    }
     let mut focus_lost = vec![];
     let mut focus_gained = false;
     for e in window_focused_reader.read() {
@@ -429,6 +435,7 @@ pub(crate) fn changed_windows(
             }
 
             if window.physical_cursor_position() != cache.physical_cursor_position()
+                && !crate::hardware_input::virtual_cursor()
                 && let Some(physical_position) = window.physical_cursor_position() {
                     let position = PhysicalPosition::new(physical_position.x, physical_position.y);
 

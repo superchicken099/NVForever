@@ -258,6 +258,10 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
                 }
 
                 match event {
+                    // NVForever change: the window keeps its size and scale while asked
+                    // (`hardware_input::set_keep_size`).
+                    WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                        if crate::hardware_input::keep_size() => {}
                     WindowEvent::Resized(size) => self
                         .bevy_window_events
                         .send(react_to_resize(window, &mut win, size)),
@@ -306,6 +310,8 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
                             self.pending_modifiers.push((window, mods));
                         }
                     }
+                    // NVForever change: the app owns the cursor (`hardware_input::set_virtual_cursor`).
+                    WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. } if crate::hardware_input::virtual_cursor() => {}
                     WindowEvent::CursorMoved { position, .. } => {
                         let physical_position = DVec2::new(position.x, position.y);
 

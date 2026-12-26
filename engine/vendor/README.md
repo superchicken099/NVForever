@@ -44,6 +44,22 @@ Third change (split screen on Linux), `src/window_system.rs` and two lines in `s
 screen, and under Wayland a program cannot place its own windows. Off by default; other
 systems ignore it.
 
+Fourth change (VR lasers), `src/hardware_input.rs` (`set_virtual_cursor`), `src/system.rs`
+(the cursor position sync) and `src/state.rs` (`window_event`): while the virtual cursor is
+on, a cursor position the app sets on a `Window` is not warped onto the OS cursor, and the
+OS cursor's `CursorMoved` and `CursorLeft` events are dropped, so the app owns the window's
+pointer and writes its own `CursorMoved` messages. nvforever's `vr/laser.rs` turns it on
+while a controller's laser points at the interface panel. Off by default; nothing else
+changes.
+
+Fifth change (VR, the window's size), `src/hardware_input.rs` (`set_keep_size`) and
+`src/state.rs` (`window_event`): while on, `Resized` and `ScaleFactorChanged` events are
+dropped, so the window keeps its size and scale in Bevy's `Window` whatever the OS does to
+it (full screen, maximised, minimised). nvforever's VR mode turns it on: its interface
+draws into the headset's panel at the window's first size, and the game's menus lay out
+and read the pointer by the window's size. No camera draws to the window in VR, so its
+surface is not reconfigured meanwhile. Off by default; nothing else changes.
+
 Source: crates.io `bevy_winit` 0.20.1, archive SHA-256
 `397c685e6ab6d4d87b89fb4ce11993c223d0e3c7b34c415cb4b9f69f213d85b6`.
 
@@ -320,6 +336,13 @@ auto-exposure buffer or `ViewTarget` (covered by
 per-mip `TextureView`s (`BloomTexture::view`) and both ping-pong first-downsample bind
 groups, cleans up bloom components when `Bloom` or the viewport is removed, and guards
 uniform-buffer lookups without panicking.
+
+A change for the headset's two eyes, marked `NVForever (VR…)`, in `src/auto_exposure/`:
+`AutoExposureSharing` (`mod.rs`) on a view makes it a `Donor`, metered as usual, or a
+`Receiver`, which is not metered and takes the exposure its donor worked out in the same frame
+(`auto_exposure.wesl` `apply_exposure`, `pipeline.rs` `apply_pipeline`). So the
+eyes adapt as one, and the picture is metered once. nvforever's `vr/stereo.rs` puts it on the
+eyes; a view without it is upstream's.
 
 ## bevy_pbr 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
@@ -2262,6 +2285,12 @@ Since #3043 each call and each stage also adds up its time (two clock reads a ca
 uncontended lock a stage), and the render thread's stages are marked too (`RENDER_PART`: before,
 in and after `render_system`), for a long frame's parts (nvforever `frame_parts.rs`).
 
+A change for VR, marked `NVForever (2026-12-15, VR)`, in `src/renderer/raw_vulkan_init.rs`:
+`RawVulkanInitSettings::add_instance_extensions` names Vulkan instance extensions that both ways
+of making the instance add (upstream's, and the one through a library the app chose), each only
+if the system has it, else with a warning. The OpenXR runtime's go there (nvforever `vr/xr.rs`),
+so DLSS's library works in a headset too. With none named nothing changes.
+
 ## bevy_shader 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 The shader cache, for composed shaders kept between runs (perf/pipeline-cache, 2026-11-19).
@@ -2610,7 +2639,12 @@ Android controller admission only, marked `NVForever controller admission` in
 application handler runs before the single native queue consumer translates input into
 window events. Unhandled inputs use the upstream path. NVForever copies controller
 samples into its own bounded queue, then uses Bevy's ordinary RawGamepadEvent route.
-No other platform backend changes. The upstream crate archive checksum was matched to
+On Windows, `src/platform_impl/windows/modeless.rs` (a file of NVForever's, called from
+`event_loop.rs` `public_window_callback` and reached as
+`winit::platform::windows::set_modeless`, marked `NVForever change`): while a VR game runs,
+the title bar, the borders and the window's menu start no message loop of Windows' own,
+which would hold the picture in the headset still. Off by default, and then no message is
+treated otherwise than upstream. The upstream crate archive checksum was matched to
 Cargo.lock and its source files matched the installed registry before copying; upstream
 licences remain beside the source. Drop this patch when winit exposes equivalent native
 controller admission or provides a complete controller-event backend.
